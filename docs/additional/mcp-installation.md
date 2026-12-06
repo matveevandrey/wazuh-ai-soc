@@ -4,7 +4,12 @@
 
 ## Действующая установка
 
-Архив проекта фиксирует две службы, `wazuh-mcp.service` и `wazuh-mcp-gateway.service`. SOC использует Python из `/opt/wazuh-mcp/venv` и дополнительную группу `wazuh-mcp-runtime`. Исходные команды установки этих двух служб в архиве отсутствуют. На существующей системе начните с проверки:
+В чате «Настройка сервера Wazuh» зафиксирована установка GenSecAI 5.1.1 в Python venv на Debian 12. Служба `wazuh-mcp.service` обслуживала локальный HTTP на `127.0.0.1:3000`. Внешний клиент подключался по HTTPS к `/mcp` на порту 8443. Отдельная служба `wazuh-mcp-gateway.service` проверяла постоянный Bearer-токен и получала JWT у локального MCP.
+
+- [Команды установки пакета GenSecAI в venv](mcp-venv-history.md)
+- [Скрипт установки HTTPS-шлюза MCP и последующее исправление прав](mcp-gateway-history.md)
+
+В присланном выводе после исправления шлюз вернул 401 для неверного токена, 404 для внешнего `/auth/token` и перечислил 35 инструментов при успешной авторизации. Для проверки служб и доступа SOC к Python используйте:
 
 ```bash
 systemctl is-active wazuh-mcp.service wazuh-mcp-gateway.service
@@ -18,7 +23,7 @@ systemctl show wazuh-ai-patrol.service -p User -p Group -p SupplementaryGroups
 
 ## Новый узел с Docker Compose (v5.1.1)
 
-Версия v5.1.1 выбрана для инструкции ниже. Точная версия GenSecAI на исходном узле и команды установки шлюза по доступному архиву не установлены.
+Для нового узла ниже приведён вариант Docker Compose той же версии. Выше описана фактически применённая установка через venv и systemd.
 
 Ниже приведён отдельный вариант установки сервера gensecaihq для нового узла. Он предоставляет нужные интерфейсы MCP. Создание исторического шлюза, служб systemd SOC и среды Python клиента в эти шаги не входит. На узле потребуются Git, Docker Compose v2 и доступ по сети к Wazuh Manager и Indexer. [Инструкция проекта MCP](https://github.com/gensecaihq/Wazuh-MCP-Server/tree/v5.1.1)
 
