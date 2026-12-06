@@ -19,6 +19,14 @@ SNAPSHOT = os.environ.get("WAZUH_SOC_SOURCE_132")
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_validation_runs_with_patrol_identity(self):
+        prefix = ["runuser", "-u", "wazuh-ai", "-g", "wazuh-ai", "-G", "wazuh-mcp-runtime",
+                  "--", "/opt/wazuh-mcp/venv/bin/python", "-B"]
+        for args in (("-c", "pass"), ("/opt/wazuh-ai/known_activity.py", "policies", "validate")):
+            with patch.object(subprocess, "run") as run:
+                UPGRADE["patrol_python"](*args)
+                run.assert_called_once_with([*prefix, *args], check=True)
+
     def test_clean_install_layout_and_rollback(self):
         files = INSTALL["payload"]()
         deploy = INSTALL["deploy"]

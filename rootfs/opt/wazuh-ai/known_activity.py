@@ -652,6 +652,11 @@ def restore(backup):
         PROFILES.rmdir()
 
 
+def patrol_python(*args):
+    subprocess.run(["runuser", "-u", "wazuh-ai", "-g", "wazuh-ai",
+                    "-G", "wazuh-mcp-runtime", "--", PYTHON, "-B", *args], check=True)
+
+
 def install(mode,backup=None):
     import fcntl
     import grp
@@ -677,6 +682,8 @@ def install(mode,backup=None):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         idle()
         if mode!="rollback":
+            patrol_python("-c", "import grp, os; "
+                         "assert grp.getgrnam('wazuh-mcp-runtime').gr_gid in os.getgroups()")
             files = stage()
             selftest()
             if mode=="check":
@@ -730,7 +737,7 @@ def install(mode,backup=None):
                 for e in manifest["files"]:
                     path = Path(e["path"])
                     atomic(path,files[path].encode(),*e["attrs"])
-                subprocess.run(["runuser","-u","wazuh-ai","--",PYTHON,"-B",str(RUNTIME),"policies","validate"],check=True)
+                patrol_python(str(RUNTIME), "policies", "validate")
                 require(command(str(CLI),"version").endswith(VERSION),"Installed CLI version mismatch")
             if active:
                 subprocess.run(["systemctl","start",*active],check=True)
