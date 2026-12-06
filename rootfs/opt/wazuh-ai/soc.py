@@ -23,7 +23,7 @@ from reporting import (
     telegram_technical_preamble,
 )
 
-from known_activity import live_plan, daily_windows, windows_report
+from known_activity import live_plan, daily_windows, windows_report, windows_briefings
 
 VERSION = "1.4.0"
 CONF = Path("/etc/wazuh-ai")
@@ -716,9 +716,7 @@ def investigate(mode, context):
     )
     cards = windows_report(context)
     if cards:
-        instructions += ("\nИспользуй карточки Windows как свидетельства. Покажи значимые изменения в выводах. "
-                         "Указывай VPN только при подтверждённом назначении NPS. Один отказ не доказывает подбор. "
-                         "Изменение членства само по себе не подтверждает вход, заявку или компрометацию.")
+        instructions += "\n\n" + windows_briefings(context)
     raw_report, usage = asyncio.run(
         analyze(mode, context, instructions, CFG, CREDS)
     )

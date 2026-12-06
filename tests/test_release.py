@@ -46,6 +46,13 @@ class ReleaseTests(unittest.TestCase):
         with patch.dict(daily.__globals__, profiles=lambda:{"test":{"action":"skip_ai","match":{"rule_ids":["31533"]}}}):
             result = daily(soc,None,None,None)
         self.assertIn("95",UPGRADE["windows_report"]({"windows_events":result}))
+        briefs = UPGRADE["windows_briefings"]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(briefs.__globals__, CONF=Path(tmp)):
+            path = Path(tmp)/"prompts"
+            path.mkdir()
+            (path/"briefing-nps.txt").write_text("Local NPS guidance",encoding="utf-8")
+            self.assertEqual(briefs({"windows_events":result}),"Local NPS guidance")
+            self.assertEqual(briefs({}),"")
         event["data"]["win"]["system"]["eventID"] = "6272"
         self.assertIsNone(card(event))
         for rule,eid in (("60154","4732"),("60179","4733"),("60141","4728"),

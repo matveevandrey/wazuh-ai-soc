@@ -538,9 +538,47 @@ def once(s,old,new):
     return s.replace(old,new,1)
 
 
+BRIEFINGS = {
+    "nps": """Отказы NPS
+Определи узел, пользователя, RADIUS-клиента, сетевую политику и причину по доступным полям.
+RADIUS-клиент обычно является сетевым устройством. Его адрес нельзя автоматически приписать сотруднику.
+Называй сервис VPN, только если его назначение подтверждено. Разбирай одиночный отказ с учётом причины.
+Для вывода о подборе или последующем успешном входе нужны связанные события и время.
+""",
+    "groups": """Изменения групп Windows
+Укажи действие, инициатора, узел, целевую группу и затронутого участника.
+Если имя участника отсутствует, приведи его полный SID из карточки. SID группы и участника имеют разные роли.
+Различай членство в группе, фактическое использование доступа и согласование по заявке.
+Учитывай назначение группы только по подтверждённым сведениям. Выделяй выдачу и последующий отзыв прав,
+если совпадают узел, группа и участник. Не распространяй вывод об одном событии на всю выборку.
+""",
+}
+
+
+def report_cards(context):
+    cards = [c for group in context.get("windows_events", {}).values() for c in group["latest_examples"]]
+    cards.extend(c["sample"]["windows_event"] for c in context.get("candidates", [])
+                 if c.get("sample", {}).get("windows_event"))
+    return cards
+
+
+def windows_briefings(context):
+    topics = {"nps" if c.get("Event ID") == "6273" else "groups" for c in report_cards(context)}
+    texts = []
+    for topic in sorted(topics):
+        path = CONF/"prompts"/f"briefing-{topic}.txt"
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            text = BRIEFINGS[topic]
+        if text.strip():
+            texts.append(text.strip())
+    return "\n\n".join(texts)
+
+
 def add_windows_hooks(source):
     source = once(source, "from known_activity import live_plan",
-                  "from known_activity import live_plan, daily_windows, windows_report")
+                  "from known_activity import live_plan, daily_windows, windows_report, windows_briefings")
     marker = '    context["known_activity_statistics"] = load_state("patrol", {})'
     source = once(source, marker, '''    try:
         windows = daily_windows(sys.modules[__name__], client, start, end)
@@ -554,9 +592,7 @@ def add_windows_hooks(source):
     marker = '    raw_report, usage = asyncio.run('
     source = once(source, marker, '''    cards = windows_report(context)
     if cards:
-        instructions += ("\\nИспользуй карточки Windows как свидетельства. Покажи значимые изменения в выводах. "
-                         "Указывай VPN только при подтверждённом назначении NPS. Один отказ не доказывает подбор. "
-                         "Изменение членства само по себе не подтверждает вход, заявку или компрометацию.")
+        instructions += "\\n\\n" + windows_briefings(context)
 ''' + marker)
     marker = "    return save_report(mode, analysis, context, usage)"
     return once(source, marker, '''    if cards:
@@ -567,11 +603,7 @@ def add_windows_hooks(source):
 def windows_report(context):
     import html
     groups = context.get("windows_events", {})
-    cards = [c for group in groups.values() for c in group["latest_examples"]]
-    for candidate in context.get("candidates", []):
-        card = candidate.get("sample", {}).get("windows_event")
-        if card:
-            cards.append(card)
+    cards = report_cards(context)
     if not cards:
         return ""
     lines = ["## События Windows"]
@@ -739,6 +771,10 @@ def stage():
     files = {RUNTIME:Path(__file__).read_text(encoding="utf-8"),
              soc:patched(soc.read_text(encoding="utf-8")),CLI:launcher(CLI.read_text(encoding="utf-8")),
              cfg:updated}
+    for topic, text in BRIEFINGS.items():
+        path = CONF/"prompts"/f"briefing-{topic}.txt"
+        if not path.exists():
+            files[path] = text
     require(not RUNTIME.exists(),"Policy module already exists")
     existing = profiles(PROFILES) if PROFILES.exists() else {}
     docs = {"activesync.json":encode(ACTIVE),"zabbix-dashboard-refresh.json":encode(ZABBIX),"README.md":README,
@@ -817,16 +853,30 @@ def stage_windows():
         require(sha(current.encode()) in {
             "b8d7cecc22cdc9818314d598f2528f51177d8ef83e57ff9938f3f9dd8d190fb5",
             "282693fd6c81b09bf058be1ecdf8cd5f33409c03782a4a3d131d38adb6ffdca7",
+            "bf16f1b7e242a01029e4107b9838ef7492752d959db04e25069e978eefe20606",
             "b5f925650f0631cc0ae526aca3bc3cde83628ea613409ddd24fbeb610f3180e8"},
             "Unrecognized installed policy runtime; local changes require review")
     if "from known_activity import live_plan, daily_windows, windows_report" in original:
         require("cards = windows_report(context)" in original and
                 "windows = daily_windows(" in original, "Incomplete Windows hooks")
         updated = original
+        if "windows_briefings" not in original:
+            updated = once(updated, "from known_activity import live_plan, daily_windows, windows_report",
+                           "from known_activity import live_plan, daily_windows, windows_report, windows_briefings")
+            updated = once(updated, '''        instructions += ("\\nИспользуй карточки Windows как свидетельства. Покажи значимые изменения в выводах. "
+                         "Указывай VPN только при подтверждённом назначении NPS. Один отказ не доказывает подбор. "
+                         "Изменение членства само по себе не подтверждает вход, заявку или компрометацию.")''',
+                           '        instructions += "\\n\\n" + windows_briefings(context)')
     else:
         updated = add_windows_hooks(original)
     compile(updated,str(soc),"exec")
-    return {p:new for p,new,old in ((RUNTIME,runtime,current),(soc,updated,original)) if new != old}
+    files = {p:new for p,new,old in ((RUNTIME,runtime,current),(soc,updated,original)) if new != old}
+    for topic,text in BRIEFINGS.items():
+        path = CONF/"prompts"/f"briefing-{topic}.txt"
+        require(not path.is_symlink(),"Unexpected briefing symlink")
+        if not path.exists():
+            files[path] = text
+    return files
 
 
 def install(mode,backup=None):
