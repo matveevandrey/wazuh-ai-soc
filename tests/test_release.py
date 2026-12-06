@@ -21,35 +21,60 @@ SNAPSHOT = os.environ.get("WAZUH_SOC_SOURCE_132")
 class ReleaseTests(unittest.TestCase):
     def test_llm_settings_and_migration(self):
         stage = UPGRADE["stage_llm"]
-        resolve = UPGRADE["llm_settings"]
+        resolve = UPGRADE["runtime_settings"]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             path = root/"credentials.json"
-            legacy = {"model":"legacy-model","openai_api_key":"test-key","indexer_user":"reader"}
+            legacy = dict.fromkeys(INSTALL["CREDENTIALS"], "test-secret")
+            legacy.update(model="legacy",indexer_url="https://indexer",mcp_url="http://mcp",
+                          mcp_auth_url="http://auth",telegram_chat=-123)
             path.write_text(json.dumps(legacy))
             conf = root/"config.json"
-            conf.write_text('{"max_output_tokens":8000}')
             for name in ("soc.py","analyst.py"):
                 (root/name).write_bytes((INSTALL["TREE"]/"opt/wazuh-ai"/name).read_bytes())
             with patch.dict(stage.__globals__,CONF=root,APP=root):
+                conf.write_text('{"openai_key_file":"credentials.json","max_output_tokens":8000}')
                 updates = stage({})
                 self.assertEqual(set(updates), {conf})
                 settings = json.loads(updates[conf])
-                self.assertEqual(settings, dict(max_output_tokens=8000,model="legacy-model",
-                                                reasoning_effort=None,openai_key_file="credentials.json"))
-                self.assertNotIn("test-key",updates[conf])
+                self.assertEqual(settings["credentials_file"], "credentials.json")
+                self.assertEqual(settings["telegram_chat"], -123)
+                self.assertNotIn("openai_key_file",settings)
+                self.assertNotIn("test-secret",updates[conf])
                 conf.write_text(updates[conf])
                 self.assertFalse(stage({}))
-                self.assertEqual(resolve({},legacy,path),legacy)
+                self.assertEqual(resolve(settings,root),legacy)
                 alt = root/"second.json"
                 alt.write_text('{"openai_api_key":"second-key"}')
-                settings.update(model="new-model",reasoning_effort="low",openai_key_file=str(alt))
-                self.assertEqual(resolve(settings,legacy,path),
-                                 dict(legacy,model="new-model",openai_api_key="second-key"))
+                conf.write_text(json.dumps(dict(openai_key_file="second.json")))
+                split = json.loads(stage({})[conf])
+                self.assertNotIn("credentials_file",split)
+                self.assertEqual(resolve(split,root),dict(legacy,openai_api_key="second-key"))
+                settings.update(credentials_file=str(alt),openai_key_file="missing",model="new")
+                with self.assertRaises(ValueError):
+                    resolve(settings,root)
+                new = dict.fromkeys(INSTALL["CREDENTIALS"], "another-secret")
+                alt.write_text(json.dumps(new))
+                path.unlink()
+                self.assertEqual(resolve(settings,root),dict(legacy,**dict(new,model="new")))
                 settings["reasoning_effort"] = "invalid"
                 with self.assertRaises(ValueError):
-                    resolve(settings,legacy,path)
-                self.assertEqual(json.loads(path.read_bytes()),legacy)
+                    resolve(settings,root)
+
+    def test_install_settings(self):
+        files = INSTALL["payload"]()
+        cfgpath = INSTALL["CONF"]/"config.json"
+        creds = dict.fromkeys(INSTALL["CREDENTIALS"],"test-secret")
+        creds.update(telegram_chat=-123, mcp_url="http://custom")
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp)/"settings.json"
+            config.write_text('{"telegram_chat":-321}')
+            with patch.dict(INSTALL["configure"].__globals__, DATA=Path("/mnt/data/wazuh-ai").as_posix()):
+                result = INSTALL["configure"](files,creds,config)
+        self.assertEqual(set(json.loads(result)),set(INSTALL["CREDENTIALS"]))
+        self.assertNotIn(b"test-secret", files[cfgpath])
+        cfg = json.loads(files[cfgpath])
+        self.assertEqual((cfg["telegram_chat"],cfg["mcp_url"]),(-321,"http://custom"))
 
     def test_windows_cards_and_daily_bounds(self):
         from types import SimpleNamespace

@@ -1,8 +1,12 @@
 {
+  "credentials_file": "credentials.json",
+  "indexer_url": "https://127.0.0.1:9200",
+  "mcp_url": "http://127.0.0.1:3000/mcp",
+  "mcp_auth_url": "http://127.0.0.1:3000/auth/token",
+  "telegram_chat": "",
   "version": "1.4.0",
   "model": "gpt-6.1-sol",
   "reasoning_effort": null,
-  "openai_key_file": "credentials.json",
   "data_directory": "/mnt/data/wazuh-ai",
   "patrol_interval_minutes": 15,
   "patrol_overlap_minutes": 15,

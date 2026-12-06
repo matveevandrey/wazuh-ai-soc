@@ -43,12 +43,8 @@ CREDENTIALS = Path(
     )
 ) / "credentials.json"
 
-CREDS = json.loads(
-    CREDENTIALS.read_text()
-)
-
-from known_activity import llm_settings
-CREDS = llm_settings(CFG, CREDS, CREDENTIALS)
+from known_activity import runtime_settings
+CREDS = runtime_settings(CFG, CREDENTIALS.parent)
 
 DATA = Path(CFG["data_directory"])
 STATE = DATA / "state"

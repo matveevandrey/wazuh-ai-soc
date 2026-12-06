@@ -29,19 +29,21 @@ bash tools/notification-status.sh 48
 
 ### Чистая установка
 
-Модель, степень размышления и имя файла с ключом задаются в `config.json` полями `model`, `reasoning_effort` и `openai_key_file`. Для установленной 1.4.0 обновлятор поддерживает команды `llm-check` и `llm-install`. Он сохраняет прежнюю модель и использует `null` для сохранения прежнего поведения API. Ключ остаётся в `credentials.json`.
+Модель, степень размышления, адреса Indexer и MCP, чат Telegram и путь `credentials_file` задаются в `config.json`. Обновление установленной 1.4.0 командами `llm-check` и `llm-install` сохраняет прежние значения и поддерживает старый `openai_key_file`. Подробности приведены в [справочнике настроек](rootfs/etc/wazuh-ai/CONFIG.md).
 
 В конфигурации аналитика `max_output_tokens` задаёт лимит каждого рабочего раунда (по умолчанию 4000). Отдельный `final_max_output_tokens` задаёт лимит запроса на завершение отчёта после выхода из цикла инструментов (по умолчанию 16000). Эти настройки общие для режимов SOC и применяются к отдельным ответам модели. Обновление установленной 1.4.0 выполняется командами `windows-check` и `windows-install` выше.
 
 [Установщик SOC](wazuh-ai-soc-install.py) запускается из полной копии этого репозитория на Linux с systemd. Требуются работающие Wazuh Manager, Indexer и MCP, группа `wazuh-mcp-runtime`, каталог `/mnt/data` и окружение `/opt/wazuh-mcp/venv` с библиотеками `httpx`, `openai`, `mcp`. Подготовка MCP описана в [руководстве](docs/additional/mcp-installation.md). Проверьте, что процесс под учётной записью SOC с дополнительной группой может запускать Python из этого окружения.
 
-Из каталога репозитория под root один раз создайте локальный файл из [шаблона учётных данных](credentials.json.example). Укажите доступ к Indexer, локальному MCP, OpenAI и Telegram. Поле `mcp_api_key` содержит ключ внутреннего MCP для обмена на JWT.
+Из каталога репозитория под root один раз создайте локальный файл из [шаблона учётных данных](credentials.json.example). Заполните логин, пароль и ключи. В отдельной копии config.json укажите telegram_chat и проверьте адреса подключений. Поле `mcp_api_key` содержит ключ внутреннего MCP для обмена на JWT.
 
 ```bash
 (set -C; umask 077; cat credentials.json.example > /root/soc-credentials.json)
+(set -C; umask 077; cat rootfs/etc/wazuh-ai/config.json > /root/soc-config.json)
 ${EDITOR:-vi} /root/soc-credentials.json
-python3 wazuh-ai-soc-install.py --credentials /root/soc-credentials.json --check
-python3 wazuh-ai-soc-install.py --credentials /root/soc-credentials.json
+${EDITOR:-vi} /root/soc-config.json
+python3 wazuh-ai-soc-install.py --config /root/soc-config.json --credentials /root/soc-credentials.json --check
+python3 wazuh-ai-soc-install.py --config /root/soc-config.json --credentials /root/soc-credentials.json
 wazuh-ai-soc version
 wazuh-ai-soc policies validate
 wazuh-ai-soc preview-format all

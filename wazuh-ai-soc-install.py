@@ -20,9 +20,8 @@ UNITS = Path("/etc/systemd/system")
 PYTHON = "/opt/wazuh-mcp/venv/bin/python"
 TIMED = ("patrol", "daily", "weekly", "vulnerability", "maintenance")
 MODES = (*TIMED, "check")
-CREDENTIALS = ("indexer_url", "indexer_user", "indexer_password", "mcp_url",
-               "mcp_auth_url", "mcp_api_key", "openai_api_key",
-               "telegram_token", "telegram_chat")
+CREDENTIALS = ("indexer_user", "indexer_password", "mcp_api_key", "openai_api_key", "telegram_token")
+CONNECTION_SETTINGS = ("indexer_url", "mcp_url", "mcp_auth_url", "telegram_chat")
 
 
 def payload():
@@ -55,9 +54,30 @@ def load_credentials(path):
     obj = json.loads(data)
     for name in CREDENTIALS:
         value = obj.get(name)
-        if not (isinstance(value, str) and value.strip() or name == "telegram_chat" and type(value) is int):
+        if not isinstance(value, str) or not value.strip():
             raise ValueError("Configure credential field " + name)
-    return data
+    return obj
+
+
+def configure(files, credentials, config_path):
+    path = CONF / "config.json"
+    cfg = json.loads(files[path])
+    for key in (*CONNECTION_SETTINGS, "model"):
+        if key in credentials:
+            cfg[key] = credentials[key]
+    if config_path:
+        overrides = json.loads(config_path.read_bytes())
+        if not isinstance(overrides, dict) or set(overrides) - cfg.keys():
+            raise ValueError("Unexpected installation config fields")
+        cfg.update(overrides)
+    if cfg["credentials_file"] != "credentials.json" or cfg["data_directory"] != str(DATA):
+        raise ValueError("Fresh installer requires standard credential and data locations")
+    for key in CONNECTION_SETTINGS:
+        value = cfg[key]
+        if not (isinstance(value, str) and value.strip() or key == "telegram_chat" and type(value) is int):
+            raise ValueError("Configure " + key + " in config.json")
+    files[path] = (json.dumps(cfg, ensure_ascii=False, indent=2) + "\n").encode()
+    return json.dumps({key: credentials[key] for key in CREDENTIALS}, indent=2).encode()
 
 
 def preflight(files):
@@ -123,6 +143,7 @@ def main():
     import pwd
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--credentials", required=True, type=Path)
+    parser.add_argument("--config", type=Path, help="Local config.json template or overrides")
     parser.add_argument("--check", action="store_true", help="Preflight only")
     args = parser.parse_args()
     if os.geteuid() != 0:
@@ -133,6 +154,7 @@ def main():
         grp.getgrnam("wazuh-mcp-runtime")
         creds = load_credentials(args.credentials)
         files = payload()
+        creds = configure(files, creds, args.config)
         preflight(files)
         if args.check:
             print("Fresh-install preflight OK")

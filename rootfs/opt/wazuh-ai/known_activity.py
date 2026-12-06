@@ -673,7 +673,7 @@ def historical(period):
     cfg = json.loads((CONF/"config.json").read_text())
     credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])/"credentials.json"
     env = dict(CFG=cfg,POLICY=json.loads((CONF/"policies.json").read_text()),
-               CREDS=json.loads(credentials.read_text()),LOCAL_TZ=ZoneInfo("Europe/Moscow"),
+               CREDS=connection_settings(cfg, credentials.parent),LOCAL_TZ=ZoneInfo("Europe/Moscow"),
                ALERT_INDEX="wazuh-alerts-*",httpx=httpx,datetime=datetime,timezone=timezone,
                json=json,hashlib=hashlib,LOG=logging.getLogger("policies"))
     names = {"stamp","fingerprint","index_client","search","composite","time_filter","excluded","patrol_candidates"}
@@ -841,42 +841,76 @@ def stage_telegram_layout(files):
     return files
 
 
-def llm_settings(config, credentials, loaded_path):
-    """Resolve the LLM settings without changing the shared credentials object."""
-    model = config.get("model", credentials.get("model"))
-    require(isinstance(model,str) and model.strip(), "Configure model in config.json")
+CONNECTION_SETTINGS = ("indexer_url", "mcp_url", "mcp_auth_url", "telegram_chat")
+
+
+def credential_data(name, directory):
+    require(isinstance(name, str) and name.strip(), "Invalid credential path")
+    path = Path(name)
+    if not path.is_absolute():
+        require(path.name == name and name not in (".", ".."), "Use a credential filename or an absolute path")
+        path = directory / name
+        if name != "credentials.json" and not path.exists():
+            path = CONF / name
+    elif path == CONF / "credentials.json":
+        path = directory / "credentials.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    require(isinstance(data, dict), "Expected a JSON object in credential file")
+    return data
+
+
+def connection_settings(config, directory):
+    data = credential_data(config.get("credentials_file", "credentials.json"), directory)
+    for name in (*CONNECTION_SETTINGS, "model"):
+        if name in config:
+            data[name] = config[name]
+    return data
+
+
+def runtime_settings(config, directory):
+    data = connection_settings(config, directory)
+    if "credentials_file" not in config and "openai_key_file" in config:
+        data["openai_api_key"] = credential_data(config["openai_key_file"], directory).get("openai_api_key")
+    for field in ("model", "openai_api_key", "indexer_user", "indexer_password", "mcp_api_key",
+                  "indexer_url", "mcp_url", "mcp_auth_url"):
+        require(isinstance(data.get(field), str) and data[field].strip(), "Missing field " + field)
+    if config.get("telegram_enabled", True):
+        require(isinstance(data.get("telegram_token"),str) and data["telegram_token"].strip(), "Missing telegram_token")
+        require(bool(data.get("telegram_chat")), "Missing telegram_chat")
     effort = config.get("reasoning_effort")
     require(effort is None or effort in ("none","minimal","low","medium","high","xhigh"),
             "Invalid reasoning_effort in config.json")
-    name = config.get("openai_key_file", "credentials.json")
-    require(isinstance(name,str) and bool(name.strip()), "Invalid openai_key_file")
-    path = Path(name)
-    if not path.is_absolute():
-        require(path.name == name and name not in (".",".."), "Use a credential filename or an absolute path")
-        path = loaded_path.parent / name
-    data = credentials if path in (loaded_path, CONF/"credentials.json") else json.loads(path.read_text(encoding="utf-8"))
-    key = data.get("openai_api_key")
-    require(isinstance(key,str) and key.strip(), "Missing openai_api_key in configured credential file")
-    return dict(credentials, model=model.strip(), openai_api_key=key)
+    return data
 
 
 def stage_llm(files):
     cfg = CONF/"config.json"
     text = files[cfg] if cfg in files else cfg.read_text(encoding="utf-8")
     config = json.loads(text)
-    if "model" not in config:
-        config["model"] = json.loads((CONF/"credentials.json").read_text(encoding="utf-8")).get("model")
-    require(isinstance(config["model"],str) and config["model"].strip(), "Missing model in config and legacy credentials")
+    if any(field not in config for field in (*CONNECTION_SETTINGS, "model")):
+        existing = connection_settings(config, CONF)
+        for field in (*CONNECTION_SETTINGS, "model"):
+            if field in existing:
+                config.setdefault(field, existing[field])
+    require(isinstance(config.get("model"),str) and config["model"].strip(), "Missing model in config and legacy credentials")
     config.setdefault("reasoning_effort", None)
-    config.setdefault("openai_key_file", "credentials.json")
+    if "credentials_file" in config or config.get("openai_key_file", "credentials.json") in ("credentials.json", str(CONF/"credentials.json")):
+        config.setdefault("credentials_file", "credentials.json")
+        config.pop("openai_key_file", None)
     if config != json.loads(text):
         files[cfg] = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
     soc = APP/"soc.py"
     text = files[soc] if soc in files else soc.read_text(encoding="utf-8")
-    if "CREDS = llm_settings(CFG, CREDS, CREDENTIALS)" not in text:
-        marker = 'DATA = Path(CFG["data_directory"])'
-        files[soc] = once(text,marker,'from known_activity import llm_settings\nCREDS = llm_settings(CFG, CREDS, CREDENTIALS)\n\n'+marker)
-        compile(files[soc],str(soc),"exec")
+    old = 'CREDS = json.loads(\n    CREDENTIALS.read_text()\n)'
+    previous = 'from known_activity import llm_settings\nCREDS = llm_settings(CFG, CREDS, CREDENTIALS)'
+    current = 'from known_activity import runtime_settings\nCREDS = runtime_settings(CFG, CREDENTIALS.parent)'
+    if current not in text:
+        if previous in text:
+            text = once(text, old+"\n\n"+previous, current)
+        else:
+            text = once(text, old, current)
+        compile(text,str(soc),"exec")
+        files[soc] = text
     analyst = APP/"analyst.py"
     text = files[analyst] if analyst in files else analyst.read_text(encoding="utf-8")
     marker = '                        model=creds["model"],'
@@ -1000,6 +1034,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "f36d8cfd7de07fa69a3a3005ab0f02380e2de98083f6eef5f9d2fa3c3cad8a8c",
             "b8d7cecc22cdc9818314d598f2528f51177d8ef83e57ff9938f3f9dd8d190fb5",
             "282693fd6c81b09bf058be1ecdf8cd5f33409c03782a4a3d131d38adb6ffdca7",
             "bf16f1b7e242a01029e4107b9838ef7492752d959db04e25069e978eefe20606",
