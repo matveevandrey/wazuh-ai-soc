@@ -1,7 +1,7 @@
 {
   "id": "sogo-activesync",
   "name": "SOGo ActiveSync",
-  "description": "Успешный запрос синхронизации ActiveSync.",
+  "description": "Запрос к службе ActiveSync получил HTTP 200. Почтовые клиенты могут выполнять серии таких POST-запросов и вызывать правило 31533. При оценке учитывай команду Cmd, если она доступна, а также пользователя, устройство, источник и частоту. Для SendMail отдельно оцени объём отправки.",
   "enabled": true,
   "action": "context_only",
   "match": {
@@ -16,12 +16,7 @@
     ],
     "http_status_codes": [
       200
-    ],
-    "url_query": {
-      "Cmd": [
-        "Sync"
-      ]
-    }
+    ]
   },
   "limits": {
     "max_rule_level": 10

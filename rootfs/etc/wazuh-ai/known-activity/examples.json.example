@@ -2,7 +2,7 @@
   {
     "id": "sogo-activesync",
     "name": "SOGo ActiveSync",
-    "description": "Успешный запрос синхронизации ActiveSync.",
+    "description": "Запрос к службе ActiveSync получил HTTP 200. Почтовые клиенты могут выполнять серии таких POST-запросов и вызывать правило 31533. При оценке учитывай команду Cmd, если она доступна, а также пользователя, устройство, источник и частоту. Для SendMail отдельно оцени объём отправки.",
     "enabled": true,
     "action": "context_only",
     "match": {
@@ -17,17 +17,52 @@
       ],
       "http_status_codes": [
         200
-      ],
-      "url_query": {
-        "Cmd": [
-          "Sync"
-        ]
-      }
+      ]
     },
     "limits": {
       "max_rule_level": 10
     },
     "comment": "Применяется ко всем агентам."
+  },
+  {
+    "id": "zabbix-dashboard-refresh",
+    "name": "Zabbix — обновление панели и виджетов",
+    "description": "На этом узле интерфейс Zabbix регулярно опрашивает уведомления и обновляет виджеты панели. Серии таких POST могут вызывать правило 31533. При оценке учитывай источник, частоту и соседние действия пользователя.",
+    "enabled": true,
+    "action": "context_only",
+    "match": {
+      "rule_ids": [
+        "31533"
+      ],
+      "agent_names": [
+        "zabbix.zim-service.ru"
+      ],
+      "http_methods": [
+        "POST"
+      ],
+      "url_paths": [
+        "/zabbix/zabbix.php"
+      ],
+      "http_status_codes": [
+        200
+      ],
+      "url_query": {
+        "action": [
+          "dashboard.config.hash",
+          "notifications.get",
+          "widget.svggraph.view",
+          "widget.problems.view",
+          "widget.problemsbysv.view",
+          "widget.clock.view",
+          "widget.systeminfo.view",
+          "widget.graph.view",
+          "host.view.refresh"
+        ]
+      }
+    },
+    "limits": {
+      "max_rule_level": 10
+    }
   },
   {
     "id": "local-example",

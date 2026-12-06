@@ -35,12 +35,23 @@ FIELDS = {
 }
 ACTIVE = {
     "id": "sogo-activesync", "name": "SOGo ActiveSync",
-    "description": "Успешный запрос синхронизации ActiveSync.",
+    "description": "Запрос к службе ActiveSync получил HTTP 200. Почтовые клиенты могут выполнять серии таких POST-запросов и вызывать правило 31533. При оценке учитывай команду Cmd, если она доступна, а также пользователя, устройство, источник и частоту. Для SendMail отдельно оцени объём отправки.",
     "enabled": True, "action": "context_only",
     "match": {"rule_ids": ["31533"], "http_methods": ["POST"],
-              "url_paths": ["/Microsoft-Server-ActiveSync"], "http_status_codes": [200],
-              "url_query": {"Cmd": ["Sync"]}}, "limits": {"max_rule_level": 10},
+              "url_paths": ["/Microsoft-Server-ActiveSync"], "http_status_codes": [200]},
+    "limits": {"max_rule_level": 10},
     "comment": "Применяется ко всем агентам."
+}
+ZABBIX = {
+    "id": "zabbix-dashboard-refresh", "name": "Zabbix — обновление панели и виджетов",
+    "description": "На этом узле интерфейс Zabbix регулярно опрашивает уведомления и обновляет виджеты панели. Серии таких POST могут вызывать правило 31533. При оценке учитывай источник, частоту и соседние действия пользователя.",
+    "enabled": True, "action": "context_only",
+    "match": {"rule_ids": ["31533"], "agent_names": ["zabbix.zim-service.ru"], "http_methods": ["POST"],
+              "url_paths": ["/zabbix/zabbix.php"], "http_status_codes": [200],
+              "url_query": {"action": ["dashboard.config.hash", "notifications.get", "widget.svggraph.view",
+                                       "widget.problems.view", "widget.problemsbysv.view", "widget.clock.view",
+                                       "widget.systeminfo.view", "widget.graph.view", "host.view.refresh"]}},
+    "limits": {"max_rule_level": 10}
 }
 
 
@@ -594,8 +605,8 @@ def stage():
              cfg:updated}
     require(not RUNTIME.exists(),"Policy module already exists")
     existing = profiles(PROFILES) if PROFILES.exists() else {}
-    docs = {"activesync.json":encode(ACTIVE),"README.md":README,
-            "examples.json.example":encode([ACTIVE,{"id":"local-example","name":"Локальный пример",
+    docs = {"activesync.json":encode(ACTIVE),"zabbix-dashboard-refresh.json":encode(ZABBIX),"README.md":README,
+            "examples.json.example":encode([ACTIVE,ZABBIX,{"id":"local-example","name":"Локальный пример",
             "description":"Согласованная активность для отдельного агента.","enabled":False,
             "action":"skip_ai","match":{"rule_ids":["31533"],"agent_names":["example"]}}]),
             "template.json.example":encode({"id":"my-profile","name":"Название","description":"Описание",
@@ -604,8 +615,9 @@ def stage():
         target = PROFILES/k
         require(not target.exists(),"Existing file would be overwritten: "+str(target))
         files[target] = v
-    require(ACTIVE["id"] not in existing,"ActiveSync id already in use")
-    validate(ACTIVE)
+    for default in (ACTIVE,ZABBIX):
+        require(default["id"] not in existing,"Profile id already in use: "+default["id"])
+        validate(default)
     subprocess.run(["bash","-n"],input=files[CLI],text=True,check=True)
     return files
 
@@ -831,7 +843,19 @@ def selftest():
         s = copy.deepcopy(sample)
         del s["data"][key]
         ok(not matches(p,s,set()))
-    for k,v in (("id","500"),("protocol","GET"),("url","/Microsoft-Server-ActiveSync?Cmd=Sync&Cmd=Send")):
+    for suffix in ("", "?Cmd=SendMail", "?Cmd=FolderSync", "?Cmd=Sync&Cmd=Send"):
+        ok(matches(p,dict(sample,data=dict(sample["data"],url="/Microsoft-Server-ActiveSync"+suffix)),set()))
+    z = validate(ZABBIX)
+    zs = dict(sample,agent={"name":"zabbix.zim-service.ru"},data=dict(sample["data"]))
+    for action in z["match"]["url_query"]["action"]:
+        zs["data"]["url"] = "/zabbix/zabbix.php?action="+action
+        ok(matches(z,zs,set()))
+        ok(not matches(z,dict(zs,agent={"name":"other"}),set()))
+    for url in ("/zabbix/jsrpc.php","/zabbix/zabbix.php","/zabbix/zabbix.php?action=other",
+                "/zabbix/zabbix.php?action=notifications.get&action=other"):
+        zs["data"]["url"] = url
+        ok(not matches(z,zs,set()))
+    for k,v in (("id","500"),("protocol","GET"),("url","/another-path")):
         s = copy.deepcopy(sample)
         s["data"][k] = v
         ok(not matches(p,s,set()))

@@ -43,7 +43,11 @@ wazuh-ai-soc policies list
 
 Установщик выводит путь к резервной копии. Для отката передайте этот путь команде `/opt/wazuh-mcp/venv/bin/python -B ./wazuh-ai-soc-upgrade.py rollback /root/ИМЯ-КОПИИ`.
 
-Профили находятся в `/etc/wazuh-ai/known-activity/`. Профиль SOGo ActiveSync изначально передаёт аналитику контекст. Для исключения совпавших событий требуется явное действие `skip_ai`. Исторические проверки `wazuh-ai-soc policies test 24h` и `wazuh-ai-soc policies test 7d` только читают данные.
+## Профили известной активности
+
+Оба штатных профиля включены с действием `context_only`. [SOGo ActiveSync](rootfs/etc/wazuh-ai/known-activity/activesync.json) учитывает POST с HTTP 200 к пути ActiveSync независимо от команды. [Zabbix](rootfs/etc/wazuh-ai/known-activity/zabbix-dashboard-refresh.json) учитывает девять операций обновления панели на агенте `zabbix.zim-service.ru`. Для обоих требуется Rule ID 31533 и уровень до 10 включительно.
+
+Чтобы применить эту редакцию на установленном SOC 1.4.0, выполните под root из каталога репозитория `bash tools/apply-context-profiles.sh`. Скрипт обновит два одноимённых JSON в `/etc/wazuh-ai/known-activity/`, проверит весь каталог и выведет охват каждого профиля среди всех алертов 31533 за скользящие 24 часа. Повторный запуск с теми же файлами повторяет проверку. Для моделирования штатного отбора патруля доступны отдельные команды `wazuh-ai-soc policies test 24h` и `wazuh-ai-soc policies test 7d`.
 
 ## Дополнительные материалы
 

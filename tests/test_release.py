@@ -51,7 +51,8 @@ class ReleaseTests(unittest.TestCase):
                 deploy(planned, b'{}', uid, gid, undo)
                 self.assertEqual({p:p.read_bytes() for p in planned}, planned)
                 self.assertTrue((paths["DATA"] / "state/soc.lock").exists())
-                self.assertEqual(len(UPGRADE["profiles"](paths["CONF"] / "known-activity")), 1)
+                self.assertEqual(set(UPGRADE["profiles"](paths["CONF"] / "known-activity")),
+                                 {"sogo-activesync", "zabbix-dashboard-refresh"})
                 self.assertTrue(paths["BIN"].exists())
             self.assertFalse(any(p.exists() for p in planned))
             self.assertFalse(paths["DATA"].exists())

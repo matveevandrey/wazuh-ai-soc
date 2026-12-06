@@ -31,7 +31,7 @@ def payload():
     files.extend([CLI, CONF / "config.json", CONF / "policies.json"])
     files.extend(CONF / "prompts" / (n + ".txt") for n in ("system", *TIMED[:4]))
     files.extend(CONF / "known-activity" / n for n in
-                 ("activesync.json", "README.md", "examples.json.example", "template.json.example"))
+                 ("activesync.json", "zabbix-dashboard-refresh.json", "README.md", "examples.json.example", "template.json.example"))
     files.extend(UNITS / ("wazuh-ai-" + n + ".service") for n in MODES)
     files.extend(UNITS / ("wazuh-ai-" + n + ".timer") for n in TIMED)
     result = {p: (TREE / p.relative_to("/")).read_bytes() for p in files}
