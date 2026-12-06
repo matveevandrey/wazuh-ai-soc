@@ -124,6 +124,45 @@ def _table_cells(line):
     return [cell.strip() for cell in re.split(r'(?<!\\)\|', line.strip().strip('|'))]
 
 
+def split_summary_actions(value):
+    """Partition recommendations in legacy summaries, keeping the rest visible."""
+    visible, actions = [], []
+    section = False
+    for line in value.splitlines():
+        label = line.strip().strip("#* :").casefold()
+        if label in ("рекомендации", "что проверить", "что сделать", "приоритетные действия",
+                     "первоочередные задачи", "следующие шаги"):
+            section = True
+            continue
+        if line.startswith("#"):
+            section = False
+        task = re.match(r"^\s*(?:\d+[.)]|[-*•])\s+(?:не\s+)?(?:проверить|проверьте|"
+                        r"сопоставить|сверить|уточнить|закрывать|закрыть|ограничить|"
+                        r"обновить|проанализировать|отдельно\s+сопоставить)\b", line, re.I)
+        (actions if section or task else visible).append(line)
+    # Older prompts put an action column in the visible table.
+    result = []
+    columns = []
+    for line in visible:
+        if not line.startswith("|"):
+            columns = []
+        else:
+            cells = _table_cells(line)
+            if not columns:
+                columns = [i for i,c in enumerate(cells)
+                           if c.strip("* ").casefold() in ("что проверить","что сделать","рекомендации")]
+            if columns:
+                keep = [c for i,c in enumerate(cells) if i not in columns]
+                tasks = [c for i,c in enumerate(cells) if i in columns]
+                if tasks and not all(re.fullmatch(r":?-{3,}:?",c) or
+                                     c.strip("* ").casefold() in ("что проверить","что сделать","рекомендации")
+                                     for c in tasks):
+                    actions.append("- " + " — ".join(keep[:1] + tasks))
+                line = "| " + " | ".join(keep) + " |" if keep else ""
+        result.append(line)
+    return "\n".join(result).strip(), "\n".join(actions).strip()
+
+
 def _inline_table(value):
     # Only a small inline subset is converted. Never pass model HTML through.
     value = html.unescape(value).replace(r'\|', '|').replace(r'\[', '[').replace(r'\]', ']')
@@ -162,7 +201,7 @@ def _styled_sections(value, technical=False):
                 if rows:
                     def align(s):
                         return 'center' if s.startswith(':') and s.endswith(':') else 'right' if s.endswith(':') else 'left'
-                    table = ['<table bordered striped>', '<tr>'+''.join('<th>'+_inline_table(c)+'</th>' for c in headers)+'</tr>']
+                    table = ['<table bordered striped compact>', '<tr>'+''.join('<th>'+_inline_table(c)+'</th>' for c in headers)+'</tr>']
                     def cell_text(k, value):
                         text = _inline_table(value)
                         heading = re.sub(r'[*`_]', '', html.unescape(headers[k])).lower()
@@ -225,11 +264,14 @@ def render_markdown(mode, analysis, cfg=None, now=None):
         return head+'> Не удалось получить корректное структурированное заключение AI. Требуется ручная проверка.'
     summary=clean_markdown(analysis.get('summary')) or 'Краткое заключение отсутствует.'
     technical=clean_markdown(analysis.get('technical_report'))
+    summary, actions = split_summary_actions(summary)
+    if actions:
+        technical = "## Рекомендации\n\n" + actions + "\n\n" + technical
     p=clean_markdown(analysis.get('priority_reason'))
     c=clean_markdown(analysis.get('confidence_reason'))
     reason='\n\n'.join(x for x in ('### Обоснование приоритета\n\n'+p if p else '', '### Обоснование уверенности\n\n'+c if c else '') if x)
     detail=(reason+'\n\n' if reason else '')+technical
-    opening='\n\n---\n\n<details>\n<summary>Показать технический отчёт</summary>\n\n'
+    opening='\n\n---\n\n<details>\n<summary>Показать ещё</summary>\n\n'
     closing='\n\n</details>'
     # Bound after decoration as HTML table markup adds overhead. Never cut generated tags.
     visible_budget=max_visible
@@ -307,6 +349,9 @@ def deliver(mode, analysis, cfg, chat_id, request, log, now=None):
         safe['compromise_status'] = 'undetermined'
     for field in ('summary', 'technical_report', 'priority_reason', 'confidence_reason'):
         safe[field] = remove_links(safe.get(field, ''))
+    safe["summary"], actions = split_summary_actions(safe["summary"])
+    if actions:
+        safe["technical_report"] = actions + "\n\n" + safe["technical_report"]
     limit = max(500, min(1800, int(cfg.get('telegram_max_chars', 1800))))
     text = telegram_summary_text(safe, min(950, int(cfg.get('telegram_summary_chars', 950))))
     parts = _safe_fallback_messages(text, LABELS[mode], limit)

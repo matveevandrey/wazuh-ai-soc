@@ -761,6 +761,86 @@ fi
     return once(source,marker,version+marker+"\n"+branch)
 
 
+def split_summary_actions(value):
+    """Partition recommendations in legacy summaries, keeping the rest visible."""
+    visible, actions = [], []
+    section = False
+    for line in value.splitlines():
+        label = line.strip().strip("#* :").casefold()
+        if label in ("рекомендации", "что проверить", "что сделать", "приоритетные действия",
+                     "первоочередные задачи", "следующие шаги"):
+            section = True
+            continue
+        if line.startswith("#"):
+            section = False
+        task = re.match(r"^\s*(?:\d+[.)]|[-*•])\s+(?:не\s+)?(?:проверить|проверьте|"
+                        r"сопоставить|сверить|уточнить|закрывать|закрыть|ограничить|"
+                        r"обновить|проанализировать|отдельно\s+сопоставить)\b", line, re.I)
+        (actions if section or task else visible).append(line)
+    # Older prompts put an action column in the visible table.
+    result = []
+    columns = []
+    for line in visible:
+        if not line.startswith("|"):
+            columns = []
+        else:
+            cells = _table_cells(line)
+            if not columns:
+                columns = [i for i,c in enumerate(cells)
+                           if c.strip("* ").casefold() in ("что проверить","что сделать","рекомендации")]
+            if columns:
+                keep = [c for i,c in enumerate(cells) if i not in columns]
+                tasks = [c for i,c in enumerate(cells) if i in columns]
+                if tasks and not all(re.fullmatch(r":?-{3,}:?",c) or
+                                     c.strip("* ").casefold() in ("что проверить","что сделать","рекомендации")
+                                     for c in tasks):
+                    actions.append("- " + " — ".join(keep[:1] + tasks))
+                line = "| " + " | ".join(keep) + " |" if keep else ""
+        result.append(line)
+    return "\n".join(result).strip(), "\n".join(actions).strip()
+
+
+def stage_telegram_layout(files):
+    import inspect
+    prompt_edits = {
+        "system": [(", ключевые рекомендации", ", основные факты"),
+                   (", затем 1–3 конкретные рекомендации", ". Все рекомендации помещай только в technical_report"),
+                   ("«Показать технический отчёт»", "«Показать ещё»")],
+        "patrol": [(" | Что проверить»","»"), ("; 1–3 приоритетных действия",". Приоритетные действия помещай только в technical_report")],
+        "daily": [(" и 1–3 первоочередные задачи","; первоочередные задачи помещай только в technical_report")],
+        "weekly": [(" и до трех задач",". Задачи помещай только в technical_report")],
+        "vulnerability": [(" | Что сделать»","»")],
+    }
+    for name, edits in prompt_edits.items():
+        path = CONF/"prompts"/(name+".txt")
+        original = path.read_text(encoding="utf-8")
+        updated = original
+        for old,new in edits:
+            updated = updated.replace(old,new)
+        if updated != original:
+            files[path] = updated
+    path = APP/"rich_reporting.py"
+    original = path.read_text(encoding="utf-8")
+    if "def split_summary_actions(" not in original:
+        text = once(original,"def _inline_table(value):",
+                    inspect.getsource(split_summary_actions)+"\n\ndef _inline_table(value):")
+        text = once(text,"<table bordered striped>","<table bordered striped compact>")
+        text = once(text,"<summary>Показать технический отчёт</summary>","<summary>Показать ещё</summary>")
+        anchor = "    p=clean_markdown(analysis.get('priority_reason'))"
+        text = once(text,anchor,'''    summary, actions = split_summary_actions(summary)
+    if actions:
+        technical = "## Рекомендации\\n\\n" + actions + "\\n\\n" + technical
+''' + anchor)
+        marker = "    limit = max(500,"
+        text = once(text,marker,'''    safe["summary"], actions = split_summary_actions(safe["summary"])
+    if actions:
+        safe["technical_report"] = actions + "\\n\\n" + safe["technical_report"]
+''' + marker)
+        compile(text,str(path),"exec")
+        files[path] = text
+    return files
+
+
 def stage_final_limit(files):
     analyst = APP/"analyst.py"
     original = analyst.read_text(encoding="utf-8")
@@ -778,7 +858,7 @@ def stage_final_limit(files):
         require(n==1 and json.loads(updated)==dict(config,final_max_output_tokens=16000),
                 "Unrecognized token limit configuration")
         files[cfg] = updated
-    return files
+    return stage_telegram_layout(files)
 
 
 def stage():
@@ -875,6 +955,7 @@ def stage_windows():
             "282693fd6c81b09bf058be1ecdf8cd5f33409c03782a4a3d131d38adb6ffdca7",
             "bf16f1b7e242a01029e4107b9838ef7492752d959db04e25069e978eefe20606",
             "c749df9b507427ac41804f2751fbd4bbcbee0b3e4d4ddc844209092d93360f03",
+            "e97cd4abf37d686007408e7d05a77611c5ed5a56d7f257666603dd5a89a9d806",
             "b5f925650f0631cc0ae526aca3bc3cde83628ea613409ddd24fbeb610f3180e8"},
             "Unrecognized installed policy runtime; local changes require review")
     if "from known_activity import live_plan, daily_windows, windows_report" in original:

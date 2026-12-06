@@ -139,6 +139,9 @@ class ReleaseTests(unittest.TestCase):
                 if path == conf / "config.json":
                     self.assertEqual(json.loads(data), dict(cfg, version="1.4.0", final_max_output_tokens=16000))
                 else:
+                    if path == conf / "prompts/system.txt":
+                        import re
+                        data = re.sub(r'mail\.[a-z0-9.-]+ \(', 'mail.example.invalid (', data)
                     self.assertEqual(data.encode(), files[Path("/") / path.relative_to(root)])
             for p, data in before.items():
                 if p not in changes:
@@ -148,7 +151,7 @@ class ReleaseTests(unittest.TestCase):
                         data = re.sub(rb'mail\.[a-z0-9.-]+ \(', b'mail.example.invalid (', data)
                     self.assertEqual(data, files[Path("/") / p.relative_to(root)])
             self.assertIn("preview-format|test-format)", changes[cli])
-            self.assertNotIn(app / "rich_reporting.py", changes)
+            self.assertIn(app / "rich_reporting.py", changes)
 
     def test_four_offline_rich_previews(self):
         folder = INSTALL["TREE"] / "opt/wazuh-ai"
@@ -159,6 +162,18 @@ class ReleaseTests(unittest.TestCase):
                 message = rich_preview.render_markdown(mode, rich_preview.demo(mode), now=instant)
                 self.assertIn("ZIMGUARD", message)
                 self.assertIn("ТЕСТОВОЕ СООБЩЕНИЕ", message)
+                front, details = message.split("<details>")
+                self.assertIn("<table bordered striped compact>", front)
+                self.assertNotIn("Рекомендации", front)
+                self.assertIn("<summary>Показать ещё</summary>", details)
+                self.assertIn("Проверить отображение таблицы", details)
+            sample = rich_preview.demo("patrol")
+            sample.update(summary="Факт.\n\n| Сервер | Что проверить |\n|---|---|\n| SQL01 | Доступ к БД |\n\n1. Сверить журналы.",technical_report="")
+            front, details = rich_preview.render_markdown("patrol",sample,now=instant).split("<details>")
+            self.assertIn("SQL01", front)
+            for action in ("Доступ к БД", "Сверить журналы"):
+                self.assertNotIn(action, front)
+                self.assertIn(action, details)
 
 
 if __name__ == "__main__":
