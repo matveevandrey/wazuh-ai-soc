@@ -1,0 +1,130 @@
+#!/bin/bash
+
+set -euo pipefail
+
+DATA="/mnt/data/wazuh-ai"
+
+case "${1:-status}" in
+
+    status)
+        echo "========== MCP =========="
+        systemctl is-active \
+            wazuh-mcp \
+            wazuh-mcp-gateway
+
+        echo
+        echo "========== SOC TIMERS =========="
+        systemctl list-timers \
+            'wazuh-ai-*.timer' \
+            --all --no-pager
+
+        echo
+        echo "========== SOC SERVICES =========="
+        systemctl list-units \
+            'wazuh-ai-*.service' \
+            --all --no-pager
+        ;;
+
+    check|patrol|daily|vulnerability|weekly|maintenance)
+        MODE="$1"
+
+        echo "Starting SOC mode: $MODE"
+
+        systemctl start \
+            "wazuh-ai-$MODE.service"
+
+        journalctl \
+            -u "wazuh-ai-$MODE.service" \
+            -n 40 --no-pager
+        ;;
+
+    logs)
+        MODE="${2:-patrol}"
+
+        case "$MODE" in
+            check|patrol|daily|vulnerability|weekly|maintenance)
+                journalctl \
+                    -u "wazuh-ai-$MODE.service" \
+                    -n 100 --no-pager
+                ;;
+            *)
+                echo "Invalid mode"
+                exit 1
+                ;;
+        esac
+        ;;
+
+    reports)
+        find "$DATA/reports" \
+            -type f -name '*.md' \
+            -printf '%TY-%Tm-%Td %TH:%TM %p\n' \
+            | sort -r
+        ;;
+
+    latest)
+        MODE="${2:-daily}"
+
+        case "$MODE" in
+            patrol|daily|vulnerability|weekly)
+                FILE=$(find "$DATA/reports/$MODE" \
+                    -maxdepth 1 \
+                    -type f -name '*.md' \
+                    -printf '%T@ %p\n' \
+                    | sort -nr \
+                    | sed -n '1s/^[^ ]* //p')
+
+                if [ -z "$FILE" ]; then
+                    echo "No reports found"
+                    exit 1
+                fi
+
+                cat "$FILE"
+                ;;
+            *)
+                echo "Invalid mode"
+                exit 1
+                ;;
+        esac
+        ;;
+
+    disable)
+        for MODE in patrol daily vulnerability weekly maintenance; do
+            systemctl disable --now \
+                "wazuh-ai-$MODE.timer"
+        done
+
+        echo "SOC timers disabled."
+        echo "MCP and gateway unchanged."
+        ;;
+
+    enable)
+        for MODE in patrol daily vulnerability weekly maintenance; do
+            systemctl enable --now \
+                "wazuh-ai-$MODE.timer"
+        done
+
+        echo "SOC timers enabled."
+        ;;
+
+    version)
+        echo "Wazuh AI SOC 1.1.0"
+        ;;
+
+    *)
+        echo "Usage:"
+        echo "  wazuh-ai-soc status"
+        echo "  wazuh-ai-soc check"
+        echo "  wazuh-ai-soc patrol"
+        echo "  wazuh-ai-soc daily"
+        echo "  wazuh-ai-soc vulnerability"
+        echo "  wazuh-ai-soc weekly"
+        echo "  wazuh-ai-soc maintenance"
+        echo "  wazuh-ai-soc logs [mode]"
+        echo "  wazuh-ai-soc reports"
+        echo "  wazuh-ai-soc latest [mode]"
+        echo "  wazuh-ai-soc enable"
+        echo "  wazuh-ai-soc disable"
+        echo "  wazuh-ai-soc version"
+        exit 1
+        ;;
+esac

@@ -1,0 +1,11 @@
+[Unit]
+Description=Wazuh AI SOC timer - patrol
+
+[Timer]
+OnCalendar=*-*-* *:00,15,30,45:00
+Persistent=true
+AccuracySec=30s
+Unit=wazuh-ai-patrol.service
+
+[Install]
+WantedBy=timers.target

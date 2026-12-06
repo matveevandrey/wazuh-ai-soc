@@ -1,0 +1,52 @@
+# MCP для Wazuh AI SOC
+
+## Действующая установка
+
+Архив проекта фиксирует две службы, `wazuh-mcp.service` и `wazuh-mcp-gateway.service`. SOC использует Python из `/opt/wazuh-mcp/venv` и дополнительную группу `wazuh-mcp-runtime`. Исходные команды установки этих двух служб в архиве отсутствуют. На существующей системе начните с проверки:
+
+```bash
+systemctl is-active wazuh-mcp.service wazuh-mcp-gateway.service
+systemctl show wazuh-ai-patrol.service -p User -p Group -p SupplementaryGroups
+/opt/wazuh-mcp/venv/bin/python -c 'from mcp import ClientSession; from mcp.client.streamable_http import streamablehttp_client'
+```
+
+Клиент SOC читает три поля из локального файла учётных данных, переданного через systemd. Поле `mcp_auth_url` указывает адрес обмена API-ключа на токен, `mcp_api_key` содержит ключ, а `mcp_url` указывает конечную точку Streamable HTTP. Клиент отправляет POST с JSON-полем `api_key`, читает `access_token` и использует Bearer-аутентификацию.
+
+При подключении должны быть доступны `get_wazuh_alerts`, `get_wazuh_agents` и `get_wazuh_vulnerability_summary`. Архивная команда `wazuh-ai-soc check` также обращается к OpenAI. Для отдельной проверки MCP используйте перечисление инструментов в вашем MCP-клиенте. [Код подключения](../../historical/soc-1.2.0-r1/opt/wazuh-ai/analyst.py)
+
+## Новый узел с Docker Compose
+
+Ниже приведён отдельный вариант установки сервера gensecaihq для нового узла. Он предоставляет нужные интерфейсы MCP. Создание исторического шлюза, служб systemd SOC и среды Python клиента в эти шаги не входит. На узле потребуются Git, Docker Compose v2 и доступ по сети к Wazuh Manager и Indexer. [Инструкция проекта MCP](https://github.com/gensecaihq/Wazuh-MCP-Server/tree/v5.1.1)
+
+1. Получите выбранную версию и создайте локальную конфигурацию:
+
+   ```bash
+   git clone --branch v5.1.1 --depth 1 https://github.com/gensecaihq/Wazuh-MCP-Server.git
+   cd Wazuh-MCP-Server
+   umask 077
+   cp .env.example .env
+   chmod 600 .env
+   ```
+
+2. В `.env` задайте адрес и учётную запись Manager через `WAZUH_HOST`, `WAZUH_USER`, `WAZUH_PASS`. Для выборки событий и уязвимостей заполните `WAZUH_INDEXER_HOST`, `WAZUH_INDEXER_USER`, `WAZUH_INDEXER_PASS`. Обеим учётным записям дайте права на чтение необходимых данных. Для внутреннего центра сертификации смонтируйте его сертификат в контейнер в режиме чтения и укажите путь внутри контейнера в `WAZUH_CA_BUNDLE`. Имена узлов должны соответствовать сертификатам. [Параметры конфигурации](https://github.com/gensecaihq/Wazuh-MCP-Server/blob/v5.1.1/.env.example)
+
+3. При первоначальном создании `.env` добавьте ключи один раз. Сохраните область доступа `wazuh:read` и привязку порта к loopback.
+
+   ```bash
+   python3 - <<'PY' >> .env
+   import secrets
+   print("AUTH_SECRET_KEY=" + secrets.token_hex(32))
+   print("MCP_API_KEY=wazuh_" + secrets.token_urlsafe(32))
+   print("MCP_API_KEY_SCOPES=wazuh:read")
+   PY
+   ```
+
+4. Запустите сервис и проверьте готовность:
+
+   ```bash
+   docker compose up -d
+   curl -fsS http://127.0.0.1:3000/health
+   curl -fsS http://127.0.0.1:3000/ready
+   ```
+
+5. Для клиента на этом же узле задайте `mcp_auth_url=http://127.0.0.1:3000/auth/token`, `mcp_url=http://127.0.0.1:3000/mcp` и передайте значение `MCP_API_KEY` через локальное хранилище учётных данных SOC. Для клиента на другом узле используйте HTTPS-шлюз с доверенным сертификатом. Проверьте аутентификацию и наличие трёх инструментов, перечисленных выше. [Эксплуатация MCP](https://github.com/gensecaihq/Wazuh-MCP-Server/blob/v5.1.1/docs/OPERATIONS.md)

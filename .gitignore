@@ -221,3 +221,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local SOC credentials, evidence and backups
+credentials.json
+.env
+*.pem
+*.key
+id_rsa*
+*.tar.gz
+wazuh-health-audit-*
+reports/
+state/

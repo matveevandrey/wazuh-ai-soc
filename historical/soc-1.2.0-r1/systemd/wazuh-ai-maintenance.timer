@@ -1,0 +1,11 @@
+[Unit]
+Description=Wazuh AI SOC timer - maintenance
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+AccuracySec=30s
+Unit=wazuh-ai-maintenance.service
+
+[Install]
+WantedBy=timers.target
