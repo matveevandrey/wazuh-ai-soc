@@ -28,7 +28,7 @@ CREDENTIALS = ("indexer_url", "indexer_user", "indexer_password", "mcp_url",
 def payload():
     files = [APP / (n + ".py") for n in
              ("soc", "analyst", "reporting", "rich_reporting", "rich_preview", "telegram_format", "known_activity")]
-    files.extend([CLI, CONF / "config.json", CONF / "policies.json"])
+    files.extend([CLI, CONF / "config.json", CONF / "CONFIG.md", CONF / "policies.json"])
     files.extend(CONF / "prompts" / (n + ".txt") for n in
                  ("system", *TIMED[:4], "briefing-nps", "briefing-groups"))
     files.extend(CONF / "known-activity" / n for n in
