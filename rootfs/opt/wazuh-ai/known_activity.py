@@ -910,6 +910,231 @@ def runtime_settings(config, directory):
     return data
 
 
+def stage_mcp_results(files):
+    path = APP/"analyst.py"
+    text = files[path] if path in files else path.read_text(encoding="utf-8")
+    if "def prepare_tool_result(" in text:
+        return files
+    text = once(text, r"""def clean(value):
+
+    if isinstance(value, dict):
+
+        return {
+            key: clean(item)
+            for key, item in value.items()
+            if not SECRET_FIELDS.search(str(key))
+            and key not in {
+                "full_log",
+                "previous_output",
+                "raw_log",
+                "raw_event"
+            }
+        }
+
+    if isinstance(value, list):
+        return [clean(item) for item in value]
+
+    if isinstance(value, str):
+
+        if value.lstrip().startswith(("{", "[")):
+
+            try:
+                return clean(json.loads(value))
+            except ValueError:
+                pass
+
+        value = SECRET_TEXT.sub(
+            "[REDACTED]", value
+        )
+
+        value = SENSITIVE_LOG.sub(
+            "[REDACTED]", value
+        )
+
+        return value[:4000]
+
+    return value
+
+""", r"""def clean(value, *, string_limit=4000):
+
+    if isinstance(value, dict):
+
+        return {
+            key: clean(item, string_limit=string_limit)
+            for key, item in value.items()
+            if not SECRET_FIELDS.search(str(key))
+            and key not in {
+                "full_log",
+                "previous_output",
+                "raw_log",
+                "raw_event"
+            }
+        }
+
+    if isinstance(value, list):
+        return [clean(item, string_limit=string_limit) for item in value]
+
+    if isinstance(value, str):
+
+        if value.lstrip().startswith(("{", "[")):
+
+            try:
+                return clean(json.loads(value), string_limit=string_limit)
+            except ValueError:
+                pass
+
+        # MCP tools can return a label followed by a formatted JSON document.
+        if string_limit is None:
+            label, newline, body = value.partition("\n")
+            if newline and label.endswith(":") and body.lstrip().startswith(("{", "[")):
+                try:
+                    parsed = json.loads(body)
+                except ValueError:
+                    pass
+                else:
+                    value = label + newline + json.dumps(
+                        clean(parsed, string_limit=None), ensure_ascii=False, separators=(",", ":")
+                    )
+
+        value = SECRET_TEXT.sub(
+            "[REDACTED]", value
+        )
+
+        value = SENSITIVE_LOG.sub(
+            "[REDACTED]", value
+        )
+
+        return value[:string_limit]
+
+    return value
+
+""")
+    text = once(text, r"""async def get_token(creds):""", r"""def bounded_tool_text(text, per_call, remaining):
+    cap = max(0, min(per_call, remaining))
+    if len(text) <= cap:
+        return text, "none"
+    limits = []
+    if per_call <= remaining:
+        limits.append("max_tool_result_chars")
+    if remaining <= per_call:
+        limits.append("max_total_tool_chars")
+    marker = "\n[LOCAL RESULT TRUNCATED]"
+    if cap < len(marker):
+        return text[:cap], "+".join(limits)
+    return text[:cap-len(marker)] + marker, "+".join(limits)
+
+
+def prepare_tool_result(payload, per_call, remaining):
+    def serialize(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    raw_chars = len(serialize(payload))
+    cleaned = serialize(clean(payload, string_limit=None))
+    result, limit = bounded_tool_text(cleaned, per_call, remaining)
+    return result, raw_chars, len(cleaned), limit
+
+
+async def get_token(creds):""")
+    text = once(text, r"""                        if (
+                            call.name not in allowed
+                            or remaining <= 0
+                            or usage["tool_calls"]
+                            >= cfg["max_tool_calls"]
+                        ):
+
+                            result = (
+                                "Tool unavailable or "
+                                "local limit reached."
+                            )
+
+                        else:
+
+                            usage["tool_calls"] += 1
+
+                            tool_start = time.monotonic()
+
+""", r"""                        raw_chars = cleaned_chars = None
+                        tool_start = time.monotonic()
+                        per_call = cfg["max_tool_result_chars"]
+                        if (
+                            call.name not in allowed
+                            or remaining <= 0
+                            or usage["tool_calls"]
+                            >= cfg["max_tool_calls"]
+                        ):
+
+                            if call.name not in allowed:
+                                limit = "tool_unavailable"
+                            elif remaining <= 0:
+                                limit = "max_total_tool_chars"
+                            else:
+                                limit = "max_tool_calls"
+                            result, size_limit = bounded_tool_text(
+                                "Tool unavailable or local limit reached.", per_call, remaining
+                            )
+                            if size_limit != "none" and size_limit != limit:
+                                limit += "+" + size_limit
+                        else:
+                            usage["tool_calls"] += 1
+""")
+    text = once(text, r"""                                result = compact(
+                                    output.model_dump(
+                                        mode="json",
+                                        exclude_none=True
+                                    ),
+                                    min(
+                                        remaining,
+                                        cfg[
+                                            "max_tool_result_chars"
+                                        ]
+                                    )
+                                )
+
+                            except Exception as exc:
+
+                                usage["tool_errors"] += 1
+
+                                result = (
+                                    "MCP error: "
+                                    + type(exc).__name__
+                                )
+
+                            usage["tool_result_chars"] += (
+                                len(result)
+                            )
+
+                            LOG.info(
+                                "MCP tool=%s duration=%.2fs chars=%d",
+                                call.name,
+                                time.monotonic()-tool_start,
+                                len(result)
+                            )
+
+""", r"""                                result, raw_chars, cleaned_chars, limit = prepare_tool_result(
+                                    output.model_dump(mode="json", exclude_none=True),
+                                    per_call, remaining
+                                )
+                            except Exception as exc:
+                                usage["tool_errors"] += 1
+                                result, limit = bounded_tool_text(
+                                    "MCP error: " + type(exc).__name__, per_call, remaining
+                                )
+
+                        usage["tool_result_chars"] += len(result)
+                        LOG.info(
+                            "MCP tool=%s duration=%.2fs chars=%d raw_chars=%s "
+                            "cleaned_chars=%s sent_chars=%d limit=%s",
+                            call.name if call.name in allowed else "unavailable",
+                            time.monotonic()-tool_start, len(result),
+                            raw_chars, cleaned_chars, len(result), limit
+                        )
+
+""")
+    compile(text,str(path),"exec")
+    files[path] = text
+    return files
+
+
 def stage_llm(files):
     cfg = CONF/"config.json"
     text = files[cfg] if cfg in files else cfg.read_text(encoding="utf-8")
@@ -948,7 +1173,7 @@ def stage_llm(files):
         text = once(text, call, '    effort = cfg.get("reasoning_effort")\n    reasoning_options = {"reasoning": {"effort": effort}} if effort else {}\n\n' + call)
         files[analyst] = text.replace(marker,marker+"\n"+option)
         compile(files[analyst],str(analyst),"exec")
-    return files
+    return stage_mcp_results(files)
 
 
 def stage_final_limit(files):
@@ -1061,6 +1286,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "7870072a1fd893320630ef0d311358bf5fbd1320fe1d88dc33786187777597bf",
             "d38519a77f774ed2ada28e4192f1dc7982d5097a3af0e87ea4758cc362e69918",
             "f36d8cfd7de07fa69a3a3005ab0f02380e2de98083f6eef5f9d2fa3c3cad8a8c",
             "b8d7cecc22cdc9818314d598f2528f51177d8ef83e57ff9938f3f9dd8d190fb5",

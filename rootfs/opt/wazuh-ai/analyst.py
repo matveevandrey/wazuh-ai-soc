@@ -72,12 +72,12 @@ SENSITIVE_LOG = re.compile(
     r"[^\s,;]+"
 )
 
-def clean(value):
+def clean(value, *, string_limit=4000):
 
     if isinstance(value, dict):
 
         return {
-            key: clean(item)
+            key: clean(item, string_limit=string_limit)
             for key, item in value.items()
             if not SECRET_FIELDS.search(str(key))
             and key not in {
@@ -89,16 +89,29 @@ def clean(value):
         }
 
     if isinstance(value, list):
-        return [clean(item) for item in value]
+        return [clean(item, string_limit=string_limit) for item in value]
 
     if isinstance(value, str):
 
         if value.lstrip().startswith(("{", "[")):
 
             try:
-                return clean(json.loads(value))
+                return clean(json.loads(value), string_limit=string_limit)
             except ValueError:
                 pass
+
+        # MCP tools can return a label followed by a formatted JSON document.
+        if string_limit is None:
+            label, newline, body = value.partition("\n")
+            if newline and label.endswith(":") and body.lstrip().startswith(("{", "[")):
+                try:
+                    parsed = json.loads(body)
+                except ValueError:
+                    pass
+                else:
+                    value = label + newline + json.dumps(
+                        clean(parsed, string_limit=None), ensure_ascii=False, separators=(",", ":")
+                    )
 
         value = SECRET_TEXT.sub(
             "[REDACTED]", value
@@ -108,7 +121,7 @@ def clean(value):
             "[REDACTED]", value
         )
 
-        return value[:4000]
+        return value[:string_limit]
 
     return value
 
@@ -126,6 +139,31 @@ def compact(value, limit):
         return text[:max(0, limit-len(marker))] + marker
 
     return text
+
+def bounded_tool_text(text, per_call, remaining):
+    cap = max(0, min(per_call, remaining))
+    if len(text) <= cap:
+        return text, "none"
+    limits = []
+    if per_call <= remaining:
+        limits.append("max_tool_result_chars")
+    if remaining <= per_call:
+        limits.append("max_total_tool_chars")
+    marker = "\n[LOCAL RESULT TRUNCATED]"
+    if cap < len(marker):
+        return text[:cap], "+".join(limits)
+    return text[:cap-len(marker)] + marker, "+".join(limits)
+
+
+def prepare_tool_result(payload, per_call, remaining):
+    def serialize(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    raw_chars = len(serialize(payload))
+    cleaned = serialize(clean(payload, string_limit=None))
+    result, limit = bounded_tool_text(cleaned, per_call, remaining)
+    return result, raw_chars, len(cleaned), limit
+
 
 async def get_token(creds):
 
@@ -395,6 +433,9 @@ async def analyze(
                             - usage["tool_result_chars"]
                         )
 
+                        raw_chars = cleaned_chars = None
+                        tool_start = time.monotonic()
+                        per_call = cfg["max_tool_result_chars"]
                         if (
                             call.name not in allowed
                             or remaining <= 0
@@ -402,17 +443,19 @@ async def analyze(
                             >= cfg["max_tool_calls"]
                         ):
 
-                            result = (
-                                "Tool unavailable or "
-                                "local limit reached."
+                            if call.name not in allowed:
+                                limit = "tool_unavailable"
+                            elif remaining <= 0:
+                                limit = "max_total_tool_chars"
+                            else:
+                                limit = "max_tool_calls"
+                            result, size_limit = bounded_tool_text(
+                                "Tool unavailable or local limit reached.", per_call, remaining
                             )
-
+                            if size_limit != "none" and size_limit != limit:
+                                limit += "+" + size_limit
                         else:
-
                             usage["tool_calls"] += 1
-
-                            tool_start = time.monotonic()
-
                             try:
 
                                 arguments = json.loads(
@@ -454,38 +497,24 @@ async def analyze(
                                 ):
                                     usage["tool_errors"] += 1
 
-                                result = compact(
-                                    output.model_dump(
-                                        mode="json",
-                                        exclude_none=True
-                                    ),
-                                    min(
-                                        remaining,
-                                        cfg[
-                                            "max_tool_result_chars"
-                                        ]
-                                    )
+                                result, raw_chars, cleaned_chars, limit = prepare_tool_result(
+                                    output.model_dump(mode="json", exclude_none=True),
+                                    per_call, remaining
                                 )
-
                             except Exception as exc:
-
                                 usage["tool_errors"] += 1
-
-                                result = (
-                                    "MCP error: "
-                                    + type(exc).__name__
+                                result, limit = bounded_tool_text(
+                                    "MCP error: " + type(exc).__name__, per_call, remaining
                                 )
 
-                            usage["tool_result_chars"] += (
-                                len(result)
-                            )
-
-                            LOG.info(
-                                "MCP tool=%s duration=%.2fs chars=%d",
-                                call.name,
-                                time.monotonic()-tool_start,
-                                len(result)
-                            )
+                        usage["tool_result_chars"] += len(result)
+                        LOG.info(
+                            "MCP tool=%s duration=%.2fs chars=%d raw_chars=%s "
+                            "cleaned_chars=%s sent_chars=%d limit=%s",
+                            call.name if call.name in allowed else "unavailable",
+                            time.monotonic()-tool_start, len(result),
+                            raw_chars, cleaned_chars, len(result), limit
+                        )
 
                         inputs.append({
                             "type": "function_call_output",

@@ -61,6 +61,38 @@ class ReleaseTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     resolve(settings,root)
 
+    def test_mcp_response_sizes_redaction_and_limits(self):
+        from unittest.mock import MagicMock
+        folder = INSTALL["TREE"] / "opt/wazuh-ai"
+        modules = {name: MagicMock() for name in
+                   ("httpx", "openai", "mcp", "mcp.client", "mcp.client.streamable_http")}
+        with patch.dict(sys.modules, modules):
+            analyst = runpy.run_path(str(folder / "analyst.py"))
+        prepare = analyst["prepare_tool_result"]
+        long_text = "Ж" * 5100 + " tail password=do-not-share"
+        payload = {"content": [{"text": long_text}], "api_key": "do-not-share"}
+        result, raw, cleaned, limit = prepare(payload, 12000, 48000)
+        self.assertIn("tail [REDACTED]", result)
+        self.assertNotIn("do-not-share", result)
+        self.assertEqual(raw, len(json.dumps(payload,ensure_ascii=False,separators=(",",":"))))
+        self.assertEqual((cleaned,limit),(len(result),"none"))
+        self.assertEqual(len(analyst["clean"](long_text)),4000)
+        labelled = {"text": "Aggregated Alerts:\n" + json.dumps(
+            {"detail":long_text,"password":"do-not-share","raw_event":"do-not-share"})}
+        safe = prepare(labelled,12000,48000)[0]
+        self.assertIn("tail", safe)
+        self.assertNotIn("do-not-share", safe)
+        for single, remaining, reason in (
+            (900,3000,"max_tool_result_chars"), (3000,900,"max_total_tool_chars"),
+            (5,5,"max_tool_result_chars+max_total_tool_chars"), (100,0,"max_total_tool_chars")
+        ):
+            limited, measured, after, applied = prepare(payload,single,remaining)
+            self.assertEqual((len(limited),measured,after,applied),
+                             (min(single,remaining),raw,cleaned,reason))
+            if len(limited) >= 24:
+                self.assertTrue(limited.endswith("[LOCAL RESULT TRUNCATED]"))
+        self.assertEqual(prepare(payload,cleaned,cleaned)[3],"none")
+
     def test_install_settings(self):
         files = INSTALL["payload"]()
         cfgpath = INSTALL["CONF"]/"config.json"
