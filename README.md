@@ -27,7 +27,7 @@ wazuh-ai-soc policies list
 
 - [Исходники SOC 1.2.0 R1](historical/soc-1.2.0-r1/) восстановлены из архива 1.1.1 и исторического установщика R1. Здесь находятся аналитик, патруль, форматирование Telegram, промпты, CLI и файлы systemd.
 - [Исторический установщик 1.2.0 R1](historical/wazuh-ai-soc-1.2.0-upgrade-r1.sh) предназначен для версии 1.1.1.
-- [Установка и проверка MCP](docs/additional/mcp-installation.md) описывает требования клиента SOC и отдельное развёртывание MCP.
+- В исходной установке SOC использовался **GenSecAI Wazuh MCP Server**. [Проверка действующей установки и развёртывание GenSecAI на новом узле](docs/additional/mcp-installation.md)
 
 ## Статус проверки
 

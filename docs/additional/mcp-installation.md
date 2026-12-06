@@ -1,4 +1,6 @@
-# MCP для Wazuh AI SOC
+# GenSecAI Wazuh MCP Server для Wazuh AI SOC
+
+В исходной установке Wazuh AI SOC использовался **GenSecAI Wazuh MCP Server**. [Репозиторий GenSecAI](https://github.com/gensecaihq/Wazuh-MCP-Server)
 
 ## Действующая установка
 
@@ -14,7 +16,9 @@ systemctl show wazuh-ai-patrol.service -p User -p Group -p SupplementaryGroups
 
 При подключении должны быть доступны `get_wazuh_alerts`, `get_wazuh_agents` и `get_wazuh_vulnerability_summary`. Архивная команда `wazuh-ai-soc check` также обращается к OpenAI. Для отдельной проверки MCP используйте перечисление инструментов в вашем MCP-клиенте. [Код подключения](../../historical/soc-1.2.0-r1/opt/wazuh-ai/analyst.py)
 
-## Новый узел с Docker Compose
+## Новый узел с Docker Compose (v5.1.1)
+
+Версия v5.1.1 выбрана для инструкции ниже. Точная версия GenSecAI на исходном узле и команды установки шлюза по доступному архиву не установлены.
 
 Ниже приведён отдельный вариант установки сервера gensecaihq для нового узла. Он предоставляет нужные интерфейсы MCP. Создание исторического шлюза, служб systemd SOC и среды Python клиента в эти шаги не входит. На узле потребуются Git, Docker Compose v2 и доступ по сети к Wazuh Manager и Indexer. [Инструкция проекта MCP](https://github.com/gensecaihq/Wazuh-MCP-Server/tree/v5.1.1)
 
