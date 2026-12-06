@@ -93,6 +93,24 @@ class ReleaseTests(unittest.TestCase):
                 self.assertTrue(limited.endswith("[LOCAL RESULT TRUNCATED]"))
         self.assertEqual(prepare(payload,cleaned,cleaned)[3],"none")
 
+    def test_auth_scope(self):
+        windows = UPGRADE["auth_windows"]
+        args = UPGRADE["auth_arguments"]
+        ctx = dict(start="2026-12-06T13:00:00+00:00",end="2026-12-06T13:10:00+00:00",
+                   candidates=[dict(agent_id="008",rule_id="auth_correlation",
+                                    latest_failure="2026-12-06T13:01:00+00:00",
+                                    latest="2026-12-06T13:09:00+00:00")])
+        scopes = windows("patrol",ctx)
+        group = "authentication_failed"
+        query = args(dict(agent_id="008",group=group,limit=4),scopes)
+        self.assertEqual(query,dict(agent_id="008",rule_groups=[group],limit=4,compact=False,
+                                    timestamp_start=ctx["start"],timestamp_end="2026-12-06T13:03:30+00:00"))
+        with self.assertRaises(ValueError):
+            args(dict(agent_id="8",group=group,limit=4),scopes)
+        ctx["candidates"][0].pop("latest_failure")
+        self.assertEqual(windows("patrol",ctx)["008"][1],"2026-12-06T13:09:59.999999+00:00")
+        self.assertFalse(windows("daily",ctx))
+
     def test_auth_candidate_name(self):
         import ast
         path = INSTALL["TREE"] / "opt/wazuh-ai/soc.py"
@@ -106,7 +124,7 @@ class ReleaseTests(unittest.TestCase):
                 "terms":{"field":"agent.name","exclude":[""],"size":1,"order":{"last_seen":"desc"}},
                 "aggs":{"last_seen":{"max":{"field":"timestamp"}}}
             })
-            return [dict(key={"agent":aid},failed={"doc_count":12},success={"doc_count":3},
+            return [dict(key={"agent":aid},failed={"doc_count":12,"latest_failure":{"value":900}},success={"doc_count":3},
                          latest={"value":1000},latest_name={"buckets":names})
                     for aid,names in [("008",[{"key":"mail.example"}]),("009",[])]]
         env = dict(CFG=dict(special_rule_ids=[],max_patrol_buckets=100,failed_auth_threshold=10),

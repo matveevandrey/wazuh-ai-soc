@@ -1135,6 +1135,85 @@ async def get_token(creds):""")
     return files
 
 
+AUTH_TOOL = "get_auth_events"
+AUTH_GROUPS = ("authentication_failed", "authentication_success")
+
+
+def auth_windows(mode, context):
+    rows = [c for c in context.get("candidates", []) if c.get("rule_id") == "auth_correlation"]
+    if mode != "patrol" or not rows:
+        return {}
+    start, end = instant(context["start"]), instant(context["end"])
+    windows = {}
+    for c in rows:
+        anchor = instant(c.get("latest_failure") or c["latest"])
+        if start <= anchor < end:
+            # MCP uses inclusive bounds; the patrol window is half-open.
+            lower = max(start, anchor - timedelta(minutes=2, seconds=30))
+            upper = min(end - timedelta(microseconds=1), anchor + timedelta(minutes=2, seconds=30))
+            windows[c["agent_id"]] = (lower.isoformat(), upper.isoformat())
+    return windows
+
+
+def auth_definition(windows):
+    return {"type":"function", "name":AUTH_TOOL,
+            "description":"Проверить ошибки или успешные входы одного агента около последней ошибки.",
+            "parameters":{"type":"object","additionalProperties":False,"properties":{
+                "agent_id":{"type":"string","enum":list(windows)},
+                "group":{"type":"string","enum":list(AUTH_GROUPS)},
+                "limit":{"type":"integer","minimum":1,"maximum":50}},
+                "required":["agent_id","group","limit"]},"strict":True}
+
+
+def auth_arguments(args, windows):
+    agent, group = args.get("agent_id"), args.get("group")
+    limit = args.get("limit")
+    require(agent in windows and group in AUTH_GROUPS, "Unknown authentication candidate or event group")
+    require(type(limit) is int and 1 <= limit <= 50, "Invalid authentication sample size")
+    lower, upper = windows[agent]
+    return dict(agent_id=agent, timestamp_start=lower, timestamp_end=upper,
+                rule_groups=[group], compact=False, limit=limit)
+
+
+AUTH_GUIDANCE = 'Для auth_correlation используй get_auth_events: выбери конкретного агента, запроси небольшую выборку authentication_failed, затем authentication_success на том же агенте. Инструмент сам ограничивает окно последней ошибкой ±2 мин 30 с и границами патруля. Не используй общие поиски для проверки этой гипотезы. В смешанном патруле сохрани приоритет более опасных кандидатов. Сопоставь порядок «ошибка → успех», целевого пользователя с доменом, источник (IP или рабочую станцию) и идентификатор сеанса, если он применим к обоим событиям. Не путай инициатора с целевой учётной записью, сеансы разных систем и служебные значения вроде 0x0. Назови совпавшие поля и расхождения. Если идентификатор сеанса отсутствует, укажи это и не утверждай общий сеанс. Если выборка неполна, события противоречат друг другу или кандидат не проверен, прямо обозначь ограничение. Не считай отсутствие пары в этом окне доказательством отсутствия атаки.'
+
+
+def stage_auth_evidence(files):
+    path = APP/"soc.py"
+    text = files[path] if path in files else path.read_text(encoding="utf-8")
+    if '                    "rule.groups": "authentication_failed"\n                }\n            },\n            "aggs": {"latest_failure": {"max": {"field": "timestamp"}}}' not in text:
+        text = once(text, '                    "rule.groups": "authentication_failed"\n                }\n            }',
+                    '                    "rule.groups": "authentication_failed"\n                }\n            },\n            "aggs": {"latest_failure": {"max": {"field": "timestamp"}}}')
+        text = once(text, '            "reason": "authentication_heuristic"',
+                    '            "latest_failure": stamp(datetime.fromtimestamp(\n                bucket["failed"]["latest_failure"]["value"] / 1000, tz=timezone.utc\n            )),\n            "reason": "authentication_heuristic"')
+        compile(text,str(path),"exec")
+        files[path] = text
+    path = APP/"analyst.py"
+    text = files[path] if path in files else path.read_text(encoding="utf-8")
+    if '            from known_activity import AUTH_TOOL, auth_arguments, auth_definition, auth_windows\n            windows = auth_windows(mode, context)\n            auth_only = bool(windows) and all(\n                c.get("rule_id") == "auth_correlation" for c in context["candidates"]\n            )\n            if windows:\n                backend = allowed.get("get_wazuh_alerts")\n                required = {"agent_id", "timestamp_start", "timestamp_end", "rule_groups", "compact", "limit"}\n                if not backend or not required.issubset(backend.inputSchema.get("properties", {})):\n                    LOG.warning("Scoped authentication evidence unavailable: missing MCP filters")\n                    windows = {}\n                    instructions += "\\nИнструмент проверки auth_correlation недоступен. Отметь эти группы непроверенными."\n\n            if not allowed:' not in text:
+        text = once(text, '            if not allowed:',
+                    '            from known_activity import AUTH_TOOL, auth_arguments, auth_definition, auth_windows\n            windows = auth_windows(mode, context)\n            auth_only = bool(windows) and all(\n                c.get("rule_id") == "auth_correlation" for c in context["candidates"]\n            )\n            if windows:\n                backend = allowed.get("get_wazuh_alerts")\n                required = {"agent_id", "timestamp_start", "timestamp_end", "rule_groups", "compact", "limit"}\n                if not backend or not required.issubset(backend.inputSchema.get("properties", {})):\n                    LOG.warning("Scoped authentication evidence unavailable: missing MCP filters")\n                    windows = {}\n                    instructions += "\\nИнструмент проверки auth_correlation недоступен. Отметь эти группы непроверенными."\n\n            if not allowed:')
+        text = once(text, '                for tool in allowed.values()\n            ]',
+                    '                for tool in allowed.values()\n                if not auth_only\n            ]\n            if windows:\n                definitions.append(auth_definition(windows))')
+        text = once(text, '                        if (\n                            call.name not in allowed',
+                    '                        scoped = bool(windows) and call.name == AUTH_TOOL\n                        available = scoped or (not auth_only and call.name in allowed)\n                        backend_name = "get_wazuh_alerts" if scoped else call.name\n                        if (\n                            not available')
+        text = once(text, '                            if call.name not in allowed:',
+                    '                            if not available:')
+        text = once(text, '                                for key in ("limit", "size"):',
+                    '                                if scoped:\n                                    arguments = auth_arguments(arguments, windows)\n                                    LOG.info("Auth evidence agent=%s group=%s start=%s end=%s",\n                                             arguments["agent_id"], arguments["rule_groups"][0],\n                                             arguments["timestamp_start"], arguments["timestamp_end"])\n\n                                for key in ("limit", "size"):')
+        text = once(text, '                                        call.name,\n                                        arguments=arguments',
+                    '                                        backend_name,\n                                        arguments=arguments')
+        text = once(text, 'call.name if call.name in allowed else "unavailable"',
+                    'backend_name if available else "unavailable"')
+        compile(text,str(path),"exec")
+        files[path] = text
+    path = CONF/"prompts/patrol.txt"
+    text = files[path] if path in files else path.read_text(encoding="utf-8")
+    if AUTH_GUIDANCE not in text:
+        files[path] = text.rstrip()+"\n\n"+AUTH_GUIDANCE+"\n"
+    return files
+
+
 def stage_llm(files):
     cfg = CONF/"config.json"
     text = files[cfg] if cfg in files else cfg.read_text(encoding="utf-8")
@@ -1209,7 +1288,7 @@ def stage_final_limit(files):
         require(n==1 and json.loads(updated)==dict(config,final_max_output_tokens=16000),
                 "Unrecognized token limit configuration")
         files[cfg] = updated
-    return stage_llm(stage_telegram_layout(files))
+    return stage_auth_evidence(stage_llm(stage_telegram_layout(files)))
 
 
 def stage():
@@ -1302,6 +1381,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "ccc4d3c49c0790debc643087c638074c3450619727bd8469af55a2c942cb1474",
             "9d0456d86d92afdec9758e804a76b95cb1840e679281673677b9c381a97534e6",
             "7870072a1fd893320630ef0d311358bf5fbd1320fe1d88dc33786187777597bf",
             "d38519a77f774ed2ada28e4192f1dc7982d5097a3af0e87ea4758cc362e69918",

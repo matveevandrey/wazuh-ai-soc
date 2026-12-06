@@ -337,6 +337,19 @@ async def analyze(
                 if tool.name in TOOLS[mode]
             }
 
+            from known_activity import AUTH_TOOL, auth_arguments, auth_definition, auth_windows
+            windows = auth_windows(mode, context)
+            auth_only = bool(windows) and all(
+                c.get("rule_id") == "auth_correlation" for c in context["candidates"]
+            )
+            if windows:
+                backend = allowed.get("get_wazuh_alerts")
+                required = {"agent_id", "timestamp_start", "timestamp_end", "rule_groups", "compact", "limit"}
+                if not backend or not required.issubset(backend.inputSchema.get("properties", {})):
+                    LOG.warning("Scoped authentication evidence unavailable: missing MCP filters")
+                    windows = {}
+                    instructions += "\nИнструмент проверки auth_correlation недоступен. Отметь эти группы непроверенными."
+
             if not allowed:
                 raise RuntimeError(
                     "No allowed tools available"
@@ -353,7 +366,10 @@ async def analyze(
                     "strict": False
                 }
                 for tool in allowed.values()
+                if not auth_only
             ]
+            if windows:
+                definitions.append(auth_definition(windows))
 
             inputs = [{
                 "role": "user",
@@ -436,14 +452,17 @@ async def analyze(
                         raw_chars = cleaned_chars = None
                         tool_start = time.monotonic()
                         per_call = cfg["max_tool_result_chars"]
+                        scoped = bool(windows) and call.name == AUTH_TOOL
+                        available = scoped or (not auth_only and call.name in allowed)
+                        backend_name = "get_wazuh_alerts" if scoped else call.name
                         if (
-                            call.name not in allowed
+                            not available
                             or remaining <= 0
                             or usage["tool_calls"]
                             >= cfg["max_tool_calls"]
                         ):
 
-                            if call.name not in allowed:
+                            if not available:
                                 limit = "tool_unavailable"
                             elif remaining <= 0:
                                 limit = "max_total_tool_chars"
@@ -469,6 +488,12 @@ async def analyze(
                                         "Invalid arguments"
                                     )
 
+                                if scoped:
+                                    arguments = auth_arguments(arguments, windows)
+                                    LOG.info("Auth evidence agent=%s group=%s start=%s end=%s",
+                                             arguments["agent_id"], arguments["rule_groups"][0],
+                                             arguments["timestamp_start"], arguments["timestamp_end"])
+
                                 for key in ("limit", "size"):
 
                                     if isinstance(
@@ -486,7 +511,7 @@ async def analyze(
 
                                 output = await asyncio.wait_for(
                                     session.call_tool(
-                                        call.name,
+                                        backend_name,
                                         arguments=arguments
                                     ),
                                     timeout=90
@@ -511,7 +536,7 @@ async def analyze(
                         LOG.info(
                             "MCP tool=%s duration=%.2fs chars=%d raw_chars=%s "
                             "cleaned_chars=%s sent_chars=%d limit=%s",
-                            call.name if call.name in allowed else "unavailable",
+                            backend_name if available else "unavailable",
                             time.monotonic()-tool_start, len(result),
                             raw_chars, cleaned_chars, len(result), limit
                         )

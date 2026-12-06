@@ -481,7 +481,8 @@ def patrol_candidates(client, start, end):
                 "term": {
                     "rule.groups": "authentication_failed"
                 }
-            }
+            },
+            "aggs": {"latest_failure": {"max": {"field": "timestamp"}}}
         },
         "success": {
             "filter": {
@@ -535,6 +536,9 @@ def patrol_candidates(client, start, end):
             "failed": failed,
             "success": success,
             "latest": stamp(latest),
+            "latest_failure": stamp(datetime.fromtimestamp(
+                bucket["failed"]["latest_failure"]["value"] / 1000, tz=timezone.utc
+            )),
             "reason": "authentication_heuristic"
         })
 
