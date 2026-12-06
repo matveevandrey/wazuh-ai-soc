@@ -507,7 +507,7 @@ async def analyze(
                         ),
                         input=inputs,
                         max_output_tokens=(
-                            cfg["max_output_tokens"]
+                            cfg.get("final_max_output_tokens", 16000)
                         ),
                         store=False
                     )

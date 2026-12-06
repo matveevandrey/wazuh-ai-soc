@@ -20,6 +20,7 @@
   "max_tool_calls": 6,
   "max_ai_rounds": 5,
   "max_output_tokens": 4000,
+  "final_max_output_tokens": 16000,
   "api_timeout_seconds": 120,
   "report_retention_days": 180,
   "telegram_enabled": true,

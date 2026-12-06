@@ -123,6 +123,7 @@ class ReleaseTests(unittest.TestCase):
             cli = root / "opt/wazuh-scripts/wazuh-ai-soc"
             cfg = json.loads(files[INSTALL["CONF"] / "config.json"])
             cfg.update(version="1.3.2", patrol_interval_minutes=19, telegram_enabled=False)
+            cfg.pop("final_max_output_tokens")
             (conf / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
             before = {p:p.read_bytes() for p in root.rglob("*") if p.is_file()}
             paths = dict(CONF=conf, APP=app, CLI=cli, RUNTIME=app / "known_activity.py",
@@ -136,7 +137,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(before, {p:p.read_bytes() for p in root.rglob("*") if p.is_file()})
             for path, data in changes.items():
                 if path == conf / "config.json":
-                    self.assertEqual(json.loads(data), dict(cfg, version="1.4.0"))
+                    self.assertEqual(json.loads(data), dict(cfg, version="1.4.0", final_max_output_tokens=16000))
                 else:
                     self.assertEqual(data.encode(), files[Path("/") / path.relative_to(root)])
             for p, data in before.items():

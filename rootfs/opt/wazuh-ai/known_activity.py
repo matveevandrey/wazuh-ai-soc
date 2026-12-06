@@ -761,6 +761,26 @@ fi
     return once(source,marker,version+marker+"\n"+branch)
 
 
+def stage_final_limit(files):
+    analyst = APP/"analyst.py"
+    original = analyst.read_text(encoding="utf-8")
+    old = '                        input=inputs,\n                        max_output_tokens=(\n                            cfg["max_output_tokens"]'
+    new = old.replace('cfg["max_output_tokens"]', 'cfg.get("final_max_output_tokens", 16000)')
+    if original.count(new) != 1:
+        updated = once(original,old,new)
+        compile(updated,str(analyst),"exec")
+        files[analyst] = updated
+    cfg = CONF/"config.json"
+    text = files[cfg] if cfg in files else cfg.read_text(encoding="utf-8")
+    config = json.loads(text)
+    if "final_max_output_tokens" not in config:
+        updated,n = re.subn(r'("max_output_tokens"\s*:\s*\d+)',r'\1, "final_max_output_tokens": 16000',text)
+        require(n==1 and json.loads(updated)==dict(config,final_max_output_tokens=16000),
+                "Unrecognized token limit configuration")
+        files[cfg] = updated
+    return files
+
+
 def stage():
     soc = APP/"soc.py"
     cfg = CONF/"config.json"
@@ -791,7 +811,7 @@ def stage():
         require(default["id"] not in existing,"Profile id already in use: "+default["id"])
         validate(default)
     subprocess.run(["bash","-n"],input=files[CLI],text=True,check=True)
-    return files
+    return stage_final_limit(files)
 
 
 def atomic(path,data,perm,uid,gid):
@@ -854,6 +874,7 @@ def stage_windows():
             "b8d7cecc22cdc9818314d598f2528f51177d8ef83e57ff9938f3f9dd8d190fb5",
             "282693fd6c81b09bf058be1ecdf8cd5f33409c03782a4a3d131d38adb6ffdca7",
             "bf16f1b7e242a01029e4107b9838ef7492752d959db04e25069e978eefe20606",
+            "c749df9b507427ac41804f2751fbd4bbcbee0b3e4d4ddc844209092d93360f03",
             "b5f925650f0631cc0ae526aca3bc3cde83628ea613409ddd24fbeb610f3180e8"},
             "Unrecognized installed policy runtime; local changes require review")
     if "from known_activity import live_plan, daily_windows, windows_report" in original:
@@ -876,7 +897,7 @@ def stage_windows():
         require(not path.is_symlink(),"Unexpected briefing symlink")
         if not path.exists():
             files[path] = text
-    return files
+    return stage_final_limit(files)
 
 
 def install(mode,backup=None):
