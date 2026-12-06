@@ -23,7 +23,7 @@ from reporting import (
     telegram_technical_preamble,
 )
 
-from known_activity import live_plan
+from known_activity import live_plan, daily_windows, windows_report
 
 VERSION = "1.4.0"
 CONF = Path("/etc/wazuh-ai")
@@ -714,6 +714,11 @@ def investigate(mode, context):
         + "\n\n"
         + (CONF / "prompts" / (mode + ".txt")).read_text()
     )
+    cards = windows_report(context)
+    if cards:
+        instructions += ("\nИспользуй карточки Windows как свидетельства. Покажи значимые изменения в выводах. "
+                         "Указывай VPN только при подтверждённом назначении NPS. Один отказ не доказывает подбор. "
+                         "Изменение членства само по себе не подтверждает вход, заявку или компрометацию.")
     raw_report, usage = asyncio.run(
         analyze(mode, context, instructions, CFG, CREDS)
     )
@@ -731,6 +736,8 @@ def investigate(mode, context):
             f"Без совпадения: {stats.get('unmatched', 0)}. "
             f"Попыток неполной проверки групп: {stats.get('incomplete_group_attempts', 0)}."
         )
+    if cards:
+        analysis["technical_report"] += "\n\n" + cards
     return save_report(mode, analysis, context, usage)
 
 
@@ -868,6 +875,14 @@ def run_daily(client):
     context = alert_summary(
         client, start, end
     )
+
+    try:
+        windows = daily_windows(sys.modules[__name__], client, start, end)
+        if windows:
+            context = {"windows_events": windows, **context}
+    except Exception as error:
+        LOG.warning("Windows evidence unavailable (%s)", type(error).__name__)
+        context["windows_evidence_status"] = "Данные Windows для карточек недоступны"
 
     context["known_activity_statistics"] = load_state("patrol", {}).get("policy_days", {}).get(period, {})
 

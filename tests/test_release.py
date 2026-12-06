@@ -19,6 +19,47 @@ SNAPSHOT = os.environ.get("WAZUH_SOC_SOURCE_132")
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_windows_cards_and_daily_bounds(self):
+        from types import SimpleNamespace
+        card = UPGRADE["windows_card"]
+        event = {"rule":{"id":"60104"}, "agent":{"id":"143"}, "data":{"win":{
+            "system":{"channel":"Security","eventID":"6273","computer":"nps.example"},
+            "eventdata":{"reasonCode":"16","clientName":"router","networkPolicyName":"staff",
+                         "subjectUserName":"user","subjectDomainName":"EX","password":"ignore"}}}}
+        nps = card(event)
+        self.assertEqual(nps["Пользователь"], "EX\\user")
+        self.assertEqual(nps["Причина"], "Несоответствие учётных данных")
+        self.assertNotIn("ignore", str(nps))
+        def search(client, index, body):
+            filters = body["aggs"]["types"]["filters"]["filters"]
+            self.assertEqual(filters["NPS 6273"], {"term":{"data.win.system.eventID":"6273"}})
+            self.assertEqual(len(filters), 7)
+            self.assertIn({"terms":{"agent.id":["000"]}},body["query"]["bool"]["must_not"])
+            self.assertIn({"terms":{"rule.id":["31533"]}},body["query"]["bool"]["must_not"])
+            self.assertEqual(body["aggs"]["types"]["aggs"]["examples"]["top_hits"]["size"], 2)
+            return {"aggregations":{"types":{"buckets":{"NPS 6273":{"doc_count":95,
+                    "examples":{"hits":{"hits":[{"_source":event}]}}}}}}}
+        soc = SimpleNamespace(POLICY={"excluded_agent_ids":["000"],"excluded_rule_ids":[],
+                              "excluded_agent_rule_pairs":[]}, ALERT_INDEX="alerts",search=search,
+                              time_filter=lambda a,b:{"range":{}})
+        daily = UPGRADE["daily_windows"]
+        with patch.dict(daily.__globals__, profiles=lambda:{"test":{"action":"skip_ai","match":{"rule_ids":["31533"]}}}):
+            result = daily(soc,None,None,None)
+        self.assertIn("95",UPGRADE["windows_report"]({"windows_events":result}))
+        event["data"]["win"]["system"]["eventID"] = "6272"
+        self.assertIsNone(card(event))
+        for rule,eid in (("60154","4732"),("60179","4733"),("60141","4728"),
+                         ("60142","4729"),("60144","4732"),("60145","4733")):
+            event["rule"]["id"] = rule
+            event["data"]["win"]["system"]["eventID"] = eid
+            event["data"]["win"]["eventdata"] = {"memberName":"-", "memberSid":"S-1-123",
+                                                  "targetUserName":"Group", "subjectUserName":"Admin"}
+            group = card(event)
+            self.assertEqual(group["SID участника"], "S-1-123")
+            self.assertNotIn("Участник",group)
+            self.assertIn(group["Событие"], UPGRADE["windows_report"](
+                {"candidates":[{"sample":{"windows_event":group}}]}))
+
     def test_validation_runs_with_patrol_identity(self):
         prefix = ["runuser", "-u", "wazuh-ai", "-g", "wazuh-ai", "-G", "wazuh-mcp-runtime",
                   "--", "/opt/wazuh-mcp/venv/bin/python", "-B"]

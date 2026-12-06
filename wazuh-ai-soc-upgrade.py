@@ -204,6 +204,89 @@ def matches(p, s, special):
     return True
 
 
+GROUP_RULES = ("60141", "60142", "60144", "60145", "60154", "60179")
+GROUP_ACTIONS = {
+    "4728": "Добавление в глобальную группу", "4729": "Удаление из глобальной группы",
+    "4732": "Добавление в локальную группу", "4733": "Удаление из локальной группы",
+    "4735": "Изменение локальной группы", "4737": "Изменение глобальной группы",
+    "4755": "Изменение универсальной группы", "4756": "Добавление в универсальную группу",
+    "4757": "Удаление из универсальной группы",
+}
+WINDOWS_FIELDS = ["timestamp", "agent.id", "agent.name", "rule.id", "rule.level"]
+WINDOWS_FIELDS += ["data.win.system." + k for k in ("channel", "eventID", "computer", "eventRecordID")]
+WINDOWS_FIELDS += ["data.win.eventdata." + k for k in (
+    "subjectUserName", "subjectDomainName", "subjectUserSid",
+    "targetUserName", "targetDomainName", "targetSid", "memberName", "memberSid",
+    "clientName", "clientIPAddress", "networkPolicyName", "reasonCode")]
+
+
+def windows_card(event):
+    def get(path):
+        value = field(event, path)
+        if value and value.strip() not in ("", "-"):
+            return " ".join(value.split())[:240]
+
+    def data(name):
+        return get("data.win.eventdata." + name)
+
+    def account(domain, user):
+        name = data(user)
+        prefix = data(domain)
+        return prefix + "\\" + name if prefix and name and "\\" not in name else name
+
+    eid = get("data.win.system.eventID")
+    if (get("data.win.system.channel") or "").lower() != "security":
+        return
+    if eid == "6273":
+        details = {"Событие": "NPS отклонил запрос RADIUS",
+                   "Пользователь": account("subjectDomainName", "subjectUserName"),
+                   "SID пользователя": data("subjectUserSid"),
+                   "RADIUS-клиент": data("clientName"), "IP RADIUS-клиента": data("clientIPAddress"),
+                   "Политика NPS": data("networkPolicyName"), "Код причины": data("reasonCode")}
+        if data("reasonCode") == "16":
+            details["Причина"] = "Несоответствие учётных данных"
+    elif get("rule.id") in GROUP_RULES:
+        details = {"Событие": GROUP_ACTIONS.get(eid, "Изменение группы (вид операции не определён)"),
+                   "Инициатор": account("subjectDomainName", "subjectUserName") or data("subjectUserSid"),
+                   "Группа": account("targetDomainName", "targetUserName"), "SID группы": data("targetSid"),
+                   "Участник": data("memberName"), "SID участника": data("memberSid")}
+    else:
+        return
+    details.update({"Узел": get("data.win.system.computer") or get("agent.name"),
+                    "Агент": get("agent.id"), "Время алерта": get("timestamp"), "Event ID": eid,
+                    "Record ID": get("data.win.system.eventRecordID"), "Rule ID": get("rule.id")})
+    return {k:v for k,v in details.items() if v}
+
+
+def daily_windows(soc, client, start, end):
+    # This supplement only contributes evidence to an already scheduled report.
+    # Omit whole rule IDs covered by enabled skip_ai profiles rather than
+    # reintroduce suppressed documents through a second query.
+    exclusions = [{"terms":{"rule.id":list(map(str,p["match"]["rule_ids"]))}}
+                  for p in profiles().values() if p.get("enabled",True) and p.get("action")=="skip_ai"]
+    policy = soc.POLICY
+    for key, path in (("excluded_agent_ids","agent.id"), ("excluded_rule_ids","rule.id")):
+        if policy[key]:
+            exclusions.append({"terms":{path:policy[key]}})
+    for agent, rule in policy["excluded_agent_rule_pairs"]:
+        exclusions.append({"bool":{"filter":[{"term":{"agent.id":agent}}, {"term":{"rule.id":rule}}]}})
+    buckets = {"NPS 6273":{"term":{"data.win.system.eventID":"6273"}}}
+    buckets.update({rid:{"term":{"rule.id":rid}} for rid in GROUP_RULES})
+    body = {"size":0, "query":{"bool":{
+        "filter":[soc.time_filter(start,end), {"term":{"data.win.system.channel":"Security"}},
+                  {"bool":{"should":list(buckets.values()),"minimum_should_match":1}}],
+        "must_not":exclusions}},
+        "aggs":{"types":{"filters":{"filters":buckets},"aggs":{"examples":{"top_hits":{
+            "size":2,"sort":[{"timestamp":"desc"}],"_source":WINDOWS_FIELDS}}}}}}
+    result = soc.search(client,soc.ALERT_INDEX,body)
+    evidence = {}
+    for name,bucket in result["aggregations"]["types"]["buckets"].items():
+        if bucket["doc_count"]:
+            cards = [windows_card(hit["_source"]) for hit in bucket["examples"]["hits"]["hits"]]
+            evidence[name] = {"alert_count":bucket["doc_count"], "latest_examples":[c for c in cards if c]}
+    return evidence
+
+
 def documents(client,index,filters,expected=None):
     # Scroll fixes the search snapshot, including ties on timestamp across shards.
     result = {}
@@ -212,6 +295,7 @@ def documents(client,index,filters,expected=None):
               "data.url","url.original","data.request_uri"}
     for paths in FIELDS.values():
         fields.update(paths)
+    fields.update(WINDOWS_FIELDS)
     try:
         response = client.post(f"/{index}/_search",params={"scroll":"2m","allow_partial_search_results":"false"},
             json={"query":{"bool":{"filter":filters}},"size":256,"sort":["_doc"],
@@ -331,6 +415,9 @@ class Window:
             sample = {k:latest[k] for k in ("timestamp","agent","rule") if k in latest}
             sample["data"] = {k:latest["data"][k] for k in ("srcip","dstip","protocol","id")
                               if k in (latest.get("data") or {})}
+            card = windows_card(latest)
+            if card:
+                sample["windows_event"] = card
             out = dict(c, count=len(keep), level=max(int(s["rule"]["level"]) for s in keep),
                        latest=latest["timestamp"],sample=sample,selected_group_count=c["count"],
                        known_activity=hints,policy_event_counts=dict(counts))
@@ -451,6 +538,54 @@ def once(s,old,new):
     return s.replace(old,new,1)
 
 
+def add_windows_hooks(source):
+    source = once(source, "from known_activity import live_plan",
+                  "from known_activity import live_plan, daily_windows, windows_report")
+    marker = '    context["known_activity_statistics"] = load_state("patrol", {})'
+    source = once(source, marker, '''    try:
+        windows = daily_windows(sys.modules[__name__], client, start, end)
+        if windows:
+            context = {"windows_events": windows, **context}
+    except Exception as error:
+        LOG.warning("Windows evidence unavailable (%s)", type(error).__name__)
+        context["windows_evidence_status"] = "Данные Windows для карточек недоступны"
+
+''' + marker)
+    marker = '    raw_report, usage = asyncio.run('
+    source = once(source, marker, '''    cards = windows_report(context)
+    if cards:
+        instructions += ("\\nИспользуй карточки Windows как свидетельства. Покажи значимые изменения в выводах. "
+                         "Указывай VPN только при подтверждённом назначении NPS. Один отказ не доказывает подбор. "
+                         "Изменение членства само по себе не подтверждает вход, заявку или компрометацию.")
+''' + marker)
+    marker = "    return save_report(mode, analysis, context, usage)"
+    return once(source, marker, '''    if cards:
+        analysis["technical_report"] += "\\n\\n" + cards
+''' + marker)
+
+
+def windows_report(context):
+    import html
+    groups = context.get("windows_events", {})
+    cards = [c for group in groups.values() for c in group["latest_examples"]]
+    for candidate in context.get("candidates", []):
+        card = candidate.get("sample", {}).get("windows_event")
+        if card:
+            cards.append(card)
+    if not cards:
+        return ""
+    lines = ["## События Windows"]
+    if groups:
+        lines.append("Алерты за период: " + ", ".join(
+            f"{name} — {group['alert_count']}" for name,group in groups.items()))
+    lines.append(f"Примеры событий: {min(14,len(cards))}.")
+    for card in cards[:14]:
+        # Keep event values inside inline code; no raw HTML, Markdown or line breaks.
+        lines.append("- " + " · ".join(f"{key}: `{html.escape(value).replace(chr(96), chr(39))}`"
+                                       for key,value in card.items()))
+    return "\n\n".join(lines)
+
+
 def patched(source):
     nodes = {n.name:n for n in ast.parse(source).body if isinstance(n,ast.FunctionDef)}
     for name,digest in ANCHORS.items():
@@ -492,6 +627,7 @@ def patched(source):
     return save_report(mode, analysis, context, usage)''')
     s = once(s,inv,inv2)
     s = once(s,'VERSION = "1.3.2"','from known_activity import live_plan\n\nVERSION = "1.4.0"')
+    s = add_windows_hooks(s)
     compile(s,"soc.py","exec")
     return s
 
@@ -669,6 +805,30 @@ def patrol_python(*args):
                     "-G", "wazuh-mcp-runtime", "--", PYTHON, "-B", *args], check=True)
 
 
+def stage_windows():
+    require(json.loads((CONF/"config.json").read_text())["version"] == VERSION,
+            "Expected installed SOC 1.4.0")
+    soc = APP/"soc.py"
+    original = soc.read_text(encoding="utf-8")
+    require('VERSION = "1.4.0"' in original,"Unexpected SOC version")
+    runtime = Path(__file__).read_text(encoding="utf-8")
+    current = RUNTIME.read_text(encoding="utf-8")
+    if current != runtime:
+        require(sha(current.encode()) in {
+            "b8d7cecc22cdc9818314d598f2528f51177d8ef83e57ff9938f3f9dd8d190fb5",
+            "282693fd6c81b09bf058be1ecdf8cd5f33409c03782a4a3d131d38adb6ffdca7",
+            "b5f925650f0631cc0ae526aca3bc3cde83628ea613409ddd24fbeb610f3180e8"},
+            "Unrecognized installed policy runtime; local changes require review")
+    if "from known_activity import live_plan, daily_windows, windows_report" in original:
+        require("cards = windows_report(context)" in original and
+                "windows = daily_windows(" in original, "Incomplete Windows hooks")
+        updated = original
+    else:
+        updated = add_windows_hooks(original)
+    compile(updated,str(soc),"exec")
+    return {p:new for p,new,old in ((RUNTIME,runtime,current),(soc,updated,original)) if new != old}
+
+
 def install(mode,backup=None):
     import fcntl
     import grp
@@ -696,10 +856,13 @@ def install(mode,backup=None):
         if mode!="rollback":
             patrol_python("-c", "import grp, os; "
                          "assert grp.getgrnam('wazuh-mcp-runtime').gr_gid in os.getgroups()")
-            files = stage()
+            files = stage_windows() if mode.startswith("windows-") else stage()
             selftest()
-            if mode=="check":
+            if mode in ("check","windows-check"):
                 print("Compatible anchors and staged checks OK")
+                return
+            if not files:
+                print("Windows evidence already installed")
                 return
         units = ["wazuh-ai-"+m+".timer" for m in modes[:-1]]
         active = []
@@ -823,6 +986,15 @@ def selftest():
     from types import SimpleNamespace
     def ok(value):
         require(value,"Self-test assertion failed")
+    event = {"rule":{"id":"60104"},"data":{"win":{"system":{"eventID":"6273","channel":"Security"},
+             "eventdata":{"reasonCode":"16","clientName":"example","subjectUserName":"user"}}}}
+    ok(windows_card(event)["Код причины"]=="16" and windows_card(event)["RADIUS-клиент"]=="example")
+    event["rule"]["id"] = "60154"
+    event["data"]["win"]["system"]["eventID"] = "4733"
+    event["data"]["win"]["eventdata"] = {"memberName":"-", "memberSid":"S-1-example"}
+    card = windows_card(event)
+    ok(card["Событие"]=="Удаление из локальной группы" and card["SID участника"]=="S-1-example")
+    ok("S-1-example" in windows_report({"candidates":[{"sample":{"windows_event":card}}]}))
     def rejects(fn):
         try:
             fn()
@@ -939,7 +1111,7 @@ def main(argv):
         return policies(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="cmd",required=True)
-    for name in ("check","install","self-test"):
+    for name in ("check","install","self-test","windows-check","windows-install"):
         subs.add_parser(name)
     subs.add_parser("rollback").add_argument("backup")
     up = subs.add_parser("update",help="Fetch the latest signed stable release",
