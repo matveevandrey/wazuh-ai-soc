@@ -1,6 +1,28 @@
 # wazuh-ai-soc
 AI-assisted SOC for Wazuh with automated alert investigation, context-aware policies and Telegram reports
 
+## Wazuh AI SOC 1.4.0
+
+[Актуальные исходники и дерево установки](rootfs/) включают аналитик, патруль, Rich Messages, CLI, промпты, конфигурацию и службы systemd. Код [модуля политик](rootfs/opt/wazuh-ai/known_activity.py) также поставляется в [автономном обновляторе](wazuh-ai-soc-upgrade.py). Чистый установщик проверяет идентичность этих файлов.
+
+## Установка SOC на новый узел
+
+[Установщик SOC](wazuh-ai-soc-install.py) запускается из полной копии этого репозитория на Linux с systemd. Требуются работающие Wazuh Manager, Indexer и MCP, группа `wazuh-mcp-runtime`, каталог `/mnt/data` и окружение `/opt/wazuh-mcp/venv` с библиотеками `httpx`, `openai`, `mcp`. Подготовка MCP описана в [руководстве](docs/additional/mcp-installation.md). Проверьте, что процесс под учётной записью SOC с дополнительной группой может запускать Python из этого окружения.
+
+Из каталога репозитория под root один раз создайте локальный файл из [шаблона учётных данных](credentials.json.example). Укажите доступ к Indexer, локальному MCP, OpenAI и Telegram. Поле `mcp_api_key` содержит ключ внутреннего MCP для обмена на JWT.
+
+```bash
+(set -C; umask 077; cat credentials.json.example > /root/soc-credentials.json)
+${EDITOR:-vi} /root/soc-credentials.json
+python3 wazuh-ai-soc-install.py --credentials /root/soc-credentials.json --check
+python3 wazuh-ai-soc-install.py --credentials /root/soc-credentials.json
+wazuh-ai-soc version
+wazuh-ai-soc policies validate
+wazuh-ai-soc preview-format all
+```
+
+Чистая установка создаёт служебную учётную запись при необходимости и устанавливает конфигурацию по умолчанию с пустым списком исключений. Секреты доступны root и передаются службам через systemd. Для запуска расписаний выполните `wazuh-ai-soc enable`. При ошибке установщик откатывает созданные файлы и каталоги; созданная системная учётная запись сохраняется для повторной установки.
+
 ## Обновление действующего SOC с 1.3.2 до 1.4.0
 
 [Установщик 1.4.0](wazuh-ai-soc-upgrade.py). Для установки нужен Linux с действующими службами SOC, Python из окружения MCP и права root. На новом сервере этот скрипт не разворачивает базовый SOC.
@@ -31,6 +53,8 @@ wazuh-ai-soc policies list
 
 ## Статус проверки
 
-Для локального теста политик достаточно выполнить `python3 -B wazuh-ai-soc-upgrade.py self-test`. Проверка использует искусственные события. Полный исходный снимок 1.3.2 отсутствует. Успешная установка 1.4.0 на рабочей системе пока не подтверждена.
+Для локального теста политик выполните `python3 -B wazuh-ai-soc-upgrade.py self-test`. Команда `python3 -B tests/test_release.py -v` проверяет состав чистой установки, очистку файлов при откате и четыре формата Rich Messages. Для сравнения с исходным снимком укажите путь к архиву в переменной `WAZUH_SOC_SOURCE_132`.
+
+Основой релиза служит серверный снимок 1.3.2. При чистой установке используются конфигурация из репозитория и демонстрационное DNS-имя в примере системного промпта. Обновление сохраняет настройки, промпты, учётные данные и расписания действующего SOC. Полная установка на рабочем Linux-сервере пока не подтверждена.
 
 Для автоматического обновления команда `update` ожидает тег вида `vX.Y.Z`, установщик и его подпись `.sig` в корне этого тега. Параметры доступны через `python3 wazuh-ai-soc-upgrade.py update --help`. Файл в ветке main можно использовать для ручной проверки.

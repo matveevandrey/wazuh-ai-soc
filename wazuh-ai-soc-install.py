@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Install SOC 1.4.0 from this checkout on a Linux host with Wazuh and MCP."""
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+REPO = Path(__file__).resolve().parent
+TREE = REPO / "rootfs"
+APP = Path("/opt/wazuh-ai")
+CONF = Path("/etc/wazuh-ai")
+CLI = Path("/opt/wazuh-scripts/wazuh-ai-soc")
+BIN = Path("/usr/local/bin/wazuh-ai-soc")
+DATA = Path("/mnt/data/wazuh-ai")
+UNITS = Path("/etc/systemd/system")
+PYTHON = "/opt/wazuh-mcp/venv/bin/python"
+TIMED = ("patrol", "daily", "weekly", "vulnerability", "maintenance")
+MODES = (*TIMED, "check")
+CREDENTIALS = ("indexer_url", "indexer_user", "indexer_password", "mcp_url",
+               "mcp_auth_url", "mcp_api_key", "openai_api_key", "model",
+               "telegram_token", "telegram_chat")
+
+
+def payload():
+    files = [APP / (n + ".py") for n in
+             ("soc", "analyst", "reporting", "rich_reporting", "rich_preview", "telegram_format", "known_activity")]
+    files.extend([CLI, CONF / "config.json", CONF / "policies.json"])
+    files.extend(CONF / "prompts" / (n + ".txt") for n in ("system", *TIMED[:4]))
+    files.extend(CONF / "known-activity" / n for n in
+                 ("activesync.json", "README.md", "examples.json.example", "template.json.example"))
+    files.extend(UNITS / ("wazuh-ai-" + n + ".service") for n in MODES)
+    files.extend(UNITS / ("wazuh-ai-" + n + ".timer") for n in TIMED)
+    result = {p: (TREE / p.relative_to("/")).read_bytes() for p in files}
+    if result[APP / "known_activity.py"] != (REPO / "wazuh-ai-soc-upgrade.py").read_bytes():
+        raise ValueError("Policy runtime differs from the standalone upgrade script")
+    for path, data in result.items():
+        if path.suffix == ".py":
+            compile(data, str(path), "exec")
+        elif path.suffix in (".json", ".example"):
+            json.loads(data)
+    return result
+
+
+def load_credentials(path):
+    with path.open("rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+            raise ValueError("Credentials must be a root-owned regular file with mode 0600 or 0400")
+        data = stream.read()
+    obj = json.loads(data)
+    for name in CREDENTIALS:
+        value = obj.get(name)
+        if not (isinstance(value, str) and value.strip() or name == "telegram_chat" and type(value) is int):
+            raise ValueError("Configure credential field " + name)
+    return data
+
+
+def preflight(files):
+    for path in (APP, CONF, DATA, CLI, BIN, *files):
+        if path.is_symlink() or path.exists():
+            raise ValueError(f"Existing SOC path: {path}. For 1.3.2 use wazuh-ai-soc-upgrade.py")
+        if path.parent.resolve() != path.parent:
+            raise ValueError(f"Unexpected symlink in {path.parent}")
+    if not DATA.parent.is_dir():
+        raise ValueError("Prepare /mnt/data before installation")
+    for unit in (p.name for p in files if p.parent == UNITS):
+        result = subprocess.run(["systemctl", "show", unit, "-p", "LoadState", "--value"],
+                                stdout=subprocess.PIPE, text=True)
+        if result.returncode not in (0, 4) or result.stdout.strip() != "not-found":
+            raise ValueError("Conflicting systemd unit: " + unit)
+    subprocess.run([PYTHON, "-B", "-c",
+                    "from openai import AsyncOpenAI; from mcp.client.streamable_http import streamablehttp_client; "
+                    "import httpx; from zoneinfo import ZoneInfo; ZoneInfo('Europe/Moscow')"], check=True)
+    subprocess.run(["bash", "-n"], input=files[CLI], check=True)
+    subprocess.run([PYTHON, "-B", str(REPO / "wazuh-ai-soc-upgrade.py"), "self-test"], check=True)
+
+
+def deploy(files, creds, uid, gid, undo):
+    def directory(path, mode, owner, group):
+        if path.is_dir():
+            return
+        path.mkdir(mode=mode)
+        undo.callback(path.rmdir)
+        os.chown(path, owner, group)
+        path.chmod(mode)
+
+    directory(CLI.parent, 0o755, 0, 0)
+    directory(BIN.parent, 0o755, 0, 0)
+    directory(APP, 0o755, 0, 0)
+    directory(CONF, 0o750, 0, gid)
+    for path in (CONF / "prompts", CONF / "known-activity"):
+        directory(path, 0o750, 0, gid)
+    for path in (DATA, DATA / "state", DATA / "reports",
+                 *(DATA / "reports" / m for m in TIMED[:4])):
+        directory(path, 0o700, uid, gid)
+    for path, data in {**files, CONF / "credentials.json": creds, DATA / "state/soc.lock": b""}.items():
+        mode, owner, group = 0o644, 0, 0
+        if path == CLI:
+            mode = 0o755
+        elif path == CONF / "credentials.json":
+            mode = 0o600
+        elif CONF in path.parents:
+            mode, group = 0o640, gid
+        elif DATA in path.parents:
+            mode, owner, group = 0o600, uid, gid
+        with path.open("xb") as stream:
+            undo.callback(path.unlink)
+            stream.write(data)
+        os.chown(path, owner, group)
+        path.chmod(mode)
+    BIN.symlink_to(CLI)
+    undo.callback(BIN.unlink)
+
+
+def main():
+    import fcntl
+    import grp
+    import pwd
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--credentials", required=True, type=Path)
+    parser.add_argument("--check", action="store_true", help="Preflight only")
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        raise ValueError("Run as root")
+    os.umask(0o077)
+    with open("/run/wazuh-ai-soc-install.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        grp.getgrnam("wazuh-mcp-runtime")
+        creds = load_credentials(args.credentials)
+        files = payload()
+        preflight(files)
+        if args.check:
+            print("Fresh-install preflight OK")
+            return
+        try:
+            user = pwd.getpwnam("wazuh-ai")
+        except KeyError:
+            subprocess.run(["useradd", "--system", "--user-group", "--no-create-home",
+                            "--home-dir", str(DATA), "--shell", "/usr/sbin/nologin", "wazuh-ai"], check=True)
+            user = pwd.getpwnam("wazuh-ai")
+        gid = grp.getgrnam("wazuh-ai").gr_gid
+        if not user.pw_uid or not gid or user.pw_gid != gid:
+            raise ValueError("Expected dedicated wazuh-ai user and primary group")
+        with contextlib.ExitStack() as undo:
+            undo.callback(subprocess.run, ["systemctl", "daemon-reload"], check=True)
+            deploy(files, creds, user.pw_uid, gid, undo)
+            subprocess.run(["systemctl", "daemon-reload"], check=True)
+            subprocess.run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+                            "-p", "User=wazuh-ai", "-p", "Group=wazuh-ai",
+                            "-p", "SupplementaryGroups=wazuh-mcp-runtime",
+                            "-p", "WorkingDirectory=" + str(APP),
+                            "-p", "LoadCredential=credentials.json:" + str(CONF / "credentials.json"),
+                            PYTHON, "-B", "-c", "import soc, known_activity; known_activity.profiles(); "
+                            "assert soc.VERSION == '1.4.0'; assert soc.STATE.is_dir()"], check=True)
+            subprocess.run([str(BIN), "version"], check=True)
+            undo.pop_all()
+    print("SOC 1.4.0 installed. Enable the supplied schedules with: wazuh-ai-soc enable")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"ERROR: {error}")

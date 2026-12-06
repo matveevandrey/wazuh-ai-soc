@@ -1,0 +1,341 @@
+"""Telegram Rich Markdown delivery, with a conservative legacy fallback."""
+import html
+import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from reporting import (
+    PRIORITIES, CONFIDENCE, COMPROMISE,
+    telegram_summary_text, telegram_technical_preamble,
+)
+from telegram_format import telegram_messages, utf16_length
+
+LABELS = {
+    'patrol': 'Расследование событий',
+    'daily': 'Ежедневный аудит безопасности',
+    'vulnerability': 'Аудит уязвимостей',
+    'weekly': 'Еженедельный обзор безопасности',
+}
+MSK = ZoneInfo('Europe/Moscow')
+FALLBACK_CODES = {400, 404, 405, 415, 422}
+
+class TelegramRejected(RuntimeError):
+    """An explicit Bot API rejection, not an ambiguous transport failure."""
+    def __init__(self, code):
+        self.code = int(code)
+        super().__init__('Telegram API rejected request: HTTP ' + str(code))
+
+# Model data is not allowed to introduce active links, media, or HTML blocks.
+MD_LINK = re.compile(r'!?\[([^\]\n]*)\]\((?:[^()\n]|\([^()\n]*\))*\)')
+REF_LINK = re.compile(r'!?\[([^\]\n]*)\]\[[^\]\n]*\]')
+URL = re.compile(r'(?i)\b(?:https?://|tg://|ftp://|mailto:|tel:|data:)[^\s<>\])]+')
+FOOTER = re.compile(r'(?i)^\s*(?:[#>*_\-• ]*)?(?:полный\s+(?:технический\s+)?отч[её]т\s+(?:на\s+сервере|по\s+ссылке|доступен\s+по\s+ссылке)|(?:открыть|скачать)\s+(?:полный\s+)?отч[её]т|ссылка\s+на\s+отч[её]т)\s*[:.]?\s*(?:/.*|\S+\.md|\S+\.json)?\s*$')
+REF_DEF = re.compile(r'^\s*\[[^\]\n]+\]:\s*.*$')
+CONTROL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+CUT = '… Часть текста сокращена.'
+
+
+def remove_links(value):
+    out = []
+    value = CONTROL.sub('', str(value or '')).encode('utf-8', 'replace').decode('utf-8')
+    for original in value.splitlines():
+        line = original.strip()
+        if REF_DEF.match(line) or FOOTER.match(line):
+            continue
+        def label(match):
+            text = match.group(1).strip()
+            if match.group(0).startswith('!') or re.search(r'(?i)(?:открыть|скачать|показать|ссылка|отч[её]т)', text):
+                return ''
+            return text
+        line = URL.sub('', REF_LINK.sub(label, MD_LINK.sub(label, line)))
+        if not FOOTER.match(line):
+            out.append(line)
+    return re.sub(r'\n{3,}', '\n\n', '\n'.join(out)).strip()
+
+
+def clean_markdown(value):
+    """Retain ordinary headings, lists and tables; never trust model HTML."""
+    value = remove_links(value)
+    out = []
+    fence = False
+    for original in value.splitlines():
+        line = original.strip()
+        if re.match(r'^\s*(?:`{3,}|~{3,})', line):
+            fence = not fence
+            continue
+        # Prevent remaining reference/image link syntax. Escape HTML in all model text.
+        line = html.escape(line, quote=False)
+        line = line.replace('\\', '\\\\').replace('[', r'\[').replace(']', r'\]')
+        # Untrusted code fences cannot swallow the generated closing details block.
+        line = re.sub(r'`{2,}', "'", line)
+        if fence:
+            line = re.sub(r'([#*~_|=])', r'\\\1', line)
+        else:
+            # Very wide malformed tables are rendered as ordinary text.
+            if line.startswith('|') and line.count('|') > 5:
+                line = line.replace('|', ' · ')
+            # Close accidental lone inline code delimiters by treating them as text.
+            if line.count('`') % 2:
+                line = line.replace('`', "'")
+        out.append(line)
+    return re.sub(r'\n{3,}', '\n\n', '\n'.join(out)).strip()
+
+
+def _clip(value, limit):
+    """Clip plain text by UTF-16 units, without bisecting a code point."""
+    out, used = [], 0
+    for char in str(value):
+        size = 2 if ord(char) > 0xffff else 1
+        if used + size > limit:
+            break
+        out.append(char)
+        used += size
+    return ''.join(out)
+
+
+def _bounded(value, limit, max_lines):
+    """Preserve complete lines; indicate truncation rather than splitting markup."""
+    lines = value.splitlines()
+    if utf16_length(value) <= limit and len(lines) <= max_lines:
+        return value
+    room = limit - utf16_length(CUT) - 2
+    if room < 1:
+        return ''
+    out, used = [], 0
+    for line in lines:
+        cost = utf16_length(line) + (1 if out else 0)
+        if len(out) >= max_lines - 1 or used + cost > room:
+            break
+        out.append(line)
+        used += cost
+    if not any(s.strip() for s in out) and lines:
+        # Oversized single paragraph: convert a prefix to escaped plain Markdown.
+        plain = html.unescape(lines[0]).replace('`', "'")
+        plain = re.sub(r'[*_#~|=\\\[\]<>]', ' ', plain)
+        out = [_clip(html.escape(plain, quote=False), max(1, room // 2))]
+        # Avoid leaving a partial HTML entity at the boundary.
+        out[0] = re.sub(r'&[^;\s]*$', '', out[0])
+    body = '\n'.join(out).strip()
+    return (body + '\n\n' if body else '') + CUT
+
+
+# Trusted presentation helpers. Input has already passed clean_markdown().
+def _table_cells(line):
+    return [cell.strip() for cell in re.split(r'(?<!\\)\|', line.strip().strip('|'))]
+
+
+def _inline_table(value):
+    # Only a small inline subset is converted. Never pass model HTML through.
+    value = html.unescape(value).replace(r'\|', '|').replace(r'\[', '[').replace(r'\]', ']')
+    parts = re.split(r'(`[^`\n]+`|\*\*[^*\n]+\*\*|==[^=\n]+==|\*[^*\n]+\*)', value)
+    out = []
+    for item in parts:
+        if item.startswith('`') and item.endswith('`') and len(item)>2:
+            out.append('<code>'+html.escape(item[1:-1], quote=False)+'</code>')
+        elif item.startswith('**') and item.endswith('**') and len(item)>4:
+            out.append('<b>'+html.escape(item[2:-2], quote=False)+'</b>')
+        elif item.startswith('==') and item.endswith('==') and len(item)>4:
+            out.append('<mark>'+html.escape(item[2:-2], quote=False)+'</mark>')
+        elif item.startswith('*') and item.endswith('*') and len(item)>2:
+            out.append('<i>'+html.escape(item[1:-1], quote=False)+'</i>')
+        else:
+            out.append(html.escape(item, quote=False))
+    return ''.join(out)
+
+
+def _styled_sections(value, technical=False):
+    lines = value.splitlines()
+    out, i, limitations = [], 0, False
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith('|') and i+1 < len(lines) and lines[i+1].startswith('|'):
+            headers = _table_cells(line)
+            separator = _table_cells(lines[i+1])
+            if 1 <= len(headers) <= 4 and len(separator)==len(headers) and all(re.fullmatch(r':?-{3,}:?', c) for c in separator):
+                j = i+2
+                rows = []
+                while j < len(lines) and lines[j].startswith('|'):
+                    row = _table_cells(lines[j])
+                    if len(row) != len(headers):
+                        break
+                    rows.append(row); j += 1
+                if rows:
+                    def align(s):
+                        return 'center' if s.startswith(':') and s.endswith(':') else 'right' if s.endswith(':') else 'left'
+                    table = ['<table bordered striped>', '<tr>'+''.join('<th>'+_inline_table(c)+'</th>' for c in headers)+'</tr>']
+                    def cell_text(k, value):
+                        text = _inline_table(value)
+                        heading = re.sub(r'[*`_]', '', html.unescape(headers[k])).lower()
+                        if heading.strip() in {'rule id', 'cve', 'cve id', 'event id'} and re.fullmatch(r'[A-Za-z0-9._-]+', value):
+                            return '<code>'+html.escape(value, quote=False)+'</code>'
+                        if not technical and re.fullmatch(r'[+−-]?[0-9][0-9 .,%/]*', value) and re.search(r'событ|количество|значение|cvss|изменение|недел|текущая', heading):
+                            return '<b>'+text+'</b>'
+                        return text
+                    for row in rows:
+                        table.append('<tr>'+''.join('<td align="'+align(separator[k])+'">'+cell_text(k,c)+'</td>' for k,c in enumerate(row))+'</tr>')
+                    table.append('</table>')
+                    out.extend(['', '\n'.join(table), '']); i=j; continue
+        heading = re.fullmatch(r'(#{1,6})\s+(.+)', line)
+        if heading:
+            depth=len(heading.group(1))
+            label=heading.group(2).strip()
+            plain_label=re.sub(r'[*_`]', '', label)
+            limitations=bool(re.match(r'(?i)^(?:\d+[.)]\s*)?ограничения', plain_label))
+            if not technical and any(x.strip() for x in out) and next((x.strip() for x in reversed(out) if x.strip()), '') != '---':
+                out.extend(['','---',''])
+            out.extend(['', ('#' * ((3 if technical else 2) + int(depth >= 3)))+' '+label, ''])
+        elif technical and limitations and line.strip() and not re.match(r'^[-*+|>]|^\d+[.)]\s', line) and line != '---':
+            out.append('*'+line+'*' if not any(x in line for x in ('*','_','`','==')) else line)
+        else:
+            out.append(line)
+        i+=1
+    return re.sub(r'\n{3,}', '\n\n', '\n'.join(out)).strip()
+
+
+def _conclusion(value):
+    # Quote the first actual conclusion paragraph; preserve demo notice, if present.
+    chunks = re.split(r'\n\s*\n', value.strip()) if value.strip() else []
+    if chunks and re.fullmatch(r'(?i)#{1,6}\s+краткое заключение', chunks[0].strip()):
+        chunks.pop(0)
+    prefix=[]
+    if chunks and chunks[0].startswith('**ТЕСТОВОЕ СООБЩЕНИЕ'):
+        prefix.append(chunks.pop(0))
+    if chunks and not re.match(r'^(?:#|\||[-*+]\s|\d+[.)]\s|>)', chunks[0]):
+        first=chunks.pop(0)
+        prefix.append('\n'.join('> '+line for line in first.splitlines()))
+    return '\n\n'.join(prefix+chunks)
+
+
+def render_markdown(mode, analysis, cfg=None, now=None):
+    cfg=cfg or {}
+    max_total=max(8000,min(30000,int(cfg.get('telegram_rich_max_chars',30000))))
+    max_visible=max(1000,min(6000,int(cfg.get('telegram_rich_visible_chars',5000))))
+    structured=bool(analysis.get('structured',False))
+    priority=PRIORITIES.get(analysis.get('priority') if structured else 'undetermined', PRIORITIES['undetermined'])
+    confidence=CONFIDENCE.get(analysis.get('confidence') if structured else 'undetermined', CONFIDENCE['undetermined'])
+    compromise=COMPROMISE.get(analysis.get('compromise_status') if structured else 'undetermined', COMPROMISE['undetermined'])
+    now=(now or datetime.now(MSK)).astimezone(MSK)
+    head=(f'*ZIMGUARD | SOC*\n\n# {priority[0]} {LABELS[mode]}\n\n'
+          f'**Приоритет:** **{priority[0]} {priority[1]}**\n\n'
+          f'**Уверенность AI:** **{confidence[0]} {confidence[1]}**\n\n'
+          f'**Компрометация:** **{compromise[0]} {compromise[1]}**\n\n'
+          f'*Время отчёта: {now:%d.%m.%Y %H:%M:%S} МСК*\n\n---\n\n'
+          '## Заключение\n\n')
+    if not structured:
+        return head+'> Не удалось получить корректное структурированное заключение AI. Требуется ручная проверка.'
+    summary=clean_markdown(analysis.get('summary')) or 'Краткое заключение отсутствует.'
+    technical=clean_markdown(analysis.get('technical_report'))
+    p=clean_markdown(analysis.get('priority_reason'))
+    c=clean_markdown(analysis.get('confidence_reason'))
+    reason='\n\n'.join(x for x in ('### Обоснование приоритета\n\n'+p if p else '', '### Обоснование уверенности\n\n'+c if c else '') if x)
+    detail=(reason+'\n\n' if reason else '')+technical
+    opening='\n\n---\n\n<details>\n<summary>Показать технический отчёт</summary>\n\n'
+    closing='\n\n</details>'
+    # Bound after decoration as HTML table markup adds overhead. Never cut generated tags.
+    visible_budget=max_visible
+    for _ in range(12):
+        result=head+_styled_sections(_conclusion(_bounded(summary,visible_budget,60)))
+        if utf16_length(result)<=min(max_total-200,max_visible+utf16_length(head)+1500): break
+        visible_budget=max(100,visible_budget*2//3)
+    if utf16_length(result)>max_total-200:
+        result=head+_bounded(summary, min(1000,max_total//3),20)
+    if not technical:
+        return result
+    room=max_total-utf16_length(result+opening+closing)
+    if room<100: return result
+    budget=room
+    for _ in range(16):
+        styled=_styled_sections(_bounded(detail,budget,150),technical=True)
+        candidate=result+opening+styled+closing
+        if utf16_length(candidate)<=max_total:
+            return candidate
+        budget=max(100,budget*2//3)
+    return result+opening+CUT+closing
+
+
+
+def _safe_fallback_messages(report, title, limit):
+    """Existing HTML renderer first, then an escaped plain-text fallback."""
+    try:
+        result = telegram_messages(report, title, limit)
+        if result and all(utf16_length(x) <= limit for x in result):
+            return result
+    except (ValueError, TypeError):
+        pass
+    header = '<b>ZIMGUARD | SOC</b>\n<b>' + html.escape(title, quote=False) + '</b>\n\n'
+    room = limit - utf16_length(header)
+    if room < 100:
+        raise ValueError('Legacy message limit too small')
+    out, current, used = [], [], 0
+    # Count escaped units conservatively, split without breaking entities or Unicode.
+    for char in str(report):
+        escaped = html.escape(char, quote=False)
+        size = utf16_length(escaped)
+        if current and used + size > room:
+            out.append(header + ''.join(current))
+            current, used = [], 0
+        current.append(escaped)
+        used += size
+    if current or not out:
+        out.append(header + ''.join(current))
+    return out
+
+
+def deliver(mode, analysis, cfg, chat_id, request, log, now=None):
+    """Send one Rich Message; fallback only after a definite supported rejection."""
+    if cfg.get('telegram_rich_enabled', True):
+        markdown = render_markdown(mode, analysis, cfg, now=now)
+        try:
+            sent = request('sendRichMessage', {
+                'chat_id': chat_id,
+                'rich_message': {'markdown': markdown, 'skip_entity_detection': True},
+            })
+        except TelegramRejected as exc:
+            if exc.code not in FALLBACK_CODES:
+                raise
+            log.warning('Telegram rich rejected mode=%s code=%s; HTML fallback', mode, exc.code)
+        else:
+            log.info('Telegram rich delivered mode=%s message_id=%s', mode, sent.get('message_id'))
+            return 'rich'
+    # Preserve 1.2's fallback behavior: summary and serious technical report only.
+    safe = dict(analysis)
+    if not safe.get('structured'):
+        safe['summary'] = 'Не удалось получить корректное структурированное заключение AI. Требуется ручная проверка.'
+        safe['technical_report'] = ''
+        safe['priority'] = 'undetermined'
+        safe['confidence'] = 'undetermined'
+        safe['compromise_status'] = 'undetermined'
+    for field in ('summary', 'technical_report', 'priority_reason', 'confidence_reason'):
+        safe[field] = remove_links(safe.get(field, ''))
+    limit = max(500, min(1800, int(cfg.get('telegram_max_chars', 1800))))
+    text = telegram_summary_text(safe, min(950, int(cfg.get('telegram_summary_chars', 950))))
+    parts = _safe_fallback_messages(text, LABELS[mode], limit)
+    first = parts[0]
+    if len(parts) > 1:
+        priority = '<b>' + ' '.join(PRIORITIES.get(safe.get('priority'), PRIORITIES['undetermined'])) + '</b>'
+        confidence = '<b>' + ' '.join(CONFIDENCE.get(safe.get('confidence'), CONFIDENCE['undetermined'])) + '</b>'
+        compromise = '<b>' + ' '.join(COMPROMISE.get(safe.get('compromise_status'), COMPROMISE['undetermined'])) + '</b>'
+        base = ('<b>ZIMGUARD | SOC</b>\n<b>' + html.escape(LABELS[mode]) + '</b>\n\n'
+                + '<b>Приоритет:</b> ' + priority + '\n<b>Уверенность AI:</b> ' + confidence
+                + '\n<b>Компрометация:</b> ' + compromise + '\n\n')
+        suffix = '\n\n<i>Резюме сокращено.</i>'
+        room = limit - utf16_length(base + suffix)
+        escaped, used = [], 0
+        for char in str(safe['summary']):
+            part = html.escape(char, quote=False)
+            if used + utf16_length(part) > room:
+                break
+            escaped.append(part)
+            used += utf16_length(part)
+        first = base + ''.join(escaped) + suffix
+    sent = request('sendMessage', {'chat_id': chat_id, 'text': first, 'parse_mode': 'HTML', 'disable_web_page_preview': True})
+    message_id = sent.get('message_id')
+    log.info('Telegram HTML summary delivered mode=%s message_id=%s', mode, message_id)
+    if (isinstance(message_id, int) and safe.get('priority') in cfg.get('telegram_full_report_priorities', ['critical', 'high']) and safe.get('technical_report')):
+        technical = telegram_technical_preamble(safe)
+        detail_limit = max(500, min(3800, int(cfg.get('telegram_full_report_max_chars', 3800))))
+        for part in _safe_fallback_messages(technical, 'ПОЛНЫЙ ТЕХНИЧЕСКИЙ ОТЧЁТ', detail_limit):
+            reply = request('sendMessage', {'chat_id': chat_id, 'text': part, 'parse_mode': 'HTML', 'disable_web_page_preview': True,
+                                           'reply_parameters': {'message_id': message_id, 'allow_sending_without_reply': False}})
+            log.info('Telegram HTML detail delivered mode=%s message_id=%s reply_to=%s', mode, reply.get('message_id'), message_id)
+    return 'html'

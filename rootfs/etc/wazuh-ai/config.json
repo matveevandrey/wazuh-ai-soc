@@ -1,0 +1,40 @@
+{
+  "version": "1.4.0",
+  "data_directory": "/mnt/data/wazuh-ai",
+  "patrol_interval_minutes": 15,
+  "patrol_overlap_minutes": 15,
+  "indexing_delay_minutes": 2,
+  "deduplication_minutes": 60,
+  "critical_level": 13,
+  "special_rule_ids": [
+    "40112"
+  ],
+  "level12_threshold": 3,
+  "level10_threshold": 100,
+  "failed_auth_threshold": 10,
+  "max_patrol_buckets": 2000,
+  "max_vulnerability_buckets": 100000,
+  "max_initial_context_chars": 16000,
+  "max_tool_result_chars": 12000,
+  "max_total_tool_chars": 48000,
+  "max_tool_calls": 6,
+  "max_ai_rounds": 5,
+  "max_output_tokens": 4000,
+  "api_timeout_seconds": 120,
+  "report_retention_days": 180,
+  "telegram_enabled": true,
+  "telegram_patrol": true,
+  "telegram_daily": true,
+  "telegram_vulnerability": true,
+  "telegram_weekly": true,
+  "telegram_max_chars": 1800,
+  "telegram_summary_chars": 950,
+  "telegram_full_report_max_chars": 3800,
+  "telegram_full_report_priorities": [
+    "critical",
+    "high"
+  ],
+  "telegram_rich_enabled": true,
+  "telegram_rich_max_chars": 30000,
+  "telegram_rich_visible_chars": 5000
+}

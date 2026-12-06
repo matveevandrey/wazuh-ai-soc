@@ -1,0 +1,14 @@
+{
+  "id": "my-profile",
+  "name": "Название",
+  "description": "Описание",
+  "enabled": false,
+  "match": {
+    "rule_ids": [
+      "31533"
+    ],
+    "agent_names": [
+      "example"
+    ]
+  }
+}

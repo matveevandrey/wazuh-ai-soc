@@ -1,0 +1,935 @@
+#!/usr/bin/env python3
+"""Wazuh AI SOC release installer, policy runtime and signed-release updater."""
+import argparse
+import ast
+import bisect
+import collections
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
+
+VERSION = "1.4.0"
+APP = Path("/opt/wazuh-ai")
+CONF = Path("/etc/wazuh-ai")
+PROFILES = CONF / "known-activity"
+CLI = Path("/opt/wazuh-scripts/wazuh-ai-soc")
+PYTHON = "/opt/wazuh-mcp/venv/bin/python"
+RUNTIME = APP / "known_activity.py"
+NAME = "wazuh-ai-soc-upgrade.py"
+UTC = timezone.utc
+FIELDS = {
+    "agent_names": ("agent.name",), "source_ips": ("data.srcip",),
+    "destination_ips": ("data.dstip",), "users": ("data.srcuser", "data.dstuser", "user.name"),
+    "process_names": ("data.process.name", "data.process_name", "data.win.eventdata.image"),
+    "http_methods": ("http.request.method", "data.http_method", "data.method", "data.protocol"),
+    "http_status_codes": ("http.response.status_code", "data.status", "data.status_code", "data.id"),
+}
+ACTIVE = {
+    "id": "sogo-activesync", "name": "SOGo ActiveSync",
+    "description": "Успешный запрос синхронизации ActiveSync.",
+    "enabled": True, "action": "context_only",
+    "match": {"rule_ids": ["31533"], "http_methods": ["POST"],
+              "url_paths": ["/Microsoft-Server-ActiveSync"], "http_status_codes": [200],
+              "url_query": {"Cmd": ["Sync"]}}, "limits": {"max_rule_level": 10},
+    "comment": "Применяется ко всем агентам."
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+
+
+def instant(value):
+    t = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    require(t.utcoffset() is not None, "Timestamp needs a UTC offset")
+    return t
+
+
+def obj(value, keys):
+    require(isinstance(value, dict) and not set(value).difference(keys), "Unknown field or invalid object")
+
+
+def strings(value, numeric=False):
+    require(isinstance(value, list) and value, "Expected a non-empty array")
+    for v in value:
+        require((isinstance(v, str) and v.strip()) or (numeric and type(v) is int), "Invalid array value")
+
+
+def validate(p):
+    obj(p, ("id","name","description","enabled","action","match","limits","validity","comment"))
+    require(re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", p["id"]), "Invalid id")
+    for k in ("name", "description"):
+        require(isinstance(p[k], str) and p[k].strip(), "Missing " + k)
+    require(isinstance(p.get("comment",""), str), "Invalid comment")
+    require(type(p.get("enabled",True)) is bool, "Invalid enabled")
+    require(p.get("action","context_only") in ("context_only","skip_ai"), "Invalid action")
+    m = p["match"]
+    obj(m, set(FIELDS) | {"rule_ids","source_networks","url_paths","url_query"})
+    require("rule_ids" in m and len(m) >= 2, "rule_ids and one more condition required")
+    for k,v in m.items():
+        if k == "url_query":
+            require(isinstance(v,dict) and v, "Empty query conditions")
+            for key, values in v.items():
+                require(isinstance(key,str) and key, "Empty query key")
+                strings(values)
+            continue
+        strings(v, k in ("rule_ids","http_status_codes"))
+        for item in v:
+            if k == "source_networks":
+                ipaddress.ip_network(item)
+            if k in ("source_ips","destination_ips"):
+                ipaddress.ip_address(item)
+            if k == "rule_ids":
+                require(re.fullmatch(r"[0-9]+", str(item)), "Invalid rule id")
+            if k == "http_status_codes":
+                require(re.fullmatch(r"[1-5][0-9]{2}", str(item)), "Invalid HTTP status")
+            if k == "url_paths":
+                require(item.startswith("/") and "?" not in item, "Invalid URL path")
+    limits = p.get("limits",{})
+    obj(limits, ("max_rule_level","max_events_per_15m"))
+    for k,v in limits.items():
+        require(type(v) is int and v >= (1 if k=="max_events_per_15m" else 0), "Invalid limit")
+    validity = p.get("validity",{})
+    obj(validity, ("created","expires"))
+    times = {k:instant(v) for k,v in validity.items()}
+    if len(times)==2:
+        require(times["created"] < times["expires"], "Invalid validity interval")
+    return p
+
+
+def no_duplicates(pairs):
+    d = {}
+    for key, value in pairs:
+        require(key not in d, "Duplicate JSON field")
+        d[key] = value
+    return d
+
+
+def profiles(directory=PROFILES):
+    out = {}
+    require(directory.is_dir(), "Profile directory is missing")
+    for f in sorted(directory.glob("*.json")):
+        try:
+            p = validate(json.loads(f.read_text(encoding="utf-8"), object_pairs_hook=no_duplicates))
+            require(p["id"] not in out, "Duplicate profile id")
+            out[p["id"]] = p
+        except Exception as e:
+            raise ValueError(f"{f.name}: {e}") from e
+    return out
+
+
+def field(s, path):
+    for k in path.split("."):
+        if not isinstance(s,dict):
+            return None
+        s = s.get(k)
+    if type(s) in (str,int) and str(s):
+        return str(s)
+
+
+def one(s, paths):
+    vals = {field(s,k) for k in paths} - {None}
+    return next(iter(vals)) if len(vals)==1 else None
+
+
+def matches(p, s, special):
+    m = p["match"]
+    rid = field(s,"rule.id")
+    level = field(s,"rule.level")
+    if not level or not level.isdecimal() or int(level)>=13 or rid in special or rid=="40112":
+        return False
+    if not p.get("enabled",True) or rid not in map(str,m["rule_ids"]):
+        return False
+    if int(level)>p.get("limits",{}).get("max_rule_level",12):
+        return False
+    try:
+        at = instant(s["timestamp"])
+        validity = p.get("validity",{})
+        if "created" in validity and at < instant(validity["created"]):
+            return False
+        if "expires" in validity and at >= instant(validity["expires"]):
+            return False
+        if "source_ips" in m or "source_networks" in m:
+            ip = ipaddress.ip_address(field(s,"data.srcip"))
+            if not (any(ip==ipaddress.ip_address(x) for x in m.get("source_ips",[]))
+                    or any(ip in ipaddress.ip_network(x) for x in m.get("source_networks",[]))):
+                return False
+        for k, paths in FIELDS.items():
+            if k not in m or k=="source_ips":
+                continue
+            actual = one(s,paths)
+            if k=="destination_ips":
+                if ipaddress.ip_address(actual) not in map(ipaddress.ip_address,m[k]):
+                    return False
+            elif actual not in map(str,m[k]):
+                return False
+        if "url_paths" in m or "url_query" in m:
+            raw = one(s,("data.url","url.original","data.request_uri"))
+            if not raw:
+                return False
+            url = urlsplit(raw)
+            if "url_paths" in m and url.path not in m["url_paths"]:
+                return False
+            params = parse_qs(url.query,keep_blank_values=True,max_num_fields=256)
+            for key,allowed in m.get("url_query",{}).items():
+                if len(params.get(key,[]))!=1 or params[key][0] not in allowed:
+                    return False
+    except (ValueError,TypeError,KeyError):
+        return False
+    return True
+
+
+def documents(client,index,filters,expected=None):
+    # Scroll fixes the search snapshot, including ties on timestamp across shards.
+    result = {}
+    cursor = None
+    fields = {"timestamp","agent.id","agent.name","rule.id","rule.level","rule.description",
+              "data.url","url.original","data.request_uri"}
+    for paths in FIELDS.values():
+        fields.update(paths)
+    try:
+        response = client.post(f"/{index}/_search",params={"scroll":"2m","allow_partial_search_results":"false"},
+            json={"query":{"bool":{"filter":filters}},"size":256,"sort":["_doc"],
+                  "_source":sorted(fields),"track_total_hits":True})
+        total = None
+        while True:
+            response.raise_for_status()
+            page = response.json()
+            cursor = page.get("_scroll_id") or cursor
+            shards = page["_shards"]
+            require(page.get("timed_out") is False and not page.get("terminated_early")
+                    and shards["failed"]==0 and shards["successful"]==shards["total"], "Incomplete shards")
+            hits = page["hits"]
+            n = hits["total"]
+            require(n["relation"]=="eq" and 0<=n["value"]<=20000, "Incomplete or oversized group")
+            if total is None:
+                total = n["value"]
+            require(total==n["value"] and (expected is None or total==expected), "Group count changed")
+            for hit in hits["hits"]:
+                uid = hashlib.sha256(json.dumps([hit["_index"],hit["_id"]]).encode()).hexdigest()
+                require(uid not in result and isinstance(hit["_source"],dict), "Duplicate or missing event")
+                result[uid] = hit["_source"]
+            require(len(result)<=total, "Inconsistent count")
+            if len(result)==total:
+                return result
+            require(cursor and page.get("_scroll_id") and hits["hits"], "Incomplete scroll")
+            response = client.post("/_search/scroll",json={"scroll":"2m","scroll_id":cursor})
+    finally:
+        if cursor:
+            try:
+                client.request("DELETE","/_search/scroll",json={"scroll_id":[cursor]}).raise_for_status()
+            except Exception:
+                pass  # The read-only snapshot expires automatically.
+
+
+def blocked_times(times, limit):
+    # Mark every participant of every over-limit rolling 15-minute window.
+    times = sorted(times)
+    spans = []
+    for i in range(len(times)-limit):
+        end = times[i+limit]
+        if end-times[i] < timedelta(minutes=15):
+            if spans and times[i]<=spans[-1][1]:
+                spans[-1] = (spans[-1][0],end)
+            else:
+                spans.append((times[i],end))
+    return spans
+
+
+def in_spans(t,spans):
+    i = bisect.bisect_right(spans,(t,datetime.max.replace(tzinfo=UTC))) - 1
+    return i>=0 and t<=spans[i][1]
+
+
+class Window:
+    def __init__(self,soc,client,start,end,ps,ledger):
+        self.soc,self.client,self.start,self.end = soc,client,start,end
+        self.ps,self.ledger = list(ps.values()),ledger
+        self.special = set(map(str,soc.CFG["special_rule_ids"])) | {"40112"}
+        self.rates = {}
+        self.counts = collections.Counter()
+
+    def rate(self,p):
+        limit = p.get("limits",{}).get("max_events_per_15m")
+        key = p["id"]
+        if key not in self.rates:
+            pad = timedelta(minutes=15)
+            docs = documents(self.client,self.soc.ALERT_INDEX,[
+                self.soc.time_filter(self.start-pad,self.end+pad),
+                {"terms":{"rule.id":list(map(str,p["match"]["rule_ids"]))}}])
+            self.rates[key] = (set(docs), blocked_times([instant(s["timestamp"]) for s in docs.values()
+                                              if matches(p,s,self.special)],limit))
+        return self.rates[key]
+
+    def within_limit(self,p,uid,t):
+        if "max_events_per_15m" not in p.get("limits",{}):
+            return True
+        identities,spans = self.rate(p)
+        require(uid in identities,"Group and rate snapshot differ")
+        return not in_spans(t,spans)
+
+    def evaluate(self,c):
+        auth = c["rule_id"]=="auth_correlation"
+        filters = [self.soc.time_filter(self.start,self.end),{"term":{"agent.id":c["agent_id"]}}]
+        if auth:
+            filters.append({"terms":{"rule.groups":["authentication_failed","authentication_success"]}})
+        else:
+            filters.extend([{"term":{"rule.id":c["rule_id"]}},
+                {"bool":{"should":[{"range":{"rule.level":{"gte":10}}},
+                        {"terms":{"rule.id":self.soc.CFG["special_rule_ids"]}}],"minimum_should_match":1}}])
+        docs = documents(self.client,self.soc.ALERT_INDEX,filters,c["count"])
+        if auth:
+            return c  # Correlations retain their existing evidence and deduplication.
+        keep = []
+        changes = {}
+        counts = collections.Counter()
+        hints = {}
+        for uid,s in docs.items():
+            t = instant(s["timestamp"])
+            require(self.start<=t<self.end and field(s,"agent.id")==c["agent_id"]
+                    and field(s,"rule.id")==c["rule_id"],"Unexpected document in group")
+            if uid in self.ledger:
+                continue
+            matched = [p for p in self.ps if matches(p,s,self.special) and self.within_limit(p,uid,t)]
+            context = [p for p in matched if p.get("action","context_only")=="context_only"]
+            # A context-only match wins conflicts so the evidence still reaches AI.
+            decision = "context_only" if context else "skip_ai" if matched else "unmatched"
+            changes[uid] = t.isoformat()
+            counts[decision] += 1
+            if decision!="skip_ai":
+                keep.append(s)
+                for p in context:
+                    hints[p["id"]] = p["description"]
+        out = None
+        if keep:
+            latest = max(keep,key=lambda s:instant(s["timestamp"]))
+            sample = {k:latest[k] for k in ("timestamp","agent","rule") if k in latest}
+            sample["data"] = {k:latest["data"][k] for k in ("srcip","dstip","protocol","id")
+                              if k in (latest.get("data") or {})}
+            out = dict(c, count=len(keep), level=max(int(s["rule"]["level"]) for s in keep),
+                       latest=latest["timestamp"],sample=sample,selected_group_count=c["count"],
+                       known_activity=hints,policy_event_counts=dict(counts))
+        self.ledger.update(changes)
+        self.counts.update(counts)
+        return out
+
+
+def plan(soc,client,start,end,now,candidates,seen,state,ps,capacity=100):
+    ledger = {k:v for k,v in state.get("policy_documents",{}).items() if instant(v)>=start}
+    window = Window(soc,client,start,end,ps,ledger)
+    selected, receipts = [], []
+    done = set(state.get("policy_batch_done",[])) if state.get("policy_batch_end")==end.isoformat() else set()
+    more = False
+    for c in sorted(candidates,key=lambda x:(x["level"],x["count"]),reverse=True):
+        if c["key"] in done:
+            continue
+        managed = any(p.get("enabled",True) and c["rule_id"] in map(str,p["match"]["rule_ids"])
+                      for p in ps.values())
+        prev = seen.get(c["key"])
+        if not managed and prev and (instant(c["latest"])<=instant(prev["latest"])
+                or now-instant(prev["reported"])<timedelta(minutes=soc.CFG["deduplication_minutes"])):
+            continue
+        if len(selected)>=capacity:
+            more = True
+            break
+        try:
+            out = window.evaluate(c)
+        except Exception as e:
+            soc.LOG.warning("Policy evaluation incomplete, forwarding original group %s (%s)",
+                            c["key"],type(e).__name__)
+            window.counts["incomplete_group_attempts"] += 1
+            out = c
+        if out is not None:
+            selected.append(out)
+            receipts.append(c)
+        done.add(c["key"])
+    for c in receipts:
+        seen[c["key"]] = {"reported":soc.stamp(now),"latest":c["latest"]}
+    day = soc.stamp(now)[:10]
+    days = dict(state.get("policy_days",{}))
+    totals = collections.Counter(days.get(day,{}))
+    totals.update(window.counts)
+    days[day] = dict(totals)
+    days = {k:days[k] for k in sorted(days)[-90:]}
+    return selected,more,{"policy_documents":ledger,"policy_days":days,
+                          "policy_batch_done":sorted(done) if more else [],
+                          "policy_batch_end":end.isoformat() if more else None},dict(window.counts)
+
+
+def live_plan(soc,client,start,end,now,candidates,seen,state):
+    try:
+        ps = profiles()
+    except Exception as e:
+        soc.LOG.error("Invalid policies: %s. All eligible groups forwarded.",e)
+        # Keep document-level selection for overlap, including groups previously skipped.
+        ps = {"fallback":{"match":{"rule_ids":[c["rule_id"] for c in candidates
+                                               if c["rule_id"]!="auth_correlation"]},
+                          "enabled":True,"id":"fallback","action":"context_only",
+                          "description":"","validity":{"expires":"1970-01-01T00:00:00Z"}}}
+    result = plan(soc,client,start,end,now,candidates,seen,state,ps)
+    soc.LOG.info("Policy decisions pending checkpoint: %s",json.dumps(result[3],sort_keys=True))
+    return result[:3]
+
+
+README = """# Профили известной активности
+
+Один объект в каждом файле *.json. Файлы *.example служат образцами.
+После изменения выполните wazuh-ai-soc policies validate. Патруль читает профили при каждом запуске.
+id уникален. name и description обязательны. comment — произвольный текст.
+По умолчанию enabled=true и action=context_only. Описание профиля передаётся аналитику.
+Только явно заданное skip_ai исключает совпавший документ. При конфликте выигрывает context_only.
+При отсутствии обязательного поля события условие не выполняется. Уровни от 13, правило 40112,
+все special_rule_ids и корреляции аутентификации всегда сохраняются для обычной обработки SOC.
+
+В match укажите rule_ids и хотя бы одно дополнительное условие. Поля соединяются по И,
+значения массива по ИЛИ. source_ips и source_networks образуют одно объединение.
+Поддерживаются agent_names, destination_ips, http_methods, url_paths, http_status_codes,
+url_query (объект с массивами строк), users и process_names. Сопоставление точное,
+чувствительно к регистру. Для стандартного web-декодера используются data.protocol,
+data.url и data.id. Неоднозначные значения проигрывают проверку. Путь отделён от строки запроса.
+limits.max_rule_level задаёт верхний уровень включительно. limits.max_events_per_15m
+проверяет все совпавшие события профиля по всем агентам в скользящем окне 15 минут
+в доступном снимке индекса. Участники превышения сохраняются в расследовании.
+validity.created включительно, validity.expires исключительно, время ISO 8601 с часовым поясом.
+
+Проверяются группы, уже выбранные штатными порогами патруля. После исключения части группы
+остаток передаётся в расследование любого размера. Неполная выборка, ошибка индекса или
+превышение предела 20000 документов на запрос возвращают исходную группу в расследование.
+Пересекающиеся окна учитывают идентификаторы документов. Состояние и счётчики записываются
+вместе с контрольной точкой. Категории context_only, skip_ai, unmatched взаимоисключающие.
+incomplete_group_attempts — попытки проверки групп, отдельная единица измерения.
+Статистика относится к дате обработки в часовом поясе SOC. Хранятся 90 дат обработки.
+
+Команды: wazuh-ai-soc policies list | validate | show ID | stats | help.
+wazuh-ai-soc policies test 24h и wazuh-ai-soc policies test 7d моделируют патруль по
+историческим данным с чистым состоянием, штатным интервалом и перекрытием. Текущие профили
+применяются по времени событий. Вывод — расчёт, а не реконструкция прошлых вызовов AI.
+Проверка только читает индекс и конфигурацию. Реальные отчёты, журнал решений и
+контрольная точка SOC остаются в прежнем состоянии.
+"""
+
+ANCHORS = {
+    "run_patrol":"10e97f99e43b613506bcb29691919025dfb16ea63143b0b0f9920e2c01bec1ae",
+    "patrol_candidates":"e38e248aada1cb30f77c4504e9d1dffd33e93545bb0b83b9ce5a7494e4e96b28",
+    "time_filter":"56112cc34a1c8b00676c1c6a5ca931bc532106316faa05a5f997c63aa7411ea5",
+    "index_client":"1a1187887d9d33a20a5e2b7f423fe1f569bdd5d686fa6d5d1d5fc46225e224d1",
+    "search":"e8e894973668a0e07994f6600737eee161348d0dc9859b4bb73c245a6ef1fdb7",
+    "composite":"a71fd0c70ab03cfd50a22f1993d2c99273ca47c094ea8741bbc063c5e79da6da",
+    "excluded":"e608913408773df1721a213b9df0aea552be5909c3ffd4c20a256522cb1de634",
+    "fingerprint":"472290fcd3ecdaa172128f50aace366cc85d0e5050c9c12f4125124bf1a8266e",
+    "stamp":"a7a8b0cb8fd47b0864d173dd70cc67a5c7c7d645aa094585c28b569178d4fcac",
+}
+
+
+def once(s,old,new):
+    require(s.count(old)==1,"Unrecognized installation anchor: "+old.splitlines()[0])
+    return s.replace(old,new,1)
+
+
+def patched(source):
+    nodes = {n.name:n for n in ast.parse(source).body if isinstance(n,ast.FunctionDef)}
+    for name,digest in ANCHORS.items():
+        fragment = ast.get_source_segment(source,nodes[name])
+        require(hashlib.sha256(fragment.encode()).hexdigest()==digest,"Unrecognized function: "+name)
+    require('STATE / "soc.lock"' in ast.get_source_segment(source,nodes["main"]), "SOC lock changed")
+    for anchor in ('LOCAL_TZ = ZoneInfo("Europe/Moscow")','ALERT_INDEX = "wazuh-alerts-*"',
+                   'STATE = DATA / "state"','DATA = Path(CFG["data_directory"])'):
+        require(source.count(anchor)==1,"Changed SOC configuration anchor: "+anchor)
+    patrol = ast.get_source_segment(source,nodes["run_patrol"])
+    a,b = patrol.index("    selected = []"),patrol.index("    LOG.info(\n        \"Patrol candidates")
+    p = patrol[:a]+'''    selected, more, policy_state = live_plan(
+        sys.modules[__name__], client, start, end, now, candidates, seen, state
+    )
+
+'''+patrol[b:]
+    p = once(p,"    start = checkpoint - timedelta(",'''    if state.get("policy_batch_end"):
+        end = min(end, parse_time(state["policy_batch_end"]))
+
+    start = checkpoint - timedelta(''')
+    p = p.replace('"seen": seen','"seen": seen, **policy_state').replace('"checkpoint": stamp(end)',
+            '"checkpoint": stamp(checkpoint if more else end)').replace("len(selected) > 100","more")
+    a,b = p.index("    for candidate in selected[:100]:"),p.index('    save_state("patrol", {',p.index("    new_checkpoint = ("))
+    p = p[:a]+"    new_checkpoint = checkpoint if more else end\n\n"+p[b:]
+    daily = ast.get_source_segment(source,nodes["run_daily"])
+    marker = '    path, report = investigate(\n        "daily", context'
+    d = once(daily,marker,'    context["known_activity_statistics"] = load_state("patrol", {}).get("policy_days", {}).get(period, {})\n\n'+marker)
+    s = once(once(source,patrol,p),daily,d)
+    inv = ast.get_source_segment(source,nodes["investigate"])
+    inv2 = once(inv,"    return save_report(mode, analysis, context, usage)",'''    if mode == "daily":
+        stats = context["known_activity_statistics"]
+        analysis["technical_report"] += (
+            "\\n\\n## Известная активность\\n\\n"
+            f"С контекстом: {stats.get('context_only', 0)}. "
+            f"Исключено из AI: {stats.get('skip_ai', 0)}. "
+            f"Без совпадения: {stats.get('unmatched', 0)}. "
+            f"Попыток неполной проверки групп: {stats.get('incomplete_group_attempts', 0)}."
+        )
+    return save_report(mode, analysis, context, usage)''')
+    s = once(s,inv,inv2)
+    s = once(s,'VERSION = "1.3.2"','from known_activity import live_plan\n\nVERSION = "1.4.0"')
+    compile(s,"soc.py","exec")
+    return s
+
+
+def historical(period):
+    # Load only the read-side functions. No analyst client, report writer or SOC main().
+    import logging
+    import types
+    import httpx
+    from zoneinfo import ZoneInfo
+    cfg = json.loads((CONF/"config.json").read_text())
+    credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])/"credentials.json"
+    env = dict(CFG=cfg,POLICY=json.loads((CONF/"policies.json").read_text()),
+               CREDS=json.loads(credentials.read_text()),LOCAL_TZ=ZoneInfo("Europe/Moscow"),
+               ALERT_INDEX="wazuh-alerts-*",httpx=httpx,datetime=datetime,timezone=timezone,
+               json=json,hashlib=hashlib,LOG=logging.getLogger("policies"))
+    names = {"stamp","fingerprint","index_client","search","composite","time_filter","excluded","patrol_candidates"}
+    tree = ast.parse((APP/"soc.py").read_text(encoding="utf-8"))
+    tree.body = [n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
+    require({n.name for n in tree.body}==names,"Missing read-side function")
+    exec(compile(tree,"soc read-side","exec"),env)
+    soc = types.SimpleNamespace(**env)
+    end = datetime.now(UTC)-timedelta(minutes=cfg["indexing_delay_minutes"])
+    first = end-timedelta(days=1 if period=="24h" else 7)
+    step = timedelta(minutes=cfg["patrol_interval_minutes"])
+    require(step>timedelta(0),"Invalid patrol interval")
+    cutoff,state,seen,counts = first,{}, {}, collections.Counter()
+    ps = profiles()
+    with soc.index_client() as client:
+        while cutoff < end:
+            nxt = min(end,cutoff+step)
+            start = max(first,cutoff-timedelta(minutes=cfg["patrol_overlap_minutes"]))
+            candidates = soc.patrol_candidates(client,start,nxt)
+            _,_,state,delta = plan(soc,client,start,nxt,nxt,candidates,seen,state,ps,sys.maxsize)
+            counts.update(delta)
+            cutoff = nxt
+    print(encode({"period":period,"start":first.isoformat(),"end":end.isoformat(),"counts":dict(counts)}))
+    return int(bool(counts["incomplete_group_attempts"]))
+
+
+def policies(args):
+    parser = argparse.ArgumentParser(prog="wazuh-ai-soc policies")
+    sub = parser.add_subparsers(dest="cmd",required=True)
+    for k in ("help","list","validate","stats"):
+        sub.add_parser(k)
+    sub.add_parser("show").add_argument("id")
+    sub.add_parser("test").add_argument("period",choices=("24h","7d"))
+    a = parser.parse_args(args)
+    if a.cmd=="help":
+        parser.print_help()
+        print(README)
+    elif a.cmd=="stats":
+        cfg = json.loads((CONF/"config.json").read_text())
+        state = Path(cfg["data_directory"])/"state/patrol.json"
+        print(encode(json.loads(state.read_text()).get("policy_days",{}) if state.exists() else {}))
+    elif a.cmd=="test":
+        return historical(a.period)
+    else:
+        ps = profiles()
+        if a.cmd=="validate":
+            print(f"OK ({len(ps)})")
+        elif a.cmd=="show":
+            print(encode(ps[a.id]))
+        else:
+            for p in ps.values():
+                print(p["id"],p.get("enabled",True),p.get("action","context_only"),p["name"])
+    return 0
+
+
+def command(*args):
+    return subprocess.check_output(args,text=True).strip()
+
+
+def launcher(source):
+    marker = 'case "${1:-status}" in'
+    require("policies)" not in source,"CLI already has a policies command")
+    branch = '''
+    policies)
+        shift
+        if [[ "${1:-help}" == test ]]; then
+            exec systemd-run --quiet --wait --pipe --collect \\
+                -p User=wazuh-ai -p Group=wazuh-ai \\
+                -p SupplementaryGroups=wazuh-mcp-runtime \\
+                -p LoadCredential=credentials.json:/etc/wazuh-ai/credentials.json \\
+                -p ProtectSystem=strict -p ProtectHome=true -p NoNewPrivileges=true \\
+                /opt/wazuh-mcp/venv/bin/python -B /opt/wazuh-ai/known_activity.py policies "$@"
+        fi
+        exec /opt/wazuh-mcp/venv/bin/python -B /opt/wazuh-ai/known_activity.py policies "${@:-help}"
+        ;;
+'''
+    # Older launchers can have a stale banner or build it dynamically.
+    # stage() verifies the installed release independently in soc.py and config.json.
+    version = f'''if [[ "${{1:-}}" == version ]]; then
+    printf '%s\\n' 'Wazuh AI SOC {VERSION}'
+    exit 0
+fi
+
+'''
+    return once(source,marker,version+marker+"\n"+branch)
+
+
+def stage():
+    soc = APP/"soc.py"
+    cfg = CONF/"config.json"
+    text = cfg.read_text(encoding="utf-8")
+    require(json.loads(text)["version"]=="1.3.2","Expected config version 1.3.2")
+    updated,n = re.subn(r'("version"\s*:\s*)"1\.3\.2"',r'\g<1>"1.4.0"',text)
+    require(n==1,"Ambiguous config version")
+    files = {RUNTIME:Path(__file__).read_text(encoding="utf-8"),
+             soc:patched(soc.read_text(encoding="utf-8")),CLI:launcher(CLI.read_text(encoding="utf-8")),
+             cfg:updated}
+    require(not RUNTIME.exists(),"Policy module already exists")
+    existing = profiles(PROFILES) if PROFILES.exists() else {}
+    docs = {"activesync.json":encode(ACTIVE),"README.md":README,
+            "examples.json.example":encode([ACTIVE,{"id":"local-example","name":"Локальный пример",
+            "description":"Согласованная активность для отдельного агента.","enabled":False,
+            "action":"skip_ai","match":{"rule_ids":["31533"],"agent_names":["example"]}}]),
+            "template.json.example":encode({"id":"my-profile","name":"Название","description":"Описание",
+            "enabled":False,"match":{"rule_ids":["31533"],"agent_names":["example"]}})}
+    for k,v in docs.items():
+        target = PROFILES/k
+        require(not target.exists(),"Existing file would be overwritten: "+str(target))
+        files[target] = v
+    require(ACTIVE["id"] not in existing,"ActiveSync id already in use")
+    validate(ACTIVE)
+    subprocess.run(["bash","-n"],input=files[CLI],text=True,check=True)
+    return files
+
+
+def atomic(path,data,perm,uid,gid):
+    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
+        temp = Path(f.name)
+    try:
+        with temp.open("wb") as f:
+            f.write(data)
+            os.fchown(f.fileno(),uid,gid)
+            os.fchmod(f.fileno(),perm)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp,path)
+        fd = os.open(path.parent,os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def restore(backup):
+    manifest = json.loads((backup/"manifest.json").read_text())
+    for entry in manifest["files"]:
+        dst = Path(entry["path"])
+        current = sha(dst.read_bytes()) if dst.exists() else None
+        require(current in (entry["old"],entry["new"]),"File changed since installation: "+str(dst))
+        if entry["old"]:
+            require(sha((backup/entry["copy"]).read_bytes())==entry["old"],"Damaged backup")
+    for e in reversed(manifest["files"]):
+        dst = Path(e["path"])
+        if e["old"] is None:
+            dst.unlink(missing_ok=True)
+        else:
+            atomic(dst,(backup/e["copy"]).read_bytes(),*e["attrs"])
+    if manifest["created_directory"] and PROFILES.is_dir() and not any(PROFILES.iterdir()):
+        PROFILES.rmdir()
+
+
+def install(mode,backup=None):
+    import fcntl
+    import grp
+    require(os.geteuid()==0,"Run as root")
+    def interrupted(signum,frame):
+        raise InterruptedError("Installation interrupted")
+    signal.signal(signal.SIGTERM,interrupted)
+    signal.signal(signal.SIGHUP,interrupted)
+    os.umask(0o077)
+    cfg = json.loads((CONF/"config.json").read_text())
+    state = Path(cfg["data_directory"])/"state"
+    modes = ["patrol","daily","weekly","vulnerability","maintenance","check"]
+    def prop(unit,key):
+        return command("systemctl","show","-p",key,"--value",unit)
+    def idle():
+        for m in modes:
+            require(prop("wazuh-ai-"+m+".service","ActiveState") in ("inactive","failed"),"SOC service busy: "+m)
+    for key,value in (("User","wazuh-ai"),("Group","wazuh-ai")):
+        require(prop("wazuh-ai-patrol.service",key)==value,"Unexpected patrol "+key)
+    require("wazuh-mcp-runtime" in prop("wazuh-ai-patrol.service","SupplementaryGroups").split(),
+            "Unexpected patrol supplementary group")
+    with (state/"soc.lock").open("r+") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        idle()
+        if mode!="rollback":
+            files = stage()
+            selftest()
+            if mode=="check":
+                print("Compatible anchors and staged checks OK")
+                return
+        units = ["wazuh-ai-"+m+".timer" for m in modes[:-1]]
+        active = []
+        for unit in units:
+            status = prop(unit,"ActiveState")
+            require(status in ("active","inactive","failed"),"Timer transitioning: "+unit)
+            if status=="active":
+                active.append(unit)
+        if mode=="rollback":
+            backup = Path(backup).resolve()
+            require(backup.parent==Path("/root") and backup.name.startswith("wazuh-ai-1.4.0-"),
+                    "Unrecognized backup directory")
+            if (backup/"pending").exists():
+                recorded = json.loads((backup/"manifest.json").read_text())["active_timers"]
+                require(set(recorded)<=set(units),"Unknown timer in backup")
+                active = sorted(set(active)|set(recorded))
+        else:
+            gid = grp.getgrnam("wazuh-ai").gr_gid
+            backup = Path(tempfile.mkdtemp(dir="/root",prefix="wazuh-ai-1.4.0-"))
+            manifest = {"files":[],"created_directory":not PROFILES.exists(),"active_timers":active}
+            for i,(dst,value) in enumerate(files.items()):
+                require(not dst.is_symlink() and dst.resolve()==dst,"Symlink target: "+str(dst))
+                entry = {"path":str(dst),"old":None,"new":sha(value.encode()),"copy":str(i),
+                         "attrs":[0o640 if dst.parent==PROFILES else 0o644,0,gid if dst.parent==PROFILES else 0]}
+                if dst.exists():
+                    st = dst.stat()
+                    data = dst.read_bytes()
+                    entry.update(old=sha(data),attrs=[st.st_mode&0o7777,st.st_uid,st.st_gid])
+                    (backup/str(i)).write_bytes(data)
+                manifest["files"].append(entry)
+            (backup/"manifest.json").write_text(encode(manifest))
+            (backup/"pending").touch()
+        print("Backup:",backup,flush=True)
+        changed = False
+        try:
+            if active:
+                subprocess.run(["systemctl","stop",*active],check=True)
+            idle()
+            if mode=="rollback":
+                restore(backup)
+            else:
+                changed = True
+                if manifest["created_directory"]:
+                    PROFILES.mkdir(mode=0o750)
+                    os.chown(PROFILES,0,gid)
+                    os.chmod(PROFILES,0o750)
+                for e in manifest["files"]:
+                    path = Path(e["path"])
+                    atomic(path,files[path].encode(),*e["attrs"])
+                subprocess.run(["runuser","-u","wazuh-ai","--",PYTHON,"-B",str(RUNTIME),"policies","validate"],check=True)
+                require(command(str(CLI),"version").endswith(VERSION),"Installed CLI version mismatch")
+            if active:
+                subprocess.run(["systemctl","start",*active],check=True)
+            (backup/"pending").unlink(missing_ok=True)
+        except BaseException:
+            try:
+                if changed:
+                    restore(backup)
+            finally:
+                if active:
+                    subprocess.run(["systemctl","start",*active],check=True)
+            raise
+
+
+def release_tuple(tag):
+    require(re.fullmatch(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)",tag),"Invalid release tag")
+    return tuple(map(int,tag[1:].split(".")))
+
+
+def fetch_release(repo,signers,current,dest):
+    listing = command("git","ls-remote","--tags","--refs",repo)
+    tags = {}
+    for line in listing.splitlines():
+        oid,ref = line.split()
+        tag = ref.removeprefix("refs/tags/")
+        if re.fullmatch(r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)",tag):
+            tags[release_tuple(tag)] = (oid,tag)
+    require(tags,"No stable release tag")
+    if max(tags)<=release_tuple("v"+current):
+        return None
+    oid,tag = tags[max(tags)]
+    bare = dest/"git"
+    command("git","init","-q","--bare",str(bare))
+    git = ["git","--git-dir",str(bare)]
+    command(*git,"fetch","-q","--depth=1",repo,"refs/tags/"+tag)
+    # Bind the fetched commit to the advertised tag even for annotated tags.
+    command(*git,"cat-file","-e",oid+"^{commit}")
+    require(command(*git,"rev-parse","FETCH_HEAD^{commit}")==command(*git,"rev-parse",oid+"^{commit}"),
+            "Tag moved while fetching")
+    path = dest/NAME
+    sig = dest/"release.sig"
+    for target,blob in ((path,NAME),(sig,NAME+".sig")):
+        target.write_bytes(subprocess.check_output([*git,"show",oid+":"+blob]))
+    subprocess.run(["ssh-keygen","-Y","verify","-f",str(signers),"-I","wazuh-ai-soc",
+                    "-n","wazuh-ai-soc-release","-s",str(sig)],input=path.read_bytes(),check=True)
+    src = path.read_text(encoding="utf-8")
+    require(re.findall(r'^VERSION = "([0-9.]+)"$',src,re.M)==[tag[1:]],"Signed installer version differs from tag")
+    return path
+
+
+def update(repo,signers):
+    require(re.fullmatch(r"https://github\.com/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+(?:\.git)?",repo),
+            "Expected an HTTPS GitHub repository URL")
+    signers = Path(signers).resolve(strict=True)
+    for path in (signers,*signers.parents):
+        st = path.stat()
+        require(st.st_uid==0 and not st.st_mode&0o022,"Signing trust file must be controlled by root")
+    current = json.loads((CONF/"config.json").read_text())["version"]
+    with tempfile.TemporaryDirectory() as tmp:
+        release = fetch_release(repo,signers,current,Path(tmp))
+        if release:
+            for mode in ("check","install"):
+                subprocess.run([sys.executable,"-I","-B",str(release),mode],check=True)
+        else:
+            print("No newer stable release")
+
+
+def selftest():
+    import copy
+    import logging
+    from types import SimpleNamespace
+    def ok(value):
+        require(value,"Self-test assertion failed")
+    def rejects(fn):
+        try:
+            fn()
+        except (ValueError,TypeError,KeyError):
+            return
+        raise AssertionError("Invalid input accepted")
+    p = validate(copy.deepcopy(ACTIVE))
+    for bad in (dict(p,action="dry_run"),dict(p,scope={}),dict(p,match={"rule_ids":["31533"]}),
+                dict(p,enabled="true"),dict(p,limits={"max_events_per_15m":False})):
+        rejects(lambda:validate(bad))
+    start = instant("2026-01-01T00:00:00Z")
+    end = start+timedelta(minutes=15)
+    sample = {"timestamp":start.isoformat(),"rule":{"id":"31533","level":10},
+              "agent":{"id":"007","name":"mail"},"data":{"protocol":"POST","id":"200",
+              "url":"/Microsoft-Server-ActiveSync?DeviceId=1&Cmd=Sync","srcip":"192.0.2.17"}}
+    ok(matches(p,sample,set()))
+    for key in ("url","protocol","id"):
+        s = copy.deepcopy(sample)
+        del s["data"][key]
+        ok(not matches(p,s,set()))
+    for k,v in (("id","500"),("protocol","GET"),("url","/Microsoft-Server-ActiveSync?Cmd=Sync&Cmd=Send")):
+        s = copy.deepcopy(sample)
+        s["data"][k] = v
+        ok(not matches(p,s,set()))
+    for rid,level,special in (("40112",10,()),("31533",13,()),("31533",10,("31533",))):
+        s = dict(sample,rule={"id":rid,"level":level})
+        ok(not matches(dict(p,match={"rule_ids":[rid],"agent_names":["mail"]},limits={}),s,special))
+    q = dict(p,match={"rule_ids":["31533"],"source_ips":["198.51.100.1"],"source_networks":["192.0.2.0/24"]})
+    ok(matches(q,sample,()))
+    ok(not matches(dict(p,validity={"expires":start.isoformat()}),sample,()))
+    ok(not matches(dict(p,enabled=False),sample,()))
+    ok(not blocked_times([start,end],1))
+    ok(in_spans(start,blocked_times([start,start,end],1)))
+    docs = []
+    for i in range(104):
+        s = copy.deepcopy(sample)
+        if i>=98:
+            s["data"]["id"] = "500"
+        docs.append({"_index":"alerts-1","_id":str(i),"_source":s})
+
+    class Client:
+        def __init__(self,hits):
+            self.hits,self.offset,self.closed = hits,0,False
+            self.fault = ""
+        def post(self,path,**options):
+            if path.endswith("/_search"):
+                self.offset = 0
+                ok("filter" in options["json"]["query"]["bool"])
+            a = self.offset
+            page = self.hits[a:a+31]
+            self.offset += len(page)
+            if a and self.fault=="short":
+                page = []
+            if a and self.fault=="duplicate":
+                page = self.hits[:1]
+            body = {"_scroll_id":"cursor","timed_out":self.fault=="timeout",
+                    "_shards":{"total":2,"successful":2,"failed":int(self.fault=="shards")},
+                    "hits":{"total":{"value":len(self.hits),"relation":"gte" if self.fault=="gte" else "eq"},
+                            "hits":page}}
+            return SimpleNamespace(raise_for_status=lambda:None,json=lambda:body)
+        def request(self,method,path,**kw):
+            ok(method=="DELETE" and path=="/_search/scroll")
+            self.closed = True
+            return SimpleNamespace(raise_for_status=lambda:None)
+
+    soc = SimpleNamespace(CFG={"special_rule_ids":["40112"],"deduplication_minutes":60},
+                          ALERT_INDEX="alerts",time_filter=lambda a,b:{"range":{}},
+                          LOG=logging.getLogger("self-test"),stamp=lambda t:t.isoformat())
+    c = dict(agent_id="007",rule_id="31533",count=104,reason="high_event_rate",
+             level=10,key="group",latest=start.isoformat())
+    client = Client(docs)
+    skip = dict(p,action="skip_ai")
+    def run(ps,state=None,seen=None):
+        return plan(soc,client,start,end,end,[c],{} if seen is None else seen,state or {},ps)
+    selected,more,state,counts = run({"p":skip})
+    ok(selected[0]["count"]==6 and selected[0]["sample"]["data"]["id"]=="500" and not more)
+    ok(counts=={"skip_ai":98,"unmatched":6} and client.closed)
+    ok(run({"p":skip},state)[0]==[])
+    docs.append(dict(docs[-1],_id="late"))
+    c["count"] += 1
+    ok(run({"p":skip},state,{"group":{"latest":end.isoformat(),"reported":end.isoformat()}})[0][0]["count"]==1)
+    context = dict(p)
+    del context["action"]
+    selected,_,_,counts = run({"p":skip,"context":dict(context,id="context")})
+    ok(counts=={"context_only":98,"unmatched":7} and selected[0]["count"]==105 and selected[0]["known_activity"])
+    ok(run({"p":dict(skip,limits={"max_events_per_15m":97})})[3]=={"unmatched":105})
+    for fault in ("short","duplicate","timeout","shards","gte"):
+        client.fault = fault
+        selected,_,s,counts = run({"p":skip})
+        ok(selected==[c] and counts=={"incomplete_group_attempts":1} and not s["policy_documents"])
+    client.fault = ""
+    del docs[98:]
+    c["count"] = 98
+    ok(run({"p":skip})[0]==[])
+    c["count"] += 1
+    ok(run({"p":skip})[0]==[c])
+    print("OK: schema, matching, protection, exact pagination, partial groups, overlap, limits, statistics, fail-open")
+
+
+def main(argv):
+    if argv[:1]==["policies"]:
+        return policies(argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    subs = parser.add_subparsers(dest="cmd",required=True)
+    for name in ("check","install","self-test"):
+        subs.add_parser(name)
+    subs.add_parser("rollback").add_argument("backup")
+    up = subs.add_parser("update",help="Fetch the latest signed stable release",
+        epilog="Release layout: tag vX.Y.Z, "+NAME+" and "+NAME+".sig in the repository root. "
+        "Sign with: ssh-keygen -Y sign -f RELEASE_KEY -n wazuh-ai-soc-release "+NAME+
+        ". Install the trusted public key separately as an allowed_signers line: wazuh-ai-soc ssh-ed25519 PUBLIC_KEY. "
+        "Private repositories use existing Git HTTPS authentication.")
+    up.add_argument("repo")
+    up.add_argument("--signers",required=True,help="Root-owned OpenSSH allowed_signers file")
+    a = parser.parse_args(argv)
+    if a.cmd=="self-test":
+        selftest()
+    elif a.cmd=="update":
+        update(a.repo,a.signers)
+    else:
+        install(a.cmd,getattr(a,"backup",None))
+    return 0
+
+
+if __name__=="__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as error:
+        sys.exit(f"ERROR: {error}")

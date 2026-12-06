@@ -1,0 +1,47 @@
+[
+  {
+    "id": "sogo-activesync",
+    "name": "SOGo ActiveSync",
+    "description": "Успешный запрос синхронизации ActiveSync.",
+    "enabled": true,
+    "action": "context_only",
+    "match": {
+      "rule_ids": [
+        "31533"
+      ],
+      "http_methods": [
+        "POST"
+      ],
+      "url_paths": [
+        "/Microsoft-Server-ActiveSync"
+      ],
+      "http_status_codes": [
+        200
+      ],
+      "url_query": {
+        "Cmd": [
+          "Sync"
+        ]
+      }
+    },
+    "limits": {
+      "max_rule_level": 10
+    },
+    "comment": "Применяется ко всем агентам."
+  },
+  {
+    "id": "local-example",
+    "name": "Локальный пример",
+    "description": "Согласованная активность для отдельного агента.",
+    "enabled": false,
+    "action": "skip_ai",
+    "match": {
+      "rule_ids": [
+        "31533"
+      ],
+      "agent_names": [
+        "example"
+      ]
+    }
+  }
+]
