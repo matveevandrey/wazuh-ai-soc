@@ -1163,6 +1163,22 @@ def stage_llm(files):
             text = once(text, old, current)
         compile(text,str(soc),"exec")
         files[soc] = text
+    if '"latest_name": {' not in text:
+        anchor = '    auth_aggs = {'
+        text = once(text, anchor, anchor + '''
+        "latest_name": {
+            "terms": {
+                "field": "agent.name",
+                "exclude": [""],
+                "size": 1,
+                "order": {"last_seen": "desc"}
+            },
+            "aggs": {"last_seen": {"max": {"field": "timestamp"}}}
+        },''')
+        text = once(text, '            "agent_id": agent,\n            "rule_id": "auth_correlation",',
+                    '            "agent_id": agent,\n            "agent_name": next((n["key"] for n in bucket["latest_name"]["buckets"]), None),\n            "rule_id": "auth_correlation",')
+        compile(text,str(soc),"exec")
+        files[soc] = text
     analyst = APP/"analyst.py"
     text = files[analyst] if analyst in files else analyst.read_text(encoding="utf-8")
     marker = '                        model=creds["model"],'
@@ -1286,6 +1302,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "9d0456d86d92afdec9758e804a76b95cb1840e679281673677b9c381a97534e6",
             "7870072a1fd893320630ef0d311358bf5fbd1320fe1d88dc33786187777597bf",
             "d38519a77f774ed2ada28e4192f1dc7982d5097a3af0e87ea4758cc362e69918",
             "f36d8cfd7de07fa69a3a3005ab0f02380e2de98083f6eef5f9d2fa3c3cad8a8c",

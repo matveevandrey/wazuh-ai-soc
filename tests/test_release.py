@@ -93,6 +93,31 @@ class ReleaseTests(unittest.TestCase):
                 self.assertTrue(limited.endswith("[LOCAL RESULT TRUNCATED]"))
         self.assertEqual(prepare(payload,cleaned,cleaned)[3],"none")
 
+    def test_auth_candidate_name(self):
+        import ast
+        path = INSTALL["TREE"] / "opt/wazuh-ai/soc.py"
+        tree = ast.parse(path.read_bytes())
+        tree.body = [f for f in tree.body if getattr(f,"name",None) == "patrol_candidates"]
+        def composite(client,index,query,sources,aggs,maximum):
+            if "failed" not in aggs:
+                return []
+            self.assertEqual(sources,[{"agent":{"terms":{"field":"agent.id"}}}])
+            self.assertEqual(aggs["latest_name"], {
+                "terms":{"field":"agent.name","exclude":[""],"size":1,"order":{"last_seen":"desc"}},
+                "aggs":{"last_seen":{"max":{"field":"timestamp"}}}
+            })
+            return [dict(key={"agent":aid},failed={"doc_count":12},success={"doc_count":3},
+                         latest={"value":1000},latest_name={"buckets":names})
+                    for aid,names in [("008",[{"key":"mail.example"}]),("009",[])]]
+        env = dict(CFG=dict(special_rule_ids=[],max_patrol_buckets=100,failed_auth_threshold=10),
+                   ALERT_INDEX="alerts",time_filter=lambda *a:{},composite=composite,
+                   excluded=lambda *a:False, datetime=datetime,timezone=timezone,
+                   fingerprint=tuple,stamp=str)
+        exec(compile(tree,str(path),"exec"),env)
+        rows = env["patrol_candidates"](None,None,None)
+        self.assertEqual([(r["agent_id"],r["agent_name"],r["count"]) for r in rows],
+                         [("008","mail.example",15),("009",None,15)])
+
     def test_install_settings(self):
         files = INSTALL["payload"]()
         cfgpath = INSTALL["CONF"]/"config.json"

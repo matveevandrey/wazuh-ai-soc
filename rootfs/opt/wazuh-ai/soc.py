@@ -467,6 +467,15 @@ def patrol_candidates(client, start, end):
     ]
 
     auth_aggs = {
+        "latest_name": {
+            "terms": {
+                "field": "agent.name",
+                "exclude": [""],
+                "size": 1,
+                "order": {"last_seen": "desc"}
+            },
+            "aggs": {"last_seen": {"max": {"field": "timestamp"}}}
+        },
         "failed": {
             "filter": {
                 "term": {
@@ -519,6 +528,7 @@ def patrol_candidates(client, start, end):
                 [agent, "auth_correlation"]
             ),
             "agent_id": agent,
+            "agent_name": next((n["key"] for n in bucket["latest_name"]["buckets"]), None),
             "rule_id": "auth_correlation",
             "level": 0,
             "count": failed + success,
