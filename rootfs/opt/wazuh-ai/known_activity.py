@@ -800,6 +800,24 @@ def split_summary_actions(value):
     return "\n".join(result).strip(), "\n".join(actions).strip()
 
 
+def _summary_layout(value):
+    """Render labelled context as separate paragraphs before the observations."""
+    out = []
+    for line in value.splitlines():
+        # Restrict splitting to labelled metadata so prose and table rows stay intact.
+        if re.match(r'^Узел:\s*\S', line, re.I):
+            parts = re.split(r'\s+(?=Период:\s*\S)', line, maxsplit=1, flags=re.I)
+        else:
+            parts = [line]
+        for part in parts:
+            label = re.match(r'^(Узел|Период):\s*(.+)$', part, re.I)
+            if label:
+                out.extend(['', '**' + label[1] + ':** ' + label[2], ''])
+            else:
+                out.append(part)
+    return '\n'.join(out).strip()
+
+
 def stage_telegram_layout(files):
     import inspect
     prompt_edits = {
@@ -836,6 +854,15 @@ def stage_telegram_layout(files):
     if actions:
         safe["technical_report"] = actions + "\\n\\n" + safe["technical_report"]
 ''' + marker)
+        compile(text,str(path),"exec")
+        files[path] = text
+    text = files.get(path, original)
+    if "def _summary_layout(" not in text:
+        text = once(text, "def _conclusion(value):", inspect.getsource(_summary_layout)+"\n\ndef _conclusion(value):")
+        text = once(text, "_conclusion(_bounded(summary,visible_budget,60))",
+                    "_conclusion(_summary_layout(_bounded(summary,visible_budget,60)))")
+        text = once(text, "if chunks and not re.match(r'^(?:#|",
+                    "if chunks and not chunks[0].startswith(('**Узел:**','**Период:**')) and not re.match(r'^(?:#|")
         compile(text,str(path),"exec")
         files[path] = text
     return files
@@ -1034,6 +1061,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "d38519a77f774ed2ada28e4192f1dc7982d5097a3af0e87ea4758cc362e69918",
             "f36d8cfd7de07fa69a3a3005ab0f02380e2de98083f6eef5f9d2fa3c3cad8a8c",
             "b8d7cecc22cdc9818314d598f2528f51177d8ef83e57ff9938f3f9dd8d190fb5",
             "282693fd6c81b09bf058be1ecdf8cd5f33409c03782a4a3d131d38adb6ffdca7",

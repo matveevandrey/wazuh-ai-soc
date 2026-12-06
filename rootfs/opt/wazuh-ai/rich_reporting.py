@@ -231,6 +231,24 @@ def _styled_sections(value, technical=False):
     return re.sub(r'\n{3,}', '\n\n', '\n'.join(out)).strip()
 
 
+def _summary_layout(value):
+    """Render labelled context as separate paragraphs before the observations."""
+    out = []
+    for line in value.splitlines():
+        # Restrict splitting to labelled metadata so prose and table rows stay intact.
+        if re.match(r'^Узел:\s*\S', line, re.I):
+            parts = re.split(r'\s+(?=Период:\s*\S)', line, maxsplit=1, flags=re.I)
+        else:
+            parts = [line]
+        for part in parts:
+            label = re.match(r'^(Узел|Период):\s*(.+)$', part, re.I)
+            if label:
+                out.extend(['', '**' + label[1] + ':** ' + label[2], ''])
+            else:
+                out.append(part)
+    return '\n'.join(out).strip()
+
+
 def _conclusion(value):
     # Quote the first actual conclusion paragraph; preserve demo notice, if present.
     chunks = re.split(r'\n\s*\n', value.strip()) if value.strip() else []
@@ -239,7 +257,7 @@ def _conclusion(value):
     prefix=[]
     if chunks and chunks[0].startswith('**ТЕСТОВОЕ СООБЩЕНИЕ'):
         prefix.append(chunks.pop(0))
-    if chunks and not re.match(r'^(?:#|\||[-*+]\s|\d+[.)]\s|>)', chunks[0]):
+    if chunks and not chunks[0].startswith(('**Узел:**','**Период:**')) and not re.match(r'^(?:#|\||[-*+]\s|\d+[.)]\s|>)', chunks[0]):
         first=chunks.pop(0)
         prefix.append('\n'.join('> '+line for line in first.splitlines()))
     return '\n\n'.join(prefix+chunks)
@@ -276,7 +294,7 @@ def render_markdown(mode, analysis, cfg=None, now=None):
     # Bound after decoration as HTML table markup adds overhead. Never cut generated tags.
     visible_budget=max_visible
     for _ in range(12):
-        result=head+_styled_sections(_conclusion(_bounded(summary,visible_budget,60)))
+        result=head+_styled_sections(_conclusion(_summary_layout(_bounded(summary,visible_budget,60))))
         if utf16_length(result)<=min(max_total-200,max_visible+utf16_length(head)+1500): break
         visible_budget=max(100,visible_budget*2//3)
     if utf16_length(result)>max_total-200:
