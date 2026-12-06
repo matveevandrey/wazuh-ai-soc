@@ -747,6 +747,16 @@ def investigate(mode, context):
             f"Без совпадения: {stats.get('unmatched', 0)}. "
             f"Попыток неполной проверки групп: {stats.get('incomplete_group_attempts', 0)}."
         )
+    coverage = usage.get("auth_evidence")
+    if coverage:
+        analysis["technical_report"] += (
+            "\n\n## Охват проверки аутентификации\n\n"
+            f"Получено записей MCP: {coverage['received']} (включая повторы). "
+            f"Разобрано: {coverage['parsed']}. Уникальных событий в проверенном окне: {coverage['unique_in_scope']}. "
+            f"Передано модели уникальных событий в парах: {coverage['sent_unique']}. "
+            f"Ответов с деталями: {coverage['detail_results']}. "
+            f"Ответов с неизвестным охватом: {coverage['unreadable_responses']}."
+        )
     if cards:
         analysis["technical_report"] += "\n\n" + cards
     return save_report(mode, analysis, context, usage)

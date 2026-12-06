@@ -355,6 +355,8 @@ async def analyze(
                     "No allowed tools available"
                 )
 
+            from known_activity import AuthEvidence, AUTH_DETAIL, AUTH_DETAIL_DEF
+            evidence = AuthEvidence()
             definitions = [
                 {
                     "type": "function",
@@ -370,6 +372,7 @@ async def analyze(
             ]
             if windows:
                 definitions.append(auth_definition(windows))
+                definitions.append(AUTH_DETAIL_DEF)
 
             inputs = [{
                 "role": "user",
@@ -453,7 +456,8 @@ async def analyze(
                         tool_start = time.monotonic()
                         per_call = cfg["max_tool_result_chars"]
                         scoped = bool(windows) and call.name == AUTH_TOOL
-                        available = scoped or (not auth_only and call.name in allowed)
+                        detail = bool(windows) and call.name == AUTH_DETAIL
+                        available = scoped or detail or (not auth_only and call.name in allowed)
                         backend_name = "get_wazuh_alerts" if scoped else call.name
                         if (
                             not available
@@ -509,29 +513,34 @@ async def analyze(
                                             )
                                         )
 
-                                output = await asyncio.wait_for(
-                                    session.call_tool(
-                                        backend_name,
-                                        arguments=arguments
-                                    ),
-                                    timeout=90
-                                )
-
-                                if getattr(
-                                    output, "isError", False
-                                ):
-                                    usage["tool_errors"] += 1
-
-                                result, raw_chars, cleaned_chars, limit = prepare_tool_result(
-                                    output.model_dump(mode="json", exclude_none=True),
-                                    per_call, remaining
-                                )
+                                if detail:
+                                    result, raw_chars, cleaned_chars, limit = evidence.detail(arguments, per_call, remaining)
+                                else:
+                                    output = await asyncio.wait_for(
+                                        session.call_tool(backend_name, arguments=arguments), timeout=90
+                                    )
+                                    payload = output.model_dump(mode="json", exclude_none=True)
+                                    if getattr(output, "isError", False):
+                                        usage["tool_errors"] += 1
+                                    if scoped:
+                                        result, raw_chars, cleaned_chars, limit = evidence.receive(
+                                            payload, arguments, clean, per_call, remaining
+                                        )
+                                        if limit == "unreadable_mcp" and not getattr(output, "isError", False):
+                                            usage["tool_errors"] += 1
+                                    else:
+                                        result, raw_chars, cleaned_chars, limit = prepare_tool_result(
+                                            payload, per_call, remaining
+                                        )
                             except Exception as exc:
                                 usage["tool_errors"] += 1
                                 result, limit = bounded_tool_text(
                                     "MCP error: " + type(exc).__name__, per_call, remaining
                                 )
 
+                        if scoped or detail:
+                            usage["auth_evidence"] = evidence.summary()
+                            LOG.info("Auth evidence coverage %s", json.dumps(usage["auth_evidence"]))
                         usage["tool_result_chars"] += len(result)
                         LOG.info(
                             "MCP tool=%s duration=%.2fs chars=%d raw_chars=%s "

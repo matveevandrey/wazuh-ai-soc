@@ -1214,6 +1214,236 @@ def stage_auth_evidence(files):
     return files
 
 
+AUTH_DETAIL = "get_auth_event_detail"
+AUTH_DETAIL_DEF = {"name": AUTH_DETAIL, "type": "function", "strict": True,
+    "description": "Очищенные детали по ref из пары. path: пустая строка для события или путь поля, например data.win.eventdata.",
+    "parameters": {"type": "object", "additionalProperties": False, "properties": {
+        "ref": {"type": "string"}, "path": {"type": "string"}}, "required": ["ref", "path"]}}
+
+
+def evidence_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def auth_batch(payload):
+    """Read the entire MCP page before field selection or size limits."""
+    if payload.get("isError"):
+        raise ValueError("MCP reported an error")
+    parts = payload.get("content", [])
+    batches = []
+    for part in parts:
+        text = part["text"].strip()
+        if text.startswith("Wazuh Alerts:"):
+            text = text.partition(":")[2].strip()
+        if text.startswith("GCF profile=generic"):
+            try:
+                from gcf import decode_generic
+            except ImportError as exc:
+                raise ValueError("GCF decoder unavailable") from exc
+            data = decode_generic(text)["data"]
+        else:
+            data = json.loads(text)["data"]
+        items = data["affected_items"]
+        require(isinstance(items, list), "Invalid MCP alert list")
+        total = data.get("total_affected_items")
+        batches.append((items, total if type(total) is int else None))
+    require(bool(batches), "Missing MCP alert list")
+    return batches
+
+
+def auth_value(event, *paths):
+    for path in paths:
+        value = field(event, path)
+        if value and value.strip().casefold() not in ("", "-", "unknown", "n/a", "null", "[redacted]") and "[REDACTED]" not in value:
+            return value.strip()
+    return None
+
+
+def auth_row(event, ref):
+    win = "data.win.eventdata."
+    return {k: v for k, v in {
+        "ref": ref, "time": field(event,"timestamp"), "agent_id": field(event,"agent.id"),
+        "rule_id": field(event,"rule.id"), "event_id": field(event,"data.win.system.eventID"),
+        "computer": auth_value(event,"data.win.system.computer"),
+        "user": auth_value(event,win+"targetUserName","data.dstuser","data.user"),
+        "domain": auth_value(event,win+"targetDomainName"),
+        "ip": auth_value(event,win+"ipAddress","data.srcip"),
+        "workstation": auth_value(event,win+"workstationName"),
+        "session": auth_value(event,win+"targetLogonId")
+    }.items() if v is not None}
+
+
+def auth_evidence_match(failure, success):
+    # Compare like fields; placeholder sessions and different hosts cannot prove a session.
+    def key(row, name):
+        return row.get(name, "").casefold()
+    if bool(failure.get("computer")) != bool(success.get("computer")):
+        return []
+    same_user = failure.get("user") == success.get("user")
+    if failure.get("computer") and success.get("computer"):
+        same_user = key(failure,"user") == key(success,"user")
+    if not failure.get("user") or not same_user:
+        return []
+    if key(failure,"domain") != key(success,"domain"):
+        return []
+    matched = ["user"]
+    for name in ("ip", "workstation", "computer"):
+        left, right = key(failure,name), key(success,name)
+        if name == "ip" and (left in ("0.0.0.0","::") or right in ("0.0.0.0","::")):
+            continue
+        if left and right:
+            if left != right:
+                return []
+            if name != "computer":
+                matched.append(name)
+    if len(matched) == 1:
+        return []
+    left, right = key(failure,"session"), key(success,"session")
+    if all(v and not re.fullmatch(r"(?:0x)?0+", v) for v in (left,right)):
+        if left != right:
+            return []
+        if key(failure,"computer") and key(failure,"computer") == key(success,"computer"):
+            matched.append("session")
+    return matched
+
+
+class AuthEvidence:
+    def __init__(self):
+        self.events = {}
+        self.rows = {}
+        self.sent = set()
+        self.received = self.parsed = self.failed = self.details = 0
+
+    def summary(self):
+        return dict(received=self.received, parsed=self.parsed, unique_in_scope=len(self.rows),
+                    sent_unique=len(self.sent), detail_results=self.details, unreadable_responses=self.failed)
+
+    def receive(self, payload, query, clean, per_call, remaining):
+        raw = len(evidence_json(payload))
+        try:
+            batches = auth_batch(payload)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            self.failed += 1
+            msg = "Unreadable or incomplete MCP alert page; coverage unknown. Retry with a smaller sample."
+            return (msg if len(msg) <= min(per_call, remaining) else "", raw, None, "unreadable_mcp")
+        aid, group = query["agent_id"], query["rule_groups"][0]
+        lo, hi = instant(query["timestamp_start"]), instant(query["timestamp_end"])
+        received = parsed = 0
+        for items, total in batches:
+            received += len(items)
+            for original in items:
+                if not isinstance(original, dict):
+                    continue
+                parsed += 1
+                event = clean(original, string_limit=None)
+                groups = event.get("rule", {}).get("groups", []) if isinstance(event.get("rule"), dict) else []
+                if not isinstance(groups, list) or set(AUTH_GROUPS).intersection(g for g in groups if isinstance(g,str)) != {group}:
+                    continue
+                if field(event,"agent.id") != aid:
+                    continue
+                try:
+                    ts = instant(event["timestamp"])
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    continue
+                if not lo <= ts <= hi:
+                    continue
+                ref = sha(evidence_json(event).encode())[:20]
+                self.events[ref] = event
+                self.rows[ref] = (group,ts,auth_row(event,ref))
+        self.received += received
+        self.parsed += parsed
+        scoped = [v for v in self.rows.values() if v[2]["agent_id"] == aid]
+        pairs = []
+        for outcome, at, success in scoped:
+            if outcome != AUTH_GROUPS[1]:
+                continue
+            choices = []
+            for side, before, failure in scoped:
+                if side == AUTH_GROUPS[0] and before < at:
+                    matched = auth_evidence_match(failure, success)
+                    if matched:
+                        choices.append(("session" in matched, before, failure["ref"], failure, matched))
+            if choices:
+                strong, _, _, failure, matched = max(choices, key=lambda x:x[:3])
+                pairs.append((strong, at, {"failure":failure,"success":success,"matched":matched}))
+        result = {"agent_id":aid,"received_this_call":received,"parsed_this_call":parsed,
+                  "matching_totals_reported_by_mcp":[total for _,total in batches],
+                  "unique_in_scope_agent":len(scoped),"candidate_pairs":len(pairs),
+                  "events_sent":0,"pairs":[]}
+        ordered = sorted(pairs, key=lambda x:(x[0],x[1]), reverse=True)
+        cap = min(per_call,remaining)
+        included = set()
+        limited = False
+        for _, _, pair in ordered:
+            ids = included | {pair["failure"]["ref"],pair["success"]["ref"]}
+            trial = dict(result,events_sent=len(ids),pairs=result["pairs"]+[pair])
+            if len(evidence_json(trial)) <= cap:
+                result, included = trial, ids
+            else:
+                limited = True
+        text = evidence_json(result)
+        if len(text) > cap:
+            text = ""
+            limited = True
+        self.sent.update(included)
+        return text, raw, len(evidence_json(clean(payload,string_limit=None))), self.limit(limited,per_call,remaining)
+
+    @staticmethod
+    def limit(limited,per_call,remaining):
+        if not limited:
+            return "none"
+        return "+".join(k for k,v in (("max_tool_result_chars",per_call),("max_total_tool_chars",remaining))
+                        if v == min(per_call,remaining))
+
+    def detail(self, args, per_call, remaining):
+        ref, path = args.get("ref"), args.get("path")
+        require(isinstance(ref,str) and ref in self.sent and isinstance(path,str), "Unknown evidence reference")
+        value = self.events[ref]
+        for part in path.split(".") if path else ():
+            require(isinstance(value,dict) and part in value, "Unknown evidence field")
+            value = value[part]
+        text = evidence_json({"ref":ref,"path":path,"value":value})
+        cap = min(per_call,remaining)
+        if len(text) <= cap:
+            self.details += 1
+            return text, None, len(text), "none"
+        msg = "Detail exceeds available budget. Request a narrower field path."
+        return (msg if len(msg)<=cap else ""), None, len(text), self.limit(True,per_call,remaining)
+
+
+AUTH_PAIR_GUIDANCE = 'SOC локально разбирает обе выборки get_auth_events и возвращает целые пары с полями failure, success, matched и ссылками ref. Первый запрос может вернуть ноль пар до получения второй выборки. Для уточнения используй get_auth_event_detail с ref и path (пустой путь — всё очищенное событие). Это локальное чтение в рамках общего бюджета. Для каждого успеха выбирается одна подходящая предшествующая ошибка. Различай выборку MCP, переданные пары и доказанность общего сеанса. Если ответы неполны или пар нет, сообщи об ограничениях.'
+
+
+def stage_auth_pairs(files):
+    path = APP/'analyst.py'
+    text = files[path] if path in files else path.read_text(encoding="utf-8")
+    if '            from known_activity import AuthEvidence, AUTH_DETAIL, AUTH_DETAIL_DEF' not in text:
+        text = once(text, '            definitions = [',
+                    '            from known_activity import AuthEvidence, AUTH_DETAIL, AUTH_DETAIL_DEF\n            evidence = AuthEvidence()\n            definitions = [')
+        text = once(text, '                definitions.append(auth_definition(windows))',
+                    '                definitions.append(auth_definition(windows))\n                definitions.append(AUTH_DETAIL_DEF)')
+        text = once(text, '                        available = scoped or (not auth_only and call.name in allowed)',
+                    '                        detail = bool(windows) and call.name == AUTH_DETAIL\n                        available = scoped or detail or (not auth_only and call.name in allowed)')
+        text = once(text, '                                output = await asyncio.wait_for(\n                                    session.call_tool(\n                                        backend_name,\n                                        arguments=arguments\n                                    ),\n                                    timeout=90\n                                )\n\n                                if getattr(\n                                    output, "isError", False\n                                ):\n                                    usage["tool_errors"] += 1\n\n                                result, raw_chars, cleaned_chars, limit = prepare_tool_result(\n                                    output.model_dump(mode="json", exclude_none=True),\n                                    per_call, remaining\n                                )\n',
+                    '                                if detail:\n                                    result, raw_chars, cleaned_chars, limit = evidence.detail(arguments, per_call, remaining)\n                                else:\n                                    output = await asyncio.wait_for(\n                                        session.call_tool(backend_name, arguments=arguments), timeout=90\n                                    )\n                                    payload = output.model_dump(mode="json", exclude_none=True)\n                                    if getattr(output, "isError", False):\n                                        usage["tool_errors"] += 1\n                                    if scoped:\n                                        result, raw_chars, cleaned_chars, limit = evidence.receive(\n                                            payload, arguments, clean, per_call, remaining\n                                        )\n                                        if limit == "unreadable_mcp" and not getattr(output, "isError", False):\n                                            usage["tool_errors"] += 1\n                                    else:\n                                        result, raw_chars, cleaned_chars, limit = prepare_tool_result(\n                                            payload, per_call, remaining\n                                        )\n')
+        text = once(text, '                        usage["tool_result_chars"] += len(result)',
+                    '                        if scoped or detail:\n                            usage["auth_evidence"] = evidence.summary()\n                            LOG.info("Auth evidence coverage %s", json.dumps(usage["auth_evidence"]))\n                        usage["tool_result_chars"] += len(result)')
+        compile(text,str(path),"exec")
+        files[path] = text
+    path = APP/'soc.py'
+    text = files[path] if path in files else path.read_text(encoding="utf-8")
+    if '    coverage = usage.get("auth_evidence")' not in text:
+        text = once(text, '    if cards:\n        analysis["technical_report"]',
+                    '    coverage = usage.get("auth_evidence")\n    if coverage:\n        analysis["technical_report"] += (\n            "\\n\\n## Охват проверки аутентификации\\n\\n"\n            f"Получено записей MCP: {coverage[\'received\']} (включая повторы). "\n            f"Разобрано: {coverage[\'parsed\']}. Уникальных событий в проверенном окне: {coverage[\'unique_in_scope\']}. "\n            f"Передано модели уникальных событий в парах: {coverage[\'sent_unique\']}. "\n            f"Ответов с деталями: {coverage[\'detail_results\']}. "\n            f"Ответов с неизвестным охватом: {coverage[\'unreadable_responses\']}."\n        )\n    if cards:\n        analysis["technical_report"]')
+        compile(text,str(path),"exec")
+        files[path] = text
+    path = CONF/"prompts/patrol.txt"
+    text = files[path] if path in files else path.read_text(encoding="utf-8")
+    if AUTH_PAIR_GUIDANCE not in text:
+        files[path] = text.rstrip()+"\n\n"+AUTH_PAIR_GUIDANCE+"\n"
+    return files
+
+
 def stage_llm(files):
     cfg = CONF/"config.json"
     text = files[cfg] if cfg in files else cfg.read_text(encoding="utf-8")
@@ -1288,7 +1518,7 @@ def stage_final_limit(files):
         require(n==1 and json.loads(updated)==dict(config,final_max_output_tokens=16000),
                 "Unrecognized token limit configuration")
         files[cfg] = updated
-    return stage_auth_evidence(stage_llm(stage_telegram_layout(files)))
+    return stage_auth_pairs(stage_auth_evidence(stage_llm(stage_telegram_layout(files))))
 
 
 def stage():
@@ -1381,6 +1611,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "de6982803185224609278fb8f9bb52bd399b1febb6ae5f670ad2bc35cdfd8ffc",
             "ccc4d3c49c0790debc643087c638074c3450619727bd8469af55a2c942cb1474",
             "9d0456d86d92afdec9758e804a76b95cb1840e679281673677b9c381a97534e6",
             "7870072a1fd893320630ef0d311358bf5fbd1320fe1d88dc33786187777597bf",

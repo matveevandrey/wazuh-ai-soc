@@ -93,6 +93,56 @@ class ReleaseTests(unittest.TestCase):
                 self.assertTrue(limited.endswith("[LOCAL RESULT TRUNCATED]"))
         self.assertEqual(prepare(payload,cleaned,cleaned)[3],"none")
 
+    def test_whole_auth_pairs_and_detail(self):
+        from unittest.mock import MagicMock
+        folder = INSTALL["TREE"] / "opt/wazuh-ai"
+        with patch.dict(sys.modules, {k: MagicMock() for k in
+                ("httpx","openai","mcp","mcp.client","mcp.client.streamable_http")}):
+            clean = runpy.run_path(str(folder/"analyst.py"))["clean"]
+        store = UPGRADE["AuthEvidence"]()
+        failure, success = UPGRADE["AUTH_GROUPS"]
+        def event(side,user,sec,session="0x0",aid="008"):
+            return {"agent":{"id":aid},"timestamp":f"2026-12-06T15:00:{sec:02}Z",
+                    "rule":{"groups":[side]}, "password":"never-share",
+                    "data":{"win":{"system":{"computer":"ex.local"},
+                                   "eventdata":{"targetUserName":user, "ipAddress":"10.0.0.1",
+                                                "targetLogonId":session}},
+                            "message":"x"*1500}}
+        def page(side,events,cap=12000):
+            payload = {"content":[{"type":"text","text":"Wazuh Alerts:\n"+json.dumps({
+                "data":{"affected_items":events,"total_affected_items":1000}})}]}
+            return store.receive(payload,dict(agent_id="008",rule_groups=[side],
+                                 timestamp_start="2026-12-06T15:00:00Z",
+                                 timestamp_end="2026-12-06T15:01:00Z"),clean,cap,48000)
+        failures = [event(failure,"noise"+str(i),1) for i in range(49)] + [event(failure,"alice",2)]
+        first = json.loads(page(failure,failures)[0])
+        self.assertEqual((first["received_this_call"], first["events_sent"]), (50,0))
+        successes = [event(success,"alice",1), event(success,"alice",3), event(success,"alice",4,aid="009")]
+        tiny = page(success,successes,10)
+        self.assertEqual((tiny[0],tiny[3]),("","max_tool_result_chars"))
+        reply,_,_,limit = page(success,successes)
+        answer=json.loads(reply)
+        self.assertEqual(limit,"none")
+        self.assertEqual((answer["candidate_pairs"],answer["events_sent"]),(1,2))
+        pair, = answer["pairs"]
+        self.assertEqual(pair["matched"],["user","ip"])
+        self.assertTrue(pair["failure"]["time"] < pair["success"]["time"])
+        ref=pair["success"]["ref"]
+        detail = store.detail(dict(ref=ref,path=""),12000,48000)[0]
+        self.assertNotIn("never-share",detail)
+        self.assertEqual(json.loads(detail)["value"]["data"]["message"],"x"*1500)
+        self.assertEqual(store.detail(dict(ref=ref,path=""),12000,3)[0],"")
+        with self.assertRaises(ValueError):
+            store.detail(dict(ref="unseen",path=""),12000,48000)
+        summary=store.summary()
+        self.assertEqual((summary["received"],summary["unique_in_scope"],summary["sent_unique"]),(56,52,2))
+        self.assertEqual(store.receive({"content":[{"text":"Wazuh Alerts: truncated"}]}, {}, clean,12000,48000)[3],"unreadable_mcp")
+        same = UPGRADE["auth_evidence_match"]
+        self.assertFalse(same(dict(pair["failure"],session="1"),dict(pair["success"],session="2")))
+        self.assertFalse(same(pair["failure"],dict(pair["success"],domain="elsewhere")))
+        self.assertFalse(same(pair["failure"],dict(pair["success"],ip="10.0.0.2")))
+        self.assertIn("session",same(dict(pair["failure"],session="0x1"),dict(pair["success"],session="0x1")))
+
     def test_auth_scope(self):
         windows = UPGRADE["auth_windows"]
         args = UPGRADE["auth_arguments"]
