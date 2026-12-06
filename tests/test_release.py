@@ -19,6 +19,38 @@ SNAPSHOT = os.environ.get("WAZUH_SOC_SOURCE_132")
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_llm_settings_and_migration(self):
+        stage = UPGRADE["stage_llm"]
+        resolve = UPGRADE["llm_settings"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root/"credentials.json"
+            legacy = {"model":"legacy-model","openai_api_key":"test-key","indexer_user":"reader"}
+            path.write_text(json.dumps(legacy))
+            conf = root/"config.json"
+            conf.write_text('{"max_output_tokens":8000}')
+            for name in ("soc.py","analyst.py"):
+                (root/name).write_bytes((INSTALL["TREE"]/"opt/wazuh-ai"/name).read_bytes())
+            with patch.dict(stage.__globals__,CONF=root,APP=root):
+                updates = stage({})
+                self.assertEqual(set(updates), {conf})
+                settings = json.loads(updates[conf])
+                self.assertEqual(settings, dict(max_output_tokens=8000,model="legacy-model",
+                                                reasoning_effort=None,openai_key_file="credentials.json"))
+                self.assertNotIn("test-key",updates[conf])
+                conf.write_text(updates[conf])
+                self.assertFalse(stage({}))
+                self.assertEqual(resolve({},legacy,path),legacy)
+                alt = root/"second.json"
+                alt.write_text('{"openai_api_key":"second-key"}')
+                settings.update(model="new-model",reasoning_effort="low",openai_key_file=str(alt))
+                self.assertEqual(resolve(settings,legacy,path),
+                                 dict(legacy,model="new-model",openai_api_key="second-key"))
+                settings["reasoning_effort"] = "invalid"
+                with self.assertRaises(ValueError):
+                    resolve(settings,legacy,path)
+                self.assertEqual(json.loads(path.read_bytes()),legacy)
+
     def test_windows_cards_and_daily_bounds(self):
         from types import SimpleNamespace
         card = UPGRADE["windows_card"]

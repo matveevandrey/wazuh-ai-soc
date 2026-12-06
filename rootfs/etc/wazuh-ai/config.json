@@ -1,5 +1,8 @@
 {
   "version": "1.4.0",
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": null,
+  "openai_key_file": "credentials.json",
   "data_directory": "/mnt/data/wazuh-ai",
   "patrol_interval_minutes": 15,
   "patrol_overlap_minutes": 15,

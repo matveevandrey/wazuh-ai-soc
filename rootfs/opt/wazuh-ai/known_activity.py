@@ -841,6 +841,55 @@ def stage_telegram_layout(files):
     return files
 
 
+def llm_settings(config, credentials, loaded_path):
+    """Resolve the LLM settings without changing the shared credentials object."""
+    model = config.get("model", credentials.get("model"))
+    require(isinstance(model,str) and model.strip(), "Configure model in config.json")
+    effort = config.get("reasoning_effort")
+    require(effort is None or effort in ("none","minimal","low","medium","high","xhigh"),
+            "Invalid reasoning_effort in config.json")
+    name = config.get("openai_key_file", "credentials.json")
+    require(isinstance(name,str) and bool(name.strip()), "Invalid openai_key_file")
+    path = Path(name)
+    if not path.is_absolute():
+        require(path.name == name and name not in (".",".."), "Use a credential filename or an absolute path")
+        path = loaded_path.parent / name
+    data = credentials if path in (loaded_path, CONF/"credentials.json") else json.loads(path.read_text(encoding="utf-8"))
+    key = data.get("openai_api_key")
+    require(isinstance(key,str) and key.strip(), "Missing openai_api_key in configured credential file")
+    return dict(credentials, model=model.strip(), openai_api_key=key)
+
+
+def stage_llm(files):
+    cfg = CONF/"config.json"
+    text = files[cfg] if cfg in files else cfg.read_text(encoding="utf-8")
+    config = json.loads(text)
+    if "model" not in config:
+        config["model"] = json.loads((CONF/"credentials.json").read_text(encoding="utf-8")).get("model")
+    require(isinstance(config["model"],str) and config["model"].strip(), "Missing model in config and legacy credentials")
+    config.setdefault("reasoning_effort", None)
+    config.setdefault("openai_key_file", "credentials.json")
+    if config != json.loads(text):
+        files[cfg] = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
+    soc = APP/"soc.py"
+    text = files[soc] if soc in files else soc.read_text(encoding="utf-8")
+    if "CREDS = llm_settings(CFG, CREDS, CREDENTIALS)" not in text:
+        marker = 'DATA = Path(CFG["data_directory"])'
+        files[soc] = once(text,marker,'from known_activity import llm_settings\nCREDS = llm_settings(CFG, CREDS, CREDENTIALS)\n\n'+marker)
+        compile(files[soc],str(soc),"exec")
+    analyst = APP/"analyst.py"
+    text = files[analyst] if analyst in files else analyst.read_text(encoding="utf-8")
+    marker = '                        model=creds["model"],'
+    option = '                        **reasoning_options,'
+    if option not in text:
+        require(text.count(marker)==2, "Unrecognized analyst request configuration")
+        call = '    usage = {'
+        text = once(text, call, '    effort = cfg.get("reasoning_effort")\n    reasoning_options = {"reasoning": {"effort": effort}} if effort else {}\n\n' + call)
+        files[analyst] = text.replace(marker,marker+"\n"+option)
+        compile(files[analyst],str(analyst),"exec")
+    return files
+
+
 def stage_final_limit(files):
     analyst = APP/"analyst.py"
     original = analyst.read_text(encoding="utf-8")
@@ -858,7 +907,7 @@ def stage_final_limit(files):
         require(n==1 and json.loads(updated)==dict(config,final_max_output_tokens=16000),
                 "Unrecognized token limit configuration")
         files[cfg] = updated
-    return stage_telegram_layout(files)
+    return stage_llm(stage_telegram_layout(files))
 
 
 def stage():
@@ -956,6 +1005,7 @@ def stage_windows():
             "bf16f1b7e242a01029e4107b9838ef7492752d959db04e25069e978eefe20606",
             "c749df9b507427ac41804f2751fbd4bbcbee0b3e4d4ddc844209092d93360f03",
             "e97cd4abf37d686007408e7d05a77611c5ed5a56d7f257666603dd5a89a9d806",
+            "2c4050e2c81c6fa5bf97a329e111c5f84425ba1938a8465a0aeb4bdc4ec734bc",
             "b5f925650f0631cc0ae526aca3bc3cde83628ea613409ddd24fbeb610f3180e8"},
             "Unrecognized installed policy runtime; local changes require review")
     if "from known_activity import live_plan, daily_windows, windows_report" in original:
@@ -1008,13 +1058,13 @@ def install(mode,backup=None):
         if mode!="rollback":
             patrol_python("-c", "import grp, os; "
                          "assert grp.getgrnam('wazuh-mcp-runtime').gr_gid in os.getgroups()")
-            files = stage_windows() if mode.startswith("windows-") else stage()
+            files = stage_windows() if mode.startswith(("windows-","llm-")) else stage()
             selftest()
-            if mode in ("check","windows-check"):
+            if mode in ("check","windows-check","llm-check"):
                 print("Compatible anchors and staged checks OK")
                 return
             if not files:
-                print("Windows evidence already installed")
+                print("SOC update already installed")
                 return
         units = ["wazuh-ai-"+m+".timer" for m in modes[:-1]]
         active = []
@@ -1065,6 +1115,10 @@ def install(mode,backup=None):
                     path = Path(e["path"])
                     atomic(path,files[path].encode(),*e["attrs"])
                 patrol_python(str(RUNTIME), "policies", "validate")
+                subprocess.run(["systemd-run","--quiet","--wait","--pipe","--collect",
+                    "-p","User=wazuh-ai","-p","Group=wazuh-ai","-p","SupplementaryGroups=wazuh-mcp-runtime",
+                    "-p","WorkingDirectory="+str(APP),"-p","LoadCredential=credentials.json:"+str(CONF/"credentials.json"),
+                    PYTHON,"-B","-c","import soc"],check=True)
                 require(command(str(CLI),"version").endswith(VERSION),"Installed CLI version mismatch")
             if active:
                 subprocess.run(["systemctl","start",*active],check=True)
@@ -1263,7 +1317,7 @@ def main(argv):
         return policies(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="cmd",required=True)
-    for name in ("check","install","self-test","windows-check","windows-install"):
+    for name in ("check","install","self-test","windows-check","windows-install","llm-check","llm-install"):
         subs.add_parser(name)
     subs.add_parser("rollback").add_argument("backup")
     up = subs.add_parser("update",help="Fetch the latest signed stable release",

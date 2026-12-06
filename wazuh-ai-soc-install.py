@@ -21,7 +21,7 @@ PYTHON = "/opt/wazuh-mcp/venv/bin/python"
 TIMED = ("patrol", "daily", "weekly", "vulnerability", "maintenance")
 MODES = (*TIMED, "check")
 CREDENTIALS = ("indexer_url", "indexer_user", "indexer_password", "mcp_url",
-               "mcp_auth_url", "mcp_api_key", "openai_api_key", "model",
+               "mcp_auth_url", "mcp_api_key", "openai_api_key",
                "telegram_token", "telegram_chat")
 
 

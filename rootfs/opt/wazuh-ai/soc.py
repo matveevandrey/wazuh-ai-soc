@@ -47,6 +47,9 @@ CREDS = json.loads(
     CREDENTIALS.read_text()
 )
 
+from known_activity import llm_settings
+CREDS = llm_settings(CFG, CREDS, CREDENTIALS)
+
 DATA = Path(CFG["data_directory"])
 STATE = DATA / "state"
 REPORTS = DATA / "reports"

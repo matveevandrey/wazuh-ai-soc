@@ -228,6 +228,9 @@ async def analyze(
 
     start = time.monotonic()
 
+    effort = cfg.get("reasoning_effort")
+    reasoning_options = {"reasoning": {"effort": effort}} if effort else {}
+
     usage = {
         "input_tokens": 0,
         "cached_tokens": 0,
@@ -344,6 +347,7 @@ async def analyze(
                     response = (
                         await client.responses.create(
                             model=creds["model"],
+                        **reasoning_options,
                             instructions=instructions,
                             input=inputs,
                             tools=definitions,
@@ -500,6 +504,7 @@ async def analyze(
                 response = (
                     await client.responses.create(
                         model=creds["model"],
+                        **reasoning_options,
                         instructions=(
                             instructions
                             + "\nЗаверши анализ по имеющимся "
