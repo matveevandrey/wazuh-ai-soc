@@ -19,7 +19,7 @@ systemctl show wazuh-ai-patrol.service -p User -p Group -p SupplementaryGroups
 
 Клиент SOC читает три поля из локального файла учётных данных, переданного через systemd. Поле `mcp_auth_url` указывает адрес обмена API-ключа на токен, `mcp_api_key` содержит ключ, а `mcp_url` указывает конечную точку Streamable HTTP. Клиент отправляет POST с JSON-полем `api_key`, читает `access_token` и использует Bearer-аутентификацию.
 
-При подключении должны быть доступны `get_wazuh_alerts`, `get_wazuh_agents` и `get_wazuh_vulnerability_summary`. Архивная команда `wazuh-ai-soc check` также обращается к OpenAI. Для отдельной проверки MCP используйте перечисление инструментов в вашем MCP-клиенте. [Код подключения](../../historical/soc-1.2.0-r1/opt/wazuh-ai/analyst.py)
+При подключении должны быть доступны `get_wazuh_alerts`, `get_wazuh_agents` и `get_wazuh_vulnerability_summary`. Команда `wazuh-ai-soc check` также обращается к OpenAI. Для отдельной проверки MCP используйте перечисление инструментов в вашем MCP-клиенте. [Код подключения](../../rootfs/opt/wazuh-ai/analyst.py)
 
 ## Новый узел с Docker Compose (v5.1.1)
 
