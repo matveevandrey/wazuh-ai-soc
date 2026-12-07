@@ -335,6 +335,31 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("preview-format|test-format)", changes[cli])
             self.assertIn(app / "rich_reporting.py", changes)
 
+    def test_card_indicators_rich_and_html(self):
+        from unittest.mock import Mock
+        folder = INSTALL["TREE"] / "opt/wazuh-ai"
+        with patch.object(sys, "path", [str(folder), *sys.path]):
+            import rich_reporting as rich
+            import rich_preview
+            headings = {"patrol":"🔎 Расследование событий", "daily":"📅 Ежедневный аудит безопасности",
+                        "vulnerability":"🛡️ Аудит уязвимостей", "weekly":"📊 Еженедельный обзор безопасности"}
+            self.assertEqual(rich.LABELS, headings)
+            for mode, heading in headings.items():
+                sample = dict(rich_preview.demo(mode), priority="high",compromise_status="undetermined")
+                for level, scale in (("low","▰▱▱"),("medium","▰▰▱"),("high","▰▰▰"),("undetermined","▱▱▱")):
+                    sample["confidence"] = level
+                    rendered = rich.render_markdown(mode,sample)
+                    self.assertIn("# "+heading+"\n",rendered)
+                    self.assertIn("🟠 ВЫСОКИЙ",rendered)
+                    self.assertIn("⚪ НЕ УСТАНОВЛЕНА",rendered)
+                    self.assertIn(scale,rendered)
+                    sender = Mock(return_value={"message_id":123})
+                    rich.deliver(mode,sample,{"telegram_rich_enabled":False},1,sender,Mock())
+                    card = sender.call_args_list[0].args[1]["text"]
+                    for label in (heading,scale,"⚪ НЕ УСТАНОВЛЕНА","🟠 ВЫСОКИЙ"):
+                        self.assertIn(label,card)
+                    self.assertIn(scale,sender.call_args_list[-1].args[1]["text"])
+
     def test_four_offline_rich_previews(self):
         folder = INSTALL["TREE"] / "opt/wazuh-ai"
         with patch.object(sys, "path", [str(folder), *sys.path]):

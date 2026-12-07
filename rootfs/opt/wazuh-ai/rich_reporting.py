@@ -11,10 +11,10 @@ from reporting import (
 from telegram_format import telegram_messages, utf16_length
 
 LABELS = {
-    'patrol': 'Расследование событий',
-    'daily': 'Ежедневный аудит безопасности',
-    'vulnerability': 'Аудит уязвимостей',
-    'weekly': 'Еженедельный обзор безопасности',
+    'patrol': '🔎 Расследование событий',
+    'daily': '📅 Ежедневный аудит безопасности',
+    'vulnerability': '🛡️ Аудит уязвимостей',
+    'weekly': '📊 Еженедельный обзор безопасности',
 }
 MSK = ZoneInfo('Europe/Moscow')
 FALLBACK_CODES = {400, 404, 405, 415, 422}
@@ -272,7 +272,7 @@ def render_markdown(mode, analysis, cfg=None, now=None):
     confidence=CONFIDENCE.get(analysis.get('confidence') if structured else 'undetermined', CONFIDENCE['undetermined'])
     compromise=COMPROMISE.get(analysis.get('compromise_status') if structured else 'undetermined', COMPROMISE['undetermined'])
     now=(now or datetime.now(MSK)).astimezone(MSK)
-    head=(f'*ZIMGUARD | SOC*\n\n# {priority[0]} {LABELS[mode]}\n\n'
+    head=(f'*ZIMGUARD | SOC*\n\n# {LABELS[mode]}\n\n'
           f'**Приоритет:** **{priority[0]} {priority[1]}**\n\n'
           f'**Уверенность AI:** **{confidence[0]} {confidence[1]}**\n\n'
           f'**Компрометация:** **{compromise[0]} {compromise[1]}**\n\n'

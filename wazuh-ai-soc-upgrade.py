@@ -1501,6 +1501,34 @@ def stage_llm(files):
     return stage_mcp_results(files)
 
 
+CARD_STYLE_EDITS = {'reporting.py': {'("🟢", "ВЫСОКАЯ")': '("▰▰▰", "ВЫСОКАЯ")',
+                  '("🟡", "СРЕДНЯЯ")': '("▰▰▱", "СРЕДНЯЯ")',
+                  '("🟠", "НИЗКАЯ")': '("▰▱▱", "НИЗКАЯ")',
+                  '("⚪", "НЕ ОПРЕДЕЛЕНА")': '("▱▱▱", "НЕ ОПРЕДЕЛЕНА")',
+                  '("🟡", "НЕ УСТАНОВЛЕНА")': '("⚪", "НЕ УСТАНОВЛЕНА")'},
+ 'rich_reporting.py': {"'Расследование событий'": "'🔎 Расследование событий'",
+                       "'Ежедневный аудит безопасности'": "'📅 Ежедневный аудит безопасности'",
+                       "'Аудит уязвимостей'": "'🛡️ Аудит уязвимостей'",
+                       "'Еженедельный обзор безопасности'": "'📊 Еженедельный обзор безопасности'",
+                       '# {priority[0]} {LABELS[mode]}': '# {LABELS[mode]}'}}
+
+
+def stage_card_style(files):
+    for name, edits in CARD_STYLE_EDITS.items():
+        path = APP/name
+        original = files[path] if path in files else path.read_text(encoding="utf-8")
+        text = original
+        for old, new in edits.items():
+            if old in text:
+                text = once(text, old, new)
+            else:
+                require(text.count(new) == 1, "Unrecognized Telegram card style in " + name)
+        if text != original:
+            compile(text, str(path), "exec")
+            files[path] = text
+    return files
+
+
 def stage_final_limit(files):
     analyst = APP/"analyst.py"
     original = analyst.read_text(encoding="utf-8")
@@ -1518,7 +1546,8 @@ def stage_final_limit(files):
         require(n==1 and json.loads(updated)==dict(config,final_max_output_tokens=16000),
                 "Unrecognized token limit configuration")
         files[cfg] = updated
-    return stage_auth_pairs(stage_auth_evidence(stage_llm(stage_telegram_layout(files))))
+    files = stage_auth_pairs(stage_auth_evidence(stage_llm(stage_telegram_layout(files))))
+    return stage_card_style(files)
 
 
 def stage():
@@ -1611,6 +1640,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "cb7236fd9bf5ce45bf24317ee9b30464e8dacf2082fc7a0f31b82afb8bd166e0",
             "de6982803185224609278fb8f9bb52bd399b1febb6ae5f670ad2bc35cdfd8ffc",
             "ccc4d3c49c0790debc643087c638074c3450619727bd8469af55a2c942cb1474",
             "9d0456d86d92afdec9758e804a76b95cb1840e679281673677b9c381a97534e6",
