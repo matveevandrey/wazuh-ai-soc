@@ -650,6 +650,11 @@ def notify(mode, analysis, path):
     if not CFG["telegram_enabled"] or not CFG.get("telegram_" + mode, False):
         LOG.info("Telegram disabled mode=%s", mode)
         return False
+    from patrol_notifications import DEFERRED
+    if mode == "patrol" and analysis.get("telegram_skip_reason") == DEFERRED:
+        LOG.info("Telegram skipped mode=patrol reason=%s priority=%s min_priority=%s report=%s",
+                 DEFERRED, analysis["priority"], analysis["telegram_min_priority"], path)
+        return False
     try:
         safe = dict(analysis)
         for field in ("summary", "technical_report", "priority_reason", "confidence_reason"):
@@ -679,6 +684,13 @@ def save_report(mode, analysis, context, usage):
     analysis["priority"] = str(analysis.get("priority", "undetermined"))
     analysis["confidence"] = str(analysis.get("confidence", "undetermined"))
     analysis["compromise_status"] = str(analysis.get("compromise_status", "undetermined"))
+    from patrol_notifications import DEFERRED, append_patrol_digest, delivery_threshold
+    if mode == "patrol":
+        minimum = delivery_threshold(CFG, analysis, context, usage)
+        if minimum:
+            analysis.update(telegram_skip_reason=DEFERRED, telegram_min_priority=minimum)
+    elif mode == "daily":
+        append_patrol_digest(analysis, context, REPORTS / "patrol", LOG)
     report = analysis["technical_report"]
 
     text = (

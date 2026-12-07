@@ -2344,6 +2344,111 @@ def stage_active_response(files):
     return files
 
 
+PATROL_NOTIFICATIONS_SOURCE = r'''"""Telegram delivery threshold and the daily digest of deferred patrol reports."""
+
+import json
+import re
+from datetime import datetime
+
+
+MINIMUM_PRIORITY = "medium"
+DEFERRED = "below_min_priority"
+PRIORITIES = {"informational": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+def delivery_threshold(config, analysis, context, usage):
+    """Return the applied threshold when a patrol card should only enter the digest."""
+    if not (config.get("telegram_enabled") and config.get("telegram_patrol")):
+        return None
+    minimum = config.get("telegram_patrol_min_priority", MINIMUM_PRIORITY)
+    priority = analysis.get("priority")
+    if (analysis.get("structured") is not True
+            or not isinstance(minimum, str) or minimum not in PRIORITIES
+            or not isinstance(priority, str) or priority not in PRIORITIES
+            or PRIORITIES[priority] >= PRIORITIES[minimum]):
+        return None
+    if usage.get("active_response", {}).get("published", 0):
+        return None
+    candidates = context.get("candidates")
+    if not candidates or context.get("candidate_count", len(candidates)) != len(candidates):
+        return None
+    special = {"40112", *map(str, config.get("special_rule_ids", []))}
+    for candidate in candidates:
+        level = candidate.get("level")
+        if (type(level) is not int or level >= 13 or str(candidate.get("rule_id")) in special
+                or candidate.get("reason") in {"critical", "special_rule"}):
+            return None
+    return minimum
+
+
+def summary_line(summary):
+    parts = re.split(r"\n\s*\n", summary.strip()) if isinstance(summary, str) else []
+    for part in parts:
+        if part and not part.lstrip().startswith(("#", "|")):
+            line = " ".join(part.lstrip("> ").split())
+            if line:
+                return line if len(line) <= 240 else line[:239].rstrip() + "…"
+    return "Краткое заключение отсутствует."
+
+
+def append_patrol_digest(analysis, context, report_directory, log):
+    start = datetime.fromisoformat(context["start"])
+    end = datetime.fromisoformat(context["end"])
+    lines = []
+    for path in sorted(report_directory.glob(f"{start:%Y%m%d}-*-patrol.json")):
+        try:
+            patrol = json.loads(path.read_bytes())
+            if patrol.get("mode") != "patrol" or patrol.get("analysis", {}).get("telegram_skip_reason") != DEFERRED:
+                continue
+            created = datetime.fromisoformat(patrol["created"])
+            if start <= created < end:
+                time = created.astimezone(start.tzinfo).strftime("%H:%M")
+                lines.append(f"- {time} {summary_line(patrol.get('summary'))}")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+            log.warning("Patrol digest skipped unreadable report %s (%s)", path.name, type(error).__name__)
+    if lines:
+        analysis["summary"] += f"\n\n**Отчётов патруля ниже порога Telegram:** {len(lines)}."
+        details = "\n".join(lines)
+        analysis["technical_report"] = (
+            "## Отчёты патруля ниже порога Telegram\n\n" + details + "\n\n" + analysis["technical_report"]
+        )
+'''
+
+
+def stage_patrol_notifications(files):
+    path = APP / "soc.py"
+    original = files[path] if path in files else path.read_text(encoding="utf-8")
+    updated = original
+    block = '    from patrol_notifications import DEFERRED\n    if mode == "patrol" and analysis.get("telegram_skip_reason") == DEFERRED:\n        LOG.info("Telegram skipped mode=patrol reason=%s priority=%s min_priority=%s report=%s",\n                 DEFERRED, analysis["priority"], analysis["telegram_min_priority"], path)\n        return False\n'
+    if block not in updated:
+        anchor = '        LOG.info("Telegram disabled mode=%s", mode)\n        return False\n'
+        updated = once(updated, anchor, anchor + block)
+    block = '    from patrol_notifications import DEFERRED, append_patrol_digest, delivery_threshold\n    if mode == "patrol":\n        minimum = delivery_threshold(CFG, analysis, context, usage)\n        if minimum:\n            analysis.update(telegram_skip_reason=DEFERRED, telegram_min_priority=minimum)\n    elif mode == "daily":\n        append_patrol_digest(analysis, context, REPORTS / "patrol", LOG)\n'
+    if block not in updated:
+        anchor = '    analysis["compromise_status"] = str(analysis.get("compromise_status", "undetermined"))\n'
+        updated = once(updated, anchor, anchor + block)
+    if updated != original:
+        compile(updated, str(path), "exec")
+        files[path] = updated
+
+    path = APP / "patrol_notifications.py"
+    runtime = PATROL_NOTIFICATIONS_SOURCE
+    compile(runtime, str(path), "exec")
+    if not path.exists() or path.read_text(encoding="utf-8") != runtime:
+        files[path] = runtime
+
+    path = CONF / "config.json"
+    text = files[path] if path in files else path.read_text(encoding="utf-8")
+    config = json.loads(text)
+    if "telegram_patrol_min_priority" not in config:
+        end = text.rstrip().rindex("}")
+        updated = text[:end].rstrip() + ',\n  "telegram_patrol_min_priority": "medium"\n' + text[end:]
+        require(json.loads(updated) == dict(config, telegram_patrol_min_priority="medium"),
+                "Unrecognized patrol Telegram configuration")
+        files[path] = updated
+    return files
+
+
 def stage_final_limit(files):
     analyst = APP/"analyst.py"
     original = analyst.read_text(encoding="utf-8")
@@ -2364,7 +2469,7 @@ def stage_final_limit(files):
     files = stage_auth_pairs(stage_auth_evidence(stage_llm(stage_telegram_layout(files))))
     files = stage_mcp_event_policy(stage_structured_evidence(stage_card_style(files)))
     files = stage_syslog_origin(files)
-    return stage_active_response(stage_cryptopto_profile(files))
+    return stage_patrol_notifications(stage_active_response(stage_cryptopto_profile(files)))
 
 
 def stage_cryptopto_profile(files):
@@ -2490,7 +2595,8 @@ def stage_windows():
             "2c4050e2c81c6fa5bf97a329e111c5f84425ba1938a8465a0aeb4bdc4ec734bc",
             "b5f925650f0631cc0ae526aca3bc3cde83628ea613409ddd24fbeb610f3180e8",
             "bef92aedeed0d40ad5be4ffff9e818b8d0d3defeab2483b2ed0596dbfd93e817",
-            "8d7a4a8fc42f3d8364050da9e4dc5c478bef2bc341dc71190c66951ae114cbfc"},
+            "8d7a4a8fc42f3d8364050da9e4dc5c478bef2bc341dc71190c66951ae114cbfc",
+            "0403b329101e4bfa0d42206ca33e0dee54e54c9586a38da8bc7a18499d39337a"},
             "Unrecognized installed policy runtime; local changes require review")
     if "from known_activity import live_plan, daily_windows, windows_report" in original:
         require("cards = windows_report(context)" in original and

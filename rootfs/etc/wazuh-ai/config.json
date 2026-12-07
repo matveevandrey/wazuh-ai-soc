@@ -32,6 +32,7 @@
   "report_retention_days": 180,
   "telegram_enabled": true,
   "telegram_patrol": true,
+  "telegram_patrol_min_priority": "medium",
   "telegram_daily": true,
   "telegram_vulnerability": true,
   "telegram_weekly": true,

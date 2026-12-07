@@ -19,6 +19,50 @@ SNAPSHOT = os.environ.get("WAZUH_SOC_SOURCE_132")
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_patrol_notification_threshold_keeps_protected_reports(self):
+        module = runpy.run_path(str(INSTALL["TREE"]/"opt/wazuh-ai/patrol_notifications.py"))
+        threshold = module["delivery_threshold"]
+        cfg = {"telegram_enabled": True, "telegram_patrol": True, "special_rule_ids": ["12345"]}
+        analysis = {"structured": True, "priority": "low"}
+        regular = {"level": 10, "rule_id": "61061", "reason": "high_event_rate"}
+        context = {"candidate_count": 1, "candidates": [regular]}
+        self.assertEqual(threshold(cfg, analysis, context, {}), "medium")
+        for priority in ("medium", "high", "critical", "undetermined"):
+            self.assertIsNone(threshold(cfg, dict(analysis, priority=priority), context, {}))
+        self.assertIsNone(threshold(cfg, dict(analysis, structured=False), context, {}))
+        self.assertIsNone(threshold(cfg, analysis, context, {"active_response": {"published": 1}}))
+        self.assertIsNone(threshold(cfg, analysis, dict(context, candidate_count=2), {}))
+        self.assertIsNone(threshold(dict(cfg, telegram_patrol_min_priority="low"), analysis, context, {}))
+        self.assertIsNone(threshold(dict(cfg, telegram_enabled=False), analysis, context, {}))
+        for event in (dict(regular, level=13), dict(regular, rule_id="40112"), dict(regular, rule_id="12345"),
+                      dict(regular, reason="critical"), dict(regular, level=None)):
+            self.assertIsNone(threshold(cfg, analysis, dict(context, candidates=[event]), {}))
+
+    def test_daily_digest_contains_only_patrol_reports_deferred_in_period(self):
+        from unittest.mock import Mock
+
+        module = runpy.run_path(str(INSTALL["TREE"]/"opt/wazuh-ai/patrol_notifications.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            deferred = {"mode": "patrol", "created": "2026-12-07T21:00:59+03:00",
+                        "summary": "На ts1 зафиксированы ошибки КриптоПро.\n\n| Хронология |",
+                        "analysis": {"telegram_skip_reason": "below_min_priority"}}
+            examples = (
+                ("20261207-210059-000001-patrol.json", deferred),
+                ("20261207-215000-000001-patrol.json", dict(deferred, summary="уже отправлен", analysis={})),
+                ("20261207-235900-000001-patrol.json", dict(deferred, created="2026-12-08T00:00:00+03:00",
+                                                           summary="вне периода")),
+            )
+            for name, report in examples:
+                (reports/name).write_text(json.dumps(report), encoding="utf-8")
+            analysis = {"summary": "Суточное заключение.", "technical_report": "Основные детали."}
+            context = {"start": "2026-12-07T00:00:00+03:00", "end": "2026-12-08T00:00:00+03:00"}
+            module["append_patrol_digest"](analysis, context, reports, Mock())
+            self.assertIn("Отчётов патруля ниже порога Telegram:** 1.", analysis["summary"])
+            self.assertIn("- 21:00 На ts1 зафиксированы ошибки КриптоПро.", analysis["technical_report"])
+            for omitted in ("Хронология", "уже отправлен", "вне периода"):
+                self.assertNotIn(omitted, analysis["technical_report"])
+
     def test_llm_settings_and_migration(self):
         stage = UPGRADE["stage_llm"]
         resolve = UPGRADE["runtime_settings"]
