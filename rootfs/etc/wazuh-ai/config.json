@@ -44,5 +44,7 @@
   ],
   "telegram_rich_enabled": true,
   "telegram_rich_max_chars": 30000,
-  "telegram_rich_visible_chars": 5000
+  "telegram_rich_visible_chars": 5000,
+  "auth_correlation_enabled": false,
+  "preparation_model": "gpt-6-luna"
 }

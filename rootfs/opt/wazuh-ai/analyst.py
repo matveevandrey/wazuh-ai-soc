@@ -357,6 +357,11 @@ async def analyze(
 
             from known_activity import AuthEvidence, AUTH_DETAIL, AUTH_DETAIL_DEF
             evidence = AuthEvidence()
+            from known_activity import StructuredEvidence, STRUCTURED_TOOLS, ALERT_DETAIL, ALERT_DETAIL_DEF
+            structured_evidence = StructuredEvidence()
+            instructions += ("\nВ структурном ответе MCP received — полученные строки, sent — переданные строки. "
+                             "total_matches/total_alerts относятся ко всему запросу. Не суммируй разные группировки. "
+                             "Для существенной детали карточки используй get_alert_event_detail с ref и path.")
             definitions = [
                 {
                     "type": "function",
@@ -373,6 +378,9 @@ async def analyze(
             if windows:
                 definitions.append(auth_definition(windows))
                 definitions.append(AUTH_DETAIL_DEF)
+
+            if not auth_only and "get_wazuh_alerts" in allowed:
+                definitions.append(ALERT_DETAIL_DEF)
 
             inputs = [{
                 "role": "user",
@@ -458,6 +466,8 @@ async def analyze(
                         scoped = bool(windows) and call.name == AUTH_TOOL
                         detail = bool(windows) and call.name == AUTH_DETAIL
                         available = scoped or detail or (not auth_only and call.name in allowed)
+                        alert_detail = call.name == ALERT_DETAIL and not auth_only and "get_wazuh_alerts" in allowed
+                        available = available or alert_detail
                         backend_name = "get_wazuh_alerts" if scoped else call.name
                         if (
                             not available
@@ -513,7 +523,9 @@ async def analyze(
                                             )
                                         )
 
-                                if detail:
+                                if alert_detail:
+                                    result, raw_chars, cleaned_chars, limit = structured_evidence.cache.detail(arguments, per_call, remaining)
+                                elif detail:
                                     result, raw_chars, cleaned_chars, limit = evidence.detail(arguments, per_call, remaining)
                                 else:
                                     output = await asyncio.wait_for(
@@ -528,6 +540,12 @@ async def analyze(
                                         )
                                         if limit == "unreadable_mcp" and not getattr(output, "isError", False):
                                             usage["tool_errors"] += 1
+                                    elif backend_name in STRUCTURED_TOOLS and not getattr(output, "isError", False):
+                                        result, raw_chars, cleaned_chars, limit, coverage = await structured_evidence.pack(
+                                            backend_name, payload, clean, per_call, remaining, cfg, client, usage, LOG
+                                        )
+                                        LOG.info("MCP coverage tool=%s %s", backend_name, json.dumps(coverage))
+                                        usage.setdefault("mcp_coverage", []).append(dict(tool=backend_name, **coverage))
                                     else:
                                         result, raw_chars, cleaned_chars, limit = prepare_tool_result(
                                             payload, per_call, remaining

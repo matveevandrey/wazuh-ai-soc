@@ -177,7 +177,7 @@ class ReleaseTests(unittest.TestCase):
             return [dict(key={"agent":aid},failed={"doc_count":12,"latest_failure":{"value":900}},success={"doc_count":3},
                          latest={"value":1000},latest_name={"buckets":names})
                     for aid,names in [("008",[{"key":"mail.example"}]),("009",[])]]
-        env = dict(CFG=dict(special_rule_ids=[],max_patrol_buckets=100,failed_auth_threshold=10),
+        env = dict(CFG=dict(auth_correlation_enabled=True,special_rule_ids=[],max_patrol_buckets=100,failed_auth_threshold=10),
                    ALERT_INDEX="alerts",time_filter=lambda *a:{},composite=composite,
                    excluded=lambda *a:False, datetime=datetime,timezone=timezone,
                    fingerprint=tuple,stamp=str)
@@ -185,6 +185,53 @@ class ReleaseTests(unittest.TestCase):
         rows = env["patrol_candidates"](None,None,None)
         self.assertEqual([(r["agent_id"],r["agent_name"],r["count"]) for r in rows],
                          [("008","mail.example",15),("009",None,15)])
+
+        del env["CFG"]["auth_correlation_enabled"]
+        with patch.dict(env, composite=lambda client,index,q,sources,aggs,cap:
+                        self.assertNotIn("failed",aggs) or []):
+            self.assertEqual(env["patrol_candidates"](None,None,None), [])
+
+    def test_structured_evidence_budget(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock
+        store = UPGRADE["StructuredEvidence"]()
+        cfg = {"max_total_tool_chars":48000,"max_output_tokens":4000,"preparation_model":"gpt-6-luna"}
+        usage = {"tool_errors":0}
+        prep = AsyncMock(return_value=SimpleNamespace(status="completed",output_text='["events:2"]',usage=None))
+        client = SimpleNamespace(responses=SimpleNamespace(create=prep))
+        def pack(tool,doc,cap):
+            payload = {"content":[{"type":"text","text":json.dumps(doc)}]}
+            task = store.pack(tool,payload,lambda x,**kw:x,cap,48000,cfg,client,usage,Mock())
+            with self.assertRaises(StopIteration) as done:
+                task.send(None)
+            text,_,_,_,coverage = done.exception.value
+            self.assertLessEqual(len(text),cap)
+            return json.loads(text),coverage
+        events = [{"timestamp":"test","rule":{"id":str(i)},"large":"x"*1500} for i in range(3)]
+        doc = {"data":{"total_affected_items":60,"affected_items":events}}
+        out,counts = pack("get_wazuh_alerts",doc,12000)
+        self.assertEqual(out["events"],events)
+        prep.assert_not_called()
+        out,counts = pack("get_wazuh_alerts",doc,270)
+        self.assertEqual(out["total_matches"],60)
+        self.assertEqual(counts["received"]["events"],3)
+        self.assertEqual(out["events"][0]["rule.id"],"2")
+        self.assertEqual(counts["sent"]["events"],len(out["events"]))
+        ref = out["events"][0]["ref"]
+        detail = store.cache.detail({"ref":ref,"path":"large"},12000,48000)[0]
+        self.assertEqual(json.loads(detail)["value"],"x"*1500)
+        prep.side_effect = RuntimeError("unavailable")
+        agg = dict(time_range={"gte":"a","lte":"b"},total_alerts=1000,by_level=[{"level":7,"count":900}],
+                   top_rules=[{"rule_id":"1","count":10,"description":"y"*3000}],
+                   top_agents=[{"agent":"008","count":100}])
+        out,counts = pack("get_alerts_aggregated",agg,400)
+        self.assertEqual(out["total_alerts"],1000)
+        self.assertEqual(out["by_level"],agg["by_level"])
+        self.assertEqual(out["top_rules"],[])
+        self.assertEqual(out["top_agents"],agg["top_agents"])
+        self.assertEqual(usage["preparation"]["fallbacks"],1)
+        out,counts = pack("get_wazuh_alerts",{},1000)
+        self.assertEqual(counts["status"],"unreadable_mcp")
 
     def test_install_settings(self):
         files = INSTALL["payload"]()

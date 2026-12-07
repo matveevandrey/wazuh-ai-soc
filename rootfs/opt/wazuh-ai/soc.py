@@ -443,6 +443,9 @@ def patrol_candidates(client, start, end):
             "sample": sample
         })
 
+    if not CFG.get("auth_correlation_enabled", False):
+        return candidates
+
     # Preliminary authentication correlation.
     # This is only an agent-level heuristic.
 
