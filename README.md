@@ -108,7 +108,8 @@ wazuh-ai-soc policies list
 SOC хранит список и историю публикаций в `/mnt/data/wazuh-ai-blocklist/active.json`.
 Просроченный адрес сразу исчезает из обоих HTTPS-ответов. История нужна для
 сводных отчётов и проверки повторов. Задача `wazuh-ai-maintenance` удаляет
-записи после 15 суток с момента окончания блокировки.
+записи после окончания блокировки по сроку `history_retention_days`
+из `/etc/wazuh-ai/active-response.json`. По умолчанию срок равен 15 суткам.
 Маршрут выдаёт JSON-массив с полями `ip`, `timeout`, `created_at`, `agent_id`,
 `agent_name`, `rule_id`, `alert_id` и `reason`. В `timeout` передаётся остаток
 срока в секундах с суффиксом `s`. MikroTik добавляет один адрес источника на

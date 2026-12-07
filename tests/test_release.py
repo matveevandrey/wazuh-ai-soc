@@ -375,6 +375,10 @@ class ReleaseTests(unittest.TestCase):
             conf.write_text(json.dumps(dict(cfg, allowed_timeouts=["1d", "7d", "30d"])))
             _, long_timeouts, _ = module["load_config"](conf)
             self.assertEqual(long_timeouts, {"1d": 86400, "7d": 604800, "30d": 2592000})
+            for value in (0, -1, "15", True):
+                conf.write_text(json.dumps(dict(cfg, history_retention_days=value)))
+                with self.assertRaisesRegex(ValueError, "history_retention_days"):
+                    module["load_config"](conf)
             long_entries, _, _ = apply([dict(proposal, timeout="30d")], evidence, long_timeouts, [], now, str)
             long_state = Path(tmp)/"long.json"
             long_state.write_text(json.dumps(long_entries))
@@ -431,13 +435,17 @@ class ReleaseTests(unittest.TestCase):
         active = dict(row, created_at=(now - timedelta(minutes=10)).isoformat())
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)/"active.json"
-            self.assertEqual(prune(path, now), 0)
+            settings = Path(tmp)/"active-response.json"
+            self.assertEqual(prune(path, now, settings), 0)
             self.assertFalse(path.exists())
             path.write_text(json.dumps([expired, recent, active]))
             with patch.dict(prune.__globals__, write_state=lambda path, rows: path.write_text(json.dumps(rows))):
-                self.assertEqual(prune(path, now), 1)
-                self.assertEqual(prune(path, now), 0)
-            self.assertEqual(module["load_state"](path), [recent, active])
+                self.assertEqual(prune(path, now, settings), 1)
+                self.assertEqual(module["load_state"](path), [recent, active])
+                settings.write_text(json.dumps({"history_retention_days": 7, "enabled": False}))
+                self.assertEqual(prune(path, now, settings), 1)
+                self.assertEqual(prune(path, now, settings), 0)
+            self.assertEqual(module["load_state"](path), [active])
             self.assertEqual(module["publish_view"](path, now)[0]["timeout"], "3000s")
 
     def test_gateway_blocklist_without_credentials_and_invalid_state(self):

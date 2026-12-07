@@ -15,7 +15,7 @@ ROUTEROS_TIMEOUT_SECONDS = 21_474_836
 ROUTEROS_FETCH_BYTES = 64_512
 COMPACT_FIELDS = ("ip", "timeout", "agent_id")
 DECISION_BATCH_SIZE = 20
-HISTORY_RETENTION = timedelta(days=15)
+DEFAULT_HISTORY_RETENTION_DAYS = 15
 
 
 def public_ipv4(value):
@@ -30,6 +30,7 @@ def public_ipv4(value):
 
 def load_config(path):
     cfg = json.loads(path.read_bytes())
+    history_retention(cfg)
     if type(cfg["enabled"]) is not bool:
         raise ValueError("Invalid active-response enabled flag")
     timeouts = {}
@@ -121,14 +122,23 @@ def write_state(path, entries):
             staging.unlink(missing_ok=True)
 
 
-def retained_entries(entries, now):
-    cutoff = now - HISTORY_RETENTION
-    return [row for row in entries if expires(row) > cutoff]
+def history_retention(config):
+    days = config.get("history_retention_days", DEFAULT_HISTORY_RETENTION_DAYS)
+    if type(days) is not int or not 1 <= days <= timedelta.max.days:
+        raise ValueError("history_retention_days must be a positive number of days")
+    return timedelta(days=days)
 
 
-def prune_state(path, now):
+def retained_entries(entries, now, retention):
+    return [row for row in entries if now - expires(row) < retention]
+
+
+def prune_state(path, now, config_path):
     entries = load_state(path)
-    retained = retained_entries(entries, now)
+    if not entries:
+        return 0
+    config = json.loads(config_path.read_bytes()) if config_path.exists() else {}
+    retained = retained_entries(entries, now, history_retention(config))
     removed = len(entries) - len(retained)
     if removed:
         write_state(path, retained)
@@ -175,10 +185,11 @@ def collect(soc, context, cfg, networks, now):
             if len({utc(row["timestamp"]) for row in rows.values()}) >= 2}
 
 
-def apply_proposals(proposals, groups, timeouts, entries, now, clean):
+def apply_proposals(proposals, groups, timeouts, entries, now, clean, *,
+                    retention=timedelta(days=DEFAULT_HISTORY_RETENTION_DAYS)):
     if not isinstance(proposals, list):
         raise ValueError("Expected an array of reactions")
-    history = retained_entries(entries, now)
+    history = retained_entries(entries, now, retention)
     active = {row["ip"] for row in history if expires(row) > now}
     seen = {alert for row in history for alert in row["alert_ids"]}
     compact_bytes = len(compact_json(live_view(history, now)))
@@ -311,7 +322,7 @@ def review(soc, mode, context, analysis, usage):
         proposals, exposed = asyncio.run(request_decisions(soc, prompt, groups, timeouts))
         now = datetime.now(timezone.utc)
         rows, results, added = apply_proposals(proposals, exposed, timeouts, load_state(STATE),
-                                               now, soc.clean_report)
+                                               now, soc.clean_report, retention=history_retention(cfg))
         if added:
             write_state(STATE, rows)
         at_capacity = sum(row["status"] == "fetch_limit" for row in results)

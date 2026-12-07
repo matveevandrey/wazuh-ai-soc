@@ -19,5 +19,6 @@
       "reason": "Частная сеть"
     }
   ],
-  "trusted_sources": {}
+  "trusted_sources": {},
+  "history_retention_days": 15
 }
