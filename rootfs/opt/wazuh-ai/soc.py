@@ -733,8 +733,10 @@ def investigate(mode, context):
     cards = windows_report(context)
     if cards:
         instructions += "\n\n" + windows_briefings(context)
+    from known_activity import McpEventPolicy
+    event_policy = McpEventPolicy(sys.modules[__name__])
     raw_report, usage = asyncio.run(
-        analyze(mode, context, instructions, CFG, CREDS)
+        analyze(mode, context, instructions, CFG, CREDS, event_policy=event_policy)
     )
     analysis = parse_ai_report(raw_report)
     if not analysis.get("structured"):

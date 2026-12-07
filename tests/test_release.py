@@ -233,6 +233,59 @@ class ReleaseTests(unittest.TestCase):
         out,counts = pack("get_wazuh_alerts",{},1000)
         self.assertEqual(counts["status"],"unreadable_mcp")
 
+    def test_zabbix_skip_ai_mcp_replay(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        path = INSTALL["TREE"] / "etc/wazuh-ai/known-activity/zabbix-dashboard-refresh.json"
+        profile = dict(json.loads(path.read_bytes()), action="skip_ai")
+        soc = SimpleNamespace(CFG={"special_rule_ids":["40112"]}, LOG=Mock(), index_client=Mock())
+        policy_cls = UPGRADE["McpEventPolicy"]
+        with patch.dict(policy_cls.__init__.__globals__, profiles=lambda: {profile["id"]:profile}):
+            policy = policy_cls(soc)
+
+        def alert(time, url):
+            return {"timestamp":"2026-12-07T" + time + "+0300",
+                    "agent":{"name":"zabbix.zim-service.ru","id":"198"},
+                    "rule":{"id":"31533","level":10},
+                    "data":{"protocol":"POST","id":"200","url":url,"srcip":"172.16.213.2"}}
+
+        rows = [
+            alert("07:57:41.534","/zabbix/jsrpc.php?output=json-rpc"),
+            alert("07:58:05.493","/zabbix/zabbix.php?action=dashboard.config.hash"),
+            alert("07:58:19.496","/zabbix/zabbix.php?action=notifications.get")
+        ]
+        for tool, label in (("get_wazuh_alerts","Wazuh Alerts"),("search_security_events","Security Events")):
+            store = UPGRADE["StructuredEvidence"](policy)
+            payload = {"content":[{"type":"text","text":label+":\n"+json.dumps({
+                "data":{"affected_items":rows,"total_affected_items":261}})}]}
+            task = store.pack(tool,payload,lambda data,**kw:data,12000,48000,{},None,{"tool_errors":0},Mock())
+            with self.assertRaises(StopIteration) as done:
+                task.send(None)
+            text,_,_,_,coverage = done.exception.value
+            self.assertEqual((coverage["received"],coverage["skipped_by_policy"],coverage["sent"]),
+                             ({"events":3},2,{"events":1}))
+            result = json.loads(text)
+            self.assertEqual(result["events"],rows[:1])
+            self.assertEqual(result["total_matches"],261)
+
+        incomplete = dict(rows[1],data={"protocol":"POST","id":"200"})
+        protected = dict(rows[1],rule={"id":"31533","level":13})
+        self.assertEqual(policy.filter([incomplete,protected]),[incomplete,protected])
+        soc.index_client.assert_not_called()
+
+        limited = dict(profile, limits=dict(profile["limits"], max_events_per_15m=1))
+        policy.profiles = [limited]
+        snapshot = dict(a=dict(rows[1],id="a"),b=dict(rows[2],id="b"))
+        soc.index_client.side_effect = lambda: contextlib.nullcontext(Mock())
+        with patch.dict(UPGRADE["Window"].rate.__globals__, documents=lambda *a,**kw:snapshot):
+            soc.time_filter = lambda *a: {}
+            soc.ALERT_INDEX = "alerts"
+            self.assertEqual(policy.filter(list(snapshot.values())),list(snapshot.values()))
+        context = dict(profile, id="review", action="context_only")
+        policy.profiles = [profile,context]
+        self.assertEqual(policy.filter(rows),rows)
+
     def test_install_settings(self):
         files = INSTALL["payload"]()
         cfgpath = INSTALL["CONF"]/"config.json"

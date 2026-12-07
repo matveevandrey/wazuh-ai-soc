@@ -75,6 +75,8 @@ wazuh-ai-soc policies list
 
 Оба штатных профиля включены с действием `context_only`. [SOGo ActiveSync](rootfs/etc/wazuh-ai/known-activity/activesync.json) учитывает POST с HTTP 200 к пути ActiveSync независимо от команды. [Zabbix](rootfs/etc/wazuh-ai/known-activity/zabbix-dashboard-refresh.json) учитывает девять операций обновления панели на агенте `zabbix.zim-service.ru`. Для обоих требуется Rule ID 31533 и уровень до 10 включительно.
 
+При действии `skip_ai` SOC проверяет отдельные события из `get_wazuh_alerts` и `search_security_events` перед отправкой моделям. При запросе полного события MCP передаёт поля, нужные для сопоставления профиля. При отсутствующих полях или неполной проверке лимита частоты событие сохраняется для анализа. В `MCP coverage` поле `skipped_by_policy` показывает число исключённых записей в ответе. Общие сводки Wazuh учитывают полный объём событий.
+
 Чтобы применить эту редакцию на установленном SOC 1.4.0, выполните под root из каталога репозитория `bash tools/apply-context-profiles.sh`. Скрипт обновит два одноимённых JSON в `/etc/wazuh-ai/known-activity/`, проверит весь каталог и выведет охват каждого профиля среди всех алертов 31533 за скользящие 24 часа. Повторный запуск с теми же файлами повторяет проверку. Для моделирования штатного отбора патруля доступны отдельные команды `wazuh-ai-soc policies test 24h` и `wazuh-ai-soc policies test 7d`.
 
 ## Дополнительные материалы

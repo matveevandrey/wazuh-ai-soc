@@ -261,7 +261,9 @@ async def analyze(
     context,
     instructions,
     cfg,
-    creds
+    creds,
+    *,
+    event_policy=None
 ):
 
     start = time.monotonic()
@@ -358,7 +360,10 @@ async def analyze(
             from known_activity import AuthEvidence, AUTH_DETAIL, AUTH_DETAIL_DEF
             evidence = AuthEvidence()
             from known_activity import StructuredEvidence, STRUCTURED_TOOLS, ALERT_DETAIL, ALERT_DETAIL_DEF
-            structured_evidence = StructuredEvidence()
+            from known_activity import MCP_EVENT_TOOLS
+            structured_evidence = StructuredEvidence(event_policy)
+            instructions += ("\nskipped_by_policy — записи MCP, исключённые профилем. "
+                             "Агрегаты Wazuh включают их в общий объём.")
             instructions += ("\nВ структурном ответе MCP received — полученные строки, sent — переданные строки. "
                              "total_matches/total_alerts относятся ко всему запросу. Не суммируй разные группировки. "
                              "Для существенной детали карточки используй get_alert_event_detail с ref и path.")
@@ -523,6 +528,10 @@ async def analyze(
                                             )
                                         )
 
+                                if (event_policy and event_policy.active and backend_name in MCP_EVENT_TOOLS
+                                        and "compact" in allowed[backend_name].inputSchema.get("properties", {})):
+                                    arguments["compact"] = False
+
                                 if alert_detail:
                                     result, raw_chars, cleaned_chars, limit = structured_evidence.cache.detail(arguments, per_call, remaining)
                                 elif detail:
@@ -532,15 +541,16 @@ async def analyze(
                                         session.call_tool(backend_name, arguments=arguments), timeout=90
                                     )
                                     payload = output.model_dump(mode="json", exclude_none=True)
-                                    if getattr(output, "isError", False):
+                                    tool_error = getattr(output, "isError", False)
+                                    if tool_error and (scoped or backend_name not in STRUCTURED_TOOLS):
                                         usage["tool_errors"] += 1
                                     if scoped:
                                         result, raw_chars, cleaned_chars, limit = evidence.receive(
-                                            payload, arguments, clean, per_call, remaining
+                                            payload, arguments, clean, per_call, remaining, event_policy
                                         )
                                         if limit == "unreadable_mcp" and not getattr(output, "isError", False):
                                             usage["tool_errors"] += 1
-                                    elif backend_name in STRUCTURED_TOOLS and not getattr(output, "isError", False):
+                                    elif backend_name in STRUCTURED_TOOLS:
                                         result, raw_chars, cleaned_chars, limit, coverage = await structured_evidence.pack(
                                             backend_name, payload, clean, per_call, remaining, cfg, client, usage, LOG
                                         )

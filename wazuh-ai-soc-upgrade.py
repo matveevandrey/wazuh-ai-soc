@@ -291,7 +291,7 @@ def documents(client,index,filters,expected=None):
     # Scroll fixes the search snapshot, including ties on timestamp across shards.
     result = {}
     cursor = None
-    fields = {"timestamp","agent.id","agent.name","rule.id","rule.level","rule.description",
+    fields = {"id","timestamp","agent.id","agent.name","rule.id","rule.level","rule.description",
               "data.url","url.original","data.request_uri"}
     for paths in FIELDS.values():
         fields.update(paths)
@@ -366,14 +366,17 @@ class Window:
             docs = documents(self.client,self.soc.ALERT_INDEX,[
                 self.soc.time_filter(self.start-pad,self.end+pad),
                 {"terms":{"rule.id":list(map(str,p["match"]["rule_ids"]))}}])
-            self.rates[key] = (set(docs), blocked_times([instant(s["timestamp"]) for s in docs.values()
-                                              if matches(p,s,self.special)],limit))
+            matched = [s for s in docs.values() if matches(p,s,self.special)]
+            self.rates[key] = (
+                set(docs), blocked_times([instant(s["timestamp"]) for s in matched], limit),
+                collections.Counter(source_event_identity(s) for s in matched)
+            )
         return self.rates[key]
 
     def within_limit(self,p,uid,t):
         if "max_events_per_15m" not in p.get("limits",{}):
             return True
-        identities,spans = self.rate(p)
+        identities,spans,_ = self.rate(p)
         require(uid in identities,"Group and rate snapshot differ")
         return not in_spans(t,spans)
 
@@ -402,7 +405,7 @@ class Window:
             matched = [p for p in self.ps if matches(p,s,self.special) and self.within_limit(p,uid,t)]
             context = [p for p in matched if p.get("action","context_only")=="context_only"]
             # A context-only match wins conflicts so the evidence still reaches AI.
-            decision = "context_only" if context else "skip_ai" if matched else "unmatched"
+            decision = event_profile_decision(matched)
             changes[uid] = t.isoformat()
             counts[decision] += 1
             if decision!="skip_ai":
@@ -424,6 +427,70 @@ class Window:
         self.ledger.update(changes)
         self.counts.update(counts)
         return out
+
+
+def event_profile_decision(matched):
+    if any(p.get("action", "context_only") == "context_only" for p in matched):
+        return "context_only"
+    return "skip_ai" if matched else "unmatched"
+
+
+def source_event_identity(event):
+    identity = tuple(field(event, path) for path in ("id", "timestamp", "agent.id", "rule.id"))
+    return identity if all(identity) else None
+
+
+class McpEventPolicy:
+    def __init__(self, soc):
+        self.soc = soc
+        self.special = set(map(str, soc.CFG["special_rule_ids"])) | {"40112"}
+        try:
+            self.profiles = [p for p in profiles().values() if p.get("enabled", True)]
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            soc.LOG.warning("MCP event profiles unavailable (%s); retaining alerts", type(error).__name__)
+            self.profiles = []
+        self.active = any(p.get("action") == "skip_ai" for p in self.profiles)
+
+    def filter(self, rows):
+        if not self.active:
+            return rows
+
+        matches_by_row = [[p for p in self.profiles if matches(p, row, self.special)] for row in rows]
+        rate_times = [
+            instant(row["timestamp"]) for row, matched in zip(rows, matches_by_row)
+            if any("max_events_per_15m" in p.get("limits", {}) for p in matched)
+        ]
+        if not rate_times:
+            return [row for row, matched in zip(rows, matches_by_row)
+                    if event_profile_decision(matched) != "skip_ai"]
+
+        try:
+            with self.soc.index_client() as client:
+                window = Window(self.soc, client, min(rate_times), max(rate_times), {}, {})
+                return [row for row, matched in zip(rows, matches_by_row)
+                        if not self.skip(window, row, matched)]
+        except Exception as error:
+            self.soc.LOG.warning("MCP policy rate evaluation incomplete (%s); retaining affected alerts",
+                                 type(error).__name__)
+            return [
+                row for row, matched in zip(rows, matches_by_row)
+                if any("max_events_per_15m" in p.get("limits", {}) for p in matched)
+                or event_profile_decision(matched) != "skip_ai"
+            ]
+
+    @staticmethod
+    def skip(window, row, matched):
+        eligible = []
+        for profile in matched:
+            if "max_events_per_15m" in profile.get("limits", {}):
+                _, spans, identities = window.rate(profile)
+                identity = source_event_identity(row)
+                if identity is None or identities[identity] != 1:
+                    return False
+                if in_spans(instant(row["timestamp"]), spans):
+                    continue
+            eligible.append(profile)
+        return event_profile_decision(eligible) == "skip_ai"
 
 
 def plan(soc,client,start,end,now,candidates,seen,state,ps,capacity=100):
@@ -1318,7 +1385,7 @@ class AuthEvidence:
         return dict(received=self.received, parsed=self.parsed, unique_in_scope=len(self.rows),
                     sent_unique=len(self.sent), detail_results=self.details, unreadable_responses=self.failed)
 
-    def receive(self, payload, query, clean, per_call, remaining):
+    def receive(self, payload, query, clean, per_call, remaining, event_policy=None):
         raw = len(evidence_json(payload))
         try:
             batches = auth_batch(payload)
@@ -1331,10 +1398,9 @@ class AuthEvidence:
         received = parsed = 0
         for items, total in batches:
             received += len(items)
-            for original in items:
-                if not isinstance(original, dict):
-                    continue
-                parsed += 1
+            valid = [item for item in items if isinstance(item, dict)]
+            parsed += len(valid)
+            for original in event_policy.filter(valid) if event_policy else valid:
                 event = clean(original, string_limit=None)
                 groups = event.get("rule", {}).get("groups", []) if isinstance(event.get("rule"), dict) else []
                 if not isinstance(groups, list) or set(AUTH_GROUPS).intersection(g for g in groups if isinstance(g,str)) != {group}:
@@ -1447,14 +1513,15 @@ def stage_auth_pairs(files):
 ALERT_DETAIL = "get_alert_event_detail"
 ALERT_DETAIL_DEF = dict(AUTH_DETAIL_DEF, name=ALERT_DETAIL,
     description="Read a cleaned event by ref from this investigation. Use an empty path for the full event or a dotted field path.")
-STRUCTURED_TOOLS = ("get_wazuh_alerts", "get_alerts_aggregated")
+MCP_EVENT_TOOLS = ("get_wazuh_alerts", "search_security_events")
+STRUCTURED_TOOLS = (*MCP_EVENT_TOOLS, "get_alerts_aggregated")
 
 
 def structured_document(payload):
     parts = payload.get("content", [])
     require(len(parts) == 1 and parts[0].get("type") == "text", "Unsupported MCP response envelope")
     text = parts[0]["text"].strip()
-    for prefix in ("Wazuh Alerts:", "Aggregated Alerts:"):
+    for prefix in ("Wazuh Alerts:", "Security Events:", "Aggregated Alerts:"):
         if text.startswith(prefix):
             text = text[len(prefix):].strip()
             break
@@ -1515,7 +1582,8 @@ async def prepare_order(client, cfg, usage, candidates, logger):
 
 
 class StructuredEvidence:
-    def __init__(self):
+    def __init__(self, event_policy=None):
+        self.event_policy = event_policy
         self.cache = AuthEvidence()
 
     async def pack(self, tool, payload, clean, per_call, remaining, cfg, client, usage, logger):
@@ -1523,13 +1591,15 @@ class StructuredEvidence:
         raw_size = len(evidence_json(payload))
         cleaned_size = None
         try:
-            doc = clean(structured_document(payload), string_limit=None)
-            cleaned_size = len(evidence_json(doc))
-            if tool == "get_wazuh_alerts":
+            require(not payload.get("isError"), "MCP event request failed")
+            doc = structured_document(payload)
+            if tool in MCP_EVENT_TOOLS:
                 data = doc["data"]
                 groups = {"events":data["affected_items"]}
-                meta = {"total_matches":data.get("total_affected_items")}
+                total = data.get("total_affected_items")
+                meta = {"total_matches":total if type(total) is int else None}
             else:
+                doc = clean(doc, string_limit=None)
                 groups = {k:doc[k] for k in ("by_level","top_rules","top_agents")}
                 meta = {"total_alerts":doc["total_alerts"], "time_range":doc["time_range"]}
             require(all(isinstance(rows,list) and all(isinstance(row,dict) for row in rows)
@@ -1543,6 +1613,12 @@ class StructuredEvidence:
         counts = {k:len(rows) for k,rows in groups.items()}
         sent = dict.fromkeys(groups,0)
         coverage = {"received":counts, "sent":sent, "format":"full"}
+        if tool in MCP_EVENT_TOOLS:
+            original = groups["events"]
+            eligible = self.event_policy.filter(original) if self.event_policy else original
+            coverage["skipped_by_policy"] = len(original) - len(eligible)
+            groups["events"] = clean(eligible, string_limit=None)
+        cleaned_size = len(evidence_json(dict(meta, **groups)))
         result = dict(meta,coverage=coverage,**{k:[] for k in groups})
         for k,rows in groups.items():
             result[k] = rows
@@ -1565,7 +1641,7 @@ class StructuredEvidence:
                     item = row
                 candidates[key] = item
                 original[key] = (k,row)
-        coverage["format"] = "cards" if tool == "get_wazuh_alerts" else "whole_rows"
+        coverage["format"] = "cards" if tool in MCP_EVENT_TOOLS else "whole_rows"
         # Preserve the level distribution first. The model ranks the remaining whole rows.
         fixed = [key for key in candidates if original[key][0] == "by_level"]
         rankable = {key:item for key,item in candidates.items() if original[key][0] != "by_level"}
@@ -1708,6 +1784,34 @@ def stage_card_style(files):
     return files
 
 
+def stage_mcp_event_policy(files):
+    path = APP/'soc.py'
+    source = files[path] if path in files else path.read_text(encoding="utf-8")
+    if '    from known_activity import McpEventPolicy\n    event_policy = McpEventPolicy(sys.modules[__name__])\n    raw_report, usage = asyncio.run(\n        analyze(mode, context, instructions, CFG, CREDS, event_policy=event_policy)' not in source:
+        source = once(source, '    raw_report, usage = asyncio.run(\n        analyze(mode, context, instructions, CFG, CREDS)',
+                      '    from known_activity import McpEventPolicy\n    event_policy = McpEventPolicy(sys.modules[__name__])\n    raw_report, usage = asyncio.run(\n        analyze(mode, context, instructions, CFG, CREDS, event_policy=event_policy)')
+        compile(source,str(path),"exec")
+        files[path] = source
+    path = APP/'analyst.py'
+    source = files[path] if path in files else path.read_text(encoding="utf-8")
+    if '    cfg,\n    creds,\n    *,\n    event_policy=None\n):\n\n    start = time.monotonic()' not in source:
+        source = once(source, '    cfg,\n    creds\n):\n\n    start = time.monotonic()',
+                      '    cfg,\n    creds,\n    *,\n    event_policy=None\n):\n\n    start = time.monotonic()')
+        source = once(source, '            structured_evidence = StructuredEvidence()',
+                      '            from known_activity import MCP_EVENT_TOOLS\n            structured_evidence = StructuredEvidence(event_policy)\n            instructions += ("\\nskipped_by_policy — записи MCP, исключённые профилем. "\n                             "Агрегаты Wazuh включают их в общий объём.")')
+        source = once(source, '                                if alert_detail:\n',
+                      '                                if (event_policy and event_policy.active and backend_name in MCP_EVENT_TOOLS\n                                        and "compact" in allowed[backend_name].inputSchema.get("properties", {})):\n                                    arguments["compact"] = False\n\n                                if alert_detail:\n')
+        source = once(source, '                                    if getattr(output, "isError", False):\n                                        usage["tool_errors"] += 1',
+                      '                                    tool_error = getattr(output, "isError", False)\n                                    if tool_error and (scoped or backend_name not in STRUCTURED_TOOLS):\n                                        usage["tool_errors"] += 1')
+        source = once(source, '                                            payload, arguments, clean, per_call, remaining',
+                      '                                            payload, arguments, clean, per_call, remaining, event_policy')
+        source = once(source, '                                    elif backend_name in STRUCTURED_TOOLS and not getattr(output, "isError", False):',
+                      '                                    elif backend_name in STRUCTURED_TOOLS:')
+        compile(source,str(path),"exec")
+        files[path] = source
+    return files
+
+
 def stage_final_limit(files):
     analyst = APP/"analyst.py"
     original = analyst.read_text(encoding="utf-8")
@@ -1726,7 +1830,7 @@ def stage_final_limit(files):
                 "Unrecognized token limit configuration")
         files[cfg] = updated
     files = stage_auth_pairs(stage_auth_evidence(stage_llm(stage_telegram_layout(files))))
-    return stage_structured_evidence(stage_card_style(files))
+    return stage_mcp_event_policy(stage_structured_evidence(stage_card_style(files)))
 
 
 def stage():
@@ -1819,6 +1923,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "0ea577e861e08006b96d83913a63a9b62c665a441d268ffd8c2577c44521adea",
             "1fd4e22be14dfb7e42cb019ea3e38330c0409254bfa03358eea685212a4d98df",
             "cb7236fd9bf5ce45bf24317ee9b30464e8dacf2082fc7a0f31b82afb8bd166e0",
             "de6982803185224609278fb8f9bb52bd399b1febb6ae5f670ad2bc35cdfd8ffc",
