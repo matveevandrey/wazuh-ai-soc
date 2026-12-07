@@ -30,6 +30,9 @@ FIELDS = {
     "agent_names": ("agent.name",), "source_ips": ("data.srcip",),
     "destination_ips": ("data.dstip",), "users": ("data.srcuser", "data.dstuser", "user.name"),
     "process_names": ("data.process.name", "data.process_name", "data.win.eventdata.image"),
+    "windows_channels": ("data.win.system.channel",),
+    "windows_providers": ("data.win.system.providerName",),
+    "windows_event_ids": ("data.win.system.eventID",),
     "http_methods": ("http.request.method", "data.http_method", "data.method", "data.protocol"),
     "http_status_codes": ("http.response.status_code", "data.status", "data.status_code", "data.id"),
 }
@@ -53,6 +56,25 @@ ZABBIX = {
                                        "widget.systeminfo.view", "widget.graph.view", "host.view.refresh"]}},
     "limits": {"max_rule_level": 10}
 }
+
+CRYPTOPTO = {'id': 'cryptopto',
+ 'name': 'КриптоПро CSP — повторяющиеся ошибки Windows Application',
+ 'description': 'На нескольких серверах повторяются эти сигнатуры capi10. На одном сервере администратор '
+                'связал их с перечислением сертификатов браузерным плагином. Для каждого узла отдельно оцени '
+                'частоту, подтверждение рабочего сбоя, связь с подписью и соседние события. Не переноси '
+                'вывод о причине или влиянии с одного узла на другой.',
+ 'enabled': True,
+ 'action': 'context_only',
+ 'match': {'rule_ids': ['60602', '61061'],
+           'windows_channels': ['Application'],
+           'windows_providers': ['capi10'],
+           'windows_event_ids': [100],
+           'windows_error_signatures': [{'operation': 'CryptAcquireContextA', 'code': '0x80090017'},
+                                        {'operation': 'CryptGetProvParam', 'code': '0x80090022'},
+                                        {'operation': 'CryptGetProvParam', 'code': '0x8009000A'}]}}
+WINDOWS_MESSAGE_FIELDS = ("data.win.system.message", "data.win.eventdata.data")
+WINDOWS_OPERATION = r"(?:Crypt|SCard|Cert)[A-Za-z][A-Za-z0-9_]*"
+WINDOWS_CODE = r"0x[0-9a-f]{8}"
 
 
 def require(condition, message):
@@ -89,23 +111,33 @@ def validate(p):
     require(type(p.get("enabled",True)) is bool, "Invalid enabled")
     require(p.get("action","context_only") in ("context_only","skip_ai"), "Invalid action")
     m = p["match"]
-    obj(m, set(FIELDS) | {"rule_ids","source_networks","url_paths","url_query"})
+    obj(m, set(FIELDS) | {"rule_ids","source_networks","url_paths","url_query","windows_error_signatures"})
     require("rule_ids" in m and len(m) >= 2, "rule_ids and one more condition required")
     for k,v in m.items():
+        if k == "windows_error_signatures":
+            require(isinstance(v, list) and v, "Expected Windows error signature pairs")
+            for signature in v:
+                obj(signature, ("operation", "code"))
+                operation, code = signature.get("operation"), signature.get("code")
+                require(isinstance(operation, str) and re.fullmatch(WINDOWS_OPERATION, operation, re.I | re.ASCII),
+                        "Invalid Windows error operation")
+                require(isinstance(code, str) and re.fullmatch(WINDOWS_CODE, code, re.I | re.ASCII),
+                        "Invalid Windows error code")
+            continue
         if k == "url_query":
             require(isinstance(v,dict) and v, "Empty query conditions")
             for key, values in v.items():
                 require(isinstance(key,str) and key, "Empty query key")
                 strings(values)
             continue
-        strings(v, k in ("rule_ids","http_status_codes"))
+        strings(v, k in ("rule_ids","http_status_codes","windows_event_ids"))
         for item in v:
             if k == "source_networks":
                 ipaddress.ip_network(item)
             if k in ("source_ips","destination_ips"):
                 ipaddress.ip_address(item)
-            if k == "rule_ids":
-                require(re.fullmatch(r"[0-9]+", str(item)), "Invalid rule id")
+            if k in ("rule_ids", "windows_event_ids"):
+                require(re.fullmatch(r"[0-9]+", str(item)), "Invalid ID in " + k)
             if k == "http_status_codes":
                 require(re.fullmatch(r"[1-5][0-9]{2}", str(item)), "Invalid HTTP status")
             if k == "url_paths":
@@ -193,6 +225,23 @@ def one(s, paths):
     return next(iter(vals)) if len(vals)==1 else None
 
 
+def windows_error_pair(event):
+    operations, codes = set(), set()
+    paired = False
+    for path in WINDOWS_MESSAGE_FIELDS:
+        message = field(event, path)
+        if not message:
+            continue
+        found_operations = re.findall(r"\b_?(" + WINDOWS_OPERATION + r")\b", message, re.I | re.ASCII)
+        found_codes = re.findall(r"\b" + WINDOWS_CODE + r"\b", message, re.I | re.ASCII)
+        operations.update(value.casefold() for value in found_operations)
+        codes.update(value.casefold() for value in found_codes)
+        paired = paired or bool(found_operations and found_codes)
+    if paired and len(operations) == len(codes) == 1:
+        return next(iter(operations)), next(iter(codes))
+    return None
+
+
 def matches(p, s, special):
     m = p["match"]
     rid = field(s,"rule.id")
@@ -223,6 +272,11 @@ def matches(p, s, special):
                 if ipaddress.ip_address(actual) not in map(ipaddress.ip_address,m[k]):
                     return False
             elif actual not in map(str,m[k]):
+                return False
+        if "windows_error_signatures" in m:
+            actual = windows_error_pair(s)
+            if not any(actual == (pair["operation"].casefold(), pair["code"].casefold())
+                       for pair in m["windows_error_signatures"]):
                 return False
         if "url_paths" in m or "url_query" in m:
             raw = one(s,("data.url","url.original","data.request_uri"))
@@ -323,7 +377,7 @@ def daily_windows(soc, client, start, end):
     return evidence
 
 
-def documents(client,index,filters,expected=None):
+def documents(client,index,filters,expected=None, *, include_windows_signatures=False):
     # Scroll fixes the search snapshot, including ties on timestamp across shards.
     result = {}
     cursor = None
@@ -333,6 +387,8 @@ def documents(client,index,filters,expected=None):
         fields.update(paths)
     fields.update(WINDOWS_FIELDS)
     fields.update(SYSLOG_FIELDS)
+    if include_windows_signatures:
+        fields.update(WINDOWS_MESSAGE_FIELDS)
     try:
         response = client.post(f"/{index}/_search",params={"scroll":"2m","allow_partial_search_results":"false"},
             json={"query":{"bool":{"filter":filters}},"size":256,"sort":["_doc"],
@@ -402,7 +458,8 @@ class Window:
             pad = timedelta(minutes=15)
             docs = documents(self.client,self.soc.ALERT_INDEX,[
                 self.soc.time_filter(self.start-pad,self.end+pad),
-                {"terms":{"rule.id":list(map(str,p["match"]["rule_ids"]))}}])
+                {"terms":{"rule.id":list(map(str,p["match"]["rule_ids"]))}}],
+                include_windows_signatures="windows_error_signatures" in p["match"])
             matched = [s for s in docs.values() if matches(p,s,self.special)]
             self.rates[key] = (
                 set(docs), blocked_times([instant(s["timestamp"]) for s in matched], limit),
@@ -426,7 +483,12 @@ class Window:
             filters.extend([{"term":{"rule.id":c["rule_id"]}},
                 {"bool":{"should":[{"range":{"rule.level":{"gte":10}}},
                         {"terms":{"rule.id":self.soc.CFG["special_rule_ids"]}}],"minimum_should_match":1}}])
-        docs = documents(self.client,self.soc.ALERT_INDEX,filters,c["count"])
+        needs_signatures = any(
+            p.get("enabled", True) and "windows_error_signatures" in p["match"]
+            and c["rule_id"] in map(str, p["match"]["rule_ids"]) for p in self.ps
+        )
+        docs = documents(self.client, self.soc.ALERT_INDEX, filters, c["count"],
+                         include_windows_signatures=needs_signatures)
         if auth:
             return c  # Correlations retain their existing evidence and deduplication.
         keep = []
@@ -610,6 +672,11 @@ id уникален. name и description обязательны. comment — п�
 url_query (объект с массивами строк), users и process_names. Сопоставление точное,
 чувствительно к регистру. Для стандартного web-декодера используются data.protocol,
 data.url и data.id. Неоднозначные значения проигрывают проверку. Путь отделён от строки запроса.
+Для Windows доступны windows_channels, windows_providers и windows_event_ids.
+windows_error_signatures — массив объектов с operation и code. Операция и код должны
+присутствовать вместе в одном поле сообщения. Сравнение пары не учитывает регистр
+и начальное подчёркивание операции в журнале. Несколько разных операций или кодов
+в одном событии считаются неоднозначностью.
 limits.max_rule_level задаёт верхний уровень включительно. limits.max_events_per_15m
 проверяет все совпавшие события профиля по всем агентам в скользящем окне 15 минут
 в доступном снимке индекса. Участники превышения сохраняются в расследовании.
@@ -1903,7 +1970,21 @@ def stage_final_limit(files):
         files[cfg] = updated
     files = stage_auth_pairs(stage_auth_evidence(stage_llm(stage_telegram_layout(files))))
     files = stage_mcp_event_policy(stage_structured_evidence(stage_card_style(files)))
-    return stage_syslog_origin(files)
+    files = stage_syslog_origin(files)
+    return stage_cryptopto_profile(files)
+
+
+def stage_cryptopto_profile(files):
+    path = PROFILES / "cryptopto.json"
+    require(not path.is_symlink(), "Unexpected profile symlink: cryptopto.json")
+    existing = profiles(PROFILES) if PROFILES.exists() else {}
+    if path.exists():
+        require(json.loads(path.read_bytes()).get("id") == CRYPTOPTO["id"],
+                "Existing cryptopto.json uses another profile ID")
+    if CRYPTOPTO["id"] not in existing:
+        require(not path.exists(), "Existing cryptopto.json could not be loaded")
+        files[path] = encode(validate(CRYPTOPTO))
+    return files
 
 
 def stage():
@@ -1923,7 +2004,7 @@ def stage():
     require(not RUNTIME.exists(),"Policy module already exists")
     existing = profiles(PROFILES) if PROFILES.exists() else {}
     docs = {"activesync.json":encode(ACTIVE),"zabbix-dashboard-refresh.json":encode(ZABBIX),"README.md":README,
-            "examples.json.example":encode([ACTIVE,ZABBIX,{"id":"local-example","name":"Локальный пример",
+            "examples.json.example":encode([ACTIVE,ZABBIX,CRYPTOPTO,{"id":"local-example","name":"Локальный пример",
             "description":"Согласованная активность для отдельного агента.","enabled":False,
             "action":"skip_ai","match":{"rule_ids":["31533"],"agent_names":["example"]}}]),
             "template.json.example":encode({"id":"my-profile","name":"Название","description":"Описание",
@@ -1996,6 +2077,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "a3997202774b40a0efda6884162f684886a68495263ac43f9067d7af62f05b75",
             "9677a15d55a3c591a37734b1f7d2ad9b041338191a5386e2c7db64af92193959",
             "0ea577e861e08006b96d83913a63a9b62c665a441d268ffd8c2577c44521adea",
             "1fd4e22be14dfb7e42cb019ea3e38330c0409254bfa03358eea685212a4d98df",

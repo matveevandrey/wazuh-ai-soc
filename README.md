@@ -73,7 +73,7 @@ wazuh-ai-soc policies list
 
 ## Профили известной активности
 
-Штатные профили включены с действием `context_only`. [SOGo ActiveSync](rootfs/etc/wazuh-ai/known-activity/activesync.json) учитывает POST с HTTP 200 к пути ActiveSync независимо от команды. [Zabbix](rootfs/etc/wazuh-ai/known-activity/zabbix-dashboard-refresh.json) учитывает девять операций обновления панели на агенте `zabbix.zim-service.ru`. [Zabbix JS RPC](rootfs/etc/wazuh-ai/known-activity/zabbix-jsrpc.json) добавляет контекст для POST к `/zabbix/jsrpc.php?output=json-rpc` с HTTP 200 на том же агенте. Для всех трёх профилей требуется Rule ID 31533 и уровень до 10 включительно.
+Штатные профили включены с действием `context_only`. [SOGo ActiveSync](rootfs/etc/wazuh-ai/known-activity/activesync.json) учитывает POST с HTTP 200 к пути ActiveSync независимо от команды. [Zabbix](rootfs/etc/wazuh-ai/known-activity/zabbix-dashboard-refresh.json) учитывает девять операций обновления панели на агенте `zabbix.zim-service.ru`. [Zabbix JS RPC](rootfs/etc/wazuh-ai/known-activity/zabbix-jsrpc.json) добавляет контекст для POST к `/zabbix/jsrpc.php?output=json-rpc` с HTTP 200 на том же агенте. Для этих веб-профилей требуется Rule ID 31533 и уровень до 10 включительно. [КриптоПро](rootfs/etc/wazuh-ai/known-activity/cryptopto.json) добавляет контекст для трёх пар операции и кода в событиях Application от capi10 с Event ID 100 на правилах 60602 и 61061.
 
 Для отдельной установки профиля JS RPC на действующем SOC выполните `bash tools/apply-context-profiles.sh --jsrpc-only`. Скрипт проверит профиль и покажет число совпадений среди алертов 31533 на агенте Zabbix за последние 24 часа.
 

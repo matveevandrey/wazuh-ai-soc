@@ -286,6 +286,63 @@ class ReleaseTests(unittest.TestCase):
         policy.profiles = [profile,context]
         self.assertEqual(policy.filter(rows),rows)
 
+    def test_cryptopto_exact_windows_pairs(self):
+        from types import SimpleNamespace
+        profile_path = INSTALL["TREE"] / "etc/wazuh-ai/known-activity/cryptopto.json"
+        profile = UPGRADE["validate"](json.loads(profile_path.read_bytes()))
+        self.assertEqual(profile, UPGRADE["CRYPTOPTO"])
+        self.assertEqual(profile["action"], "context_only")
+        self.assertNotIn("agent_names", profile["match"])
+
+        def event(message, *, aid="158", rule="61061", provider="capi10", event_id=100,
+                  channel="Application", level=10, eventdata=None):
+            data = {"system": {"message":message, "providerName":provider,
+                               "channel":channel, "eventID":event_id}}
+            if eventdata is not None:
+                data["eventdata"] = {"data":eventdata}
+            return {"timestamp":"2026-12-07T10:00:00Z", "agent":{"id":aid},
+                    "rule":{"id":rule,"level":level}, "data":{"win":data}}
+
+        matches = UPGRADE["matches"]
+        good = [
+            event("Failure _CryptAcquireContextA 0x80090017"),
+            event("Failure cryptgetprovparam 0X80090022", aid="237"),
+            event(None, rule="60602", level=9, eventdata="_CryptGetProvParam 0x8009000a"),
+        ]
+        for row in good:
+            self.assertTrue(matches(profile,row,set()))
+        for row in (
+            event("_CryptGetProvParam 0x80090017"),
+            event("_CryptVerifySignatureA 0x80090022"),
+            event("_CryptGetProvParam 0x800900220"),
+            event("_CryptGetProvParam 0x80090022; CryptSignHashA 0x80090017"),
+            event("_CryptGetProvParam", eventdata="0x80090022"),
+            event("_CryptGetProvParam 0x80090022", provider="Other"),
+            event("_CryptGetProvParam 0x80090022", channel="Security"),
+            event("_CryptGetProvParam 0x80090022", event_id=101),
+            event("_CryptGetProvParam 0x80090022", level=13),
+        ):
+            self.assertFalse(matches(profile,row,set()))
+        self.assertFalse(matches(profile, good[0], {"61061"}))
+        for bad in ([], [{"operation":"CryptGetProvParam"}],
+                    [{"operation":"CryptGetProvParam","code":"80090022"}]):
+            with self.assertRaises(ValueError):
+                UPGRADE["validate"](dict(profile, match=dict(profile["match"], windows_error_signatures=bad)))
+
+        window_type = UPGRADE["Window"]
+        instant = UPGRADE["instant"]
+        soc = SimpleNamespace(CFG={"special_rule_ids":[]}, ALERT_INDEX="alerts", time_filter=lambda *a:{})
+        window = window_type(soc,None,instant("2026-12-07T09:59:00Z"),instant("2026-12-07T10:01:00Z"),
+                             {"cryptopto":profile},{})
+        def fetch(client, index, filters, count, *, include_windows_signatures):
+            self.assertTrue(include_windows_signatures)
+            return {"yes":good[0],"no":event("_CryptGetProvParam 0x80090017")}
+        with patch.dict(window_type.evaluate.__globals__, documents=fetch):
+            result = window.evaluate({"agent_id":"158","rule_id":"61061","count":2})
+        self.assertEqual(result["count"],2)
+        self.assertEqual(result["policy_event_counts"],{"context_only":1,"unmatched":1})
+        self.assertIn("cryptopto",result["known_activity"])
+
     def test_manager_syslog_attribution_and_counts(self):
         from types import SimpleNamespace
         def event(host, sender, rule, second, agent="000"):
@@ -412,7 +469,7 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual({p:p.read_bytes() for p in planned}, planned)
                 self.assertTrue((paths["DATA"] / "state/soc.lock").exists())
                 self.assertEqual(set(UPGRADE["profiles"](paths["CONF"] / "known-activity")),
-                                 {"sogo-activesync", "zabbix-dashboard-refresh", "zabbix-jsrpc"})
+                                 {"sogo-activesync", "zabbix-dashboard-refresh", "zabbix-jsrpc", "cryptopto"})
                 self.assertTrue(paths["BIN"].exists())
             self.assertFalse(any(p.exists() for p in planned))
             self.assertFalse(paths["DATA"].exists())

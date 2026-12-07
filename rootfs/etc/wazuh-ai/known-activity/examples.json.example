@@ -97,6 +97,42 @@
     }
   },
   {
+    "id": "cryptopto",
+    "name": "КриптоПро CSP — повторяющиеся ошибки Windows Application",
+    "description": "На нескольких серверах повторяются эти сигнатуры capi10. На одном сервере администратор связал их с перечислением сертификатов браузерным плагином. Для каждого узла отдельно оцени частоту, подтверждение рабочего сбоя, связь с подписью и соседние события. Не переноси вывод о причине или влиянии с одного узла на другой.",
+    "enabled": true,
+    "action": "context_only",
+    "match": {
+      "rule_ids": [
+        "60602",
+        "61061"
+      ],
+      "windows_channels": [
+        "Application"
+      ],
+      "windows_providers": [
+        "capi10"
+      ],
+      "windows_event_ids": [
+        100
+      ],
+      "windows_error_signatures": [
+        {
+          "operation": "CryptAcquireContextA",
+          "code": "0x80090017"
+        },
+        {
+          "operation": "CryptGetProvParam",
+          "code": "0x80090022"
+        },
+        {
+          "operation": "CryptGetProvParam",
+          "code": "0x8009000A"
+        }
+      ]
+    }
+  },
+  {
     "id": "local-example",
     "name": "Локальный пример",
     "description": "Согласованная активность для отдельного агента.",
