@@ -384,7 +384,7 @@ class ReleaseTests(unittest.TestCase):
             module["period_summary"](context, analysis, usage, state)
             self.assertEqual(usage["active_response"]["published"], 0)
 
-    def test_gateway_blocklist_authorization_and_invalid_state(self):
+    def test_gateway_blocklist_without_credentials_and_invalid_state(self):
         import ast
         from types import SimpleNamespace
         module = runpy.run_path(str(INSTALL["TREE"]/"opt/wazuh-ai/active_response.py"))
@@ -395,29 +395,25 @@ class ReleaseTests(unittest.TestCase):
         reply = lambda data, status_code=200, **extra: dict(data=data, code=status_code, **extra)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root/"blocklist-token").write_text("test-only-token")
             state = root/"active.json"
             modules = {
                 "starlette.responses": SimpleNamespace(JSONResponse=reply),
                 "active_response": SimpleNamespace(publish_view=module["publish_view"], STATE=state),
             }
             handler = {}
-            with patch.dict(sys.modules, modules), patch.dict(os.environ, CREDENTIALS_DIRECTORY=tmp):
+            with patch.dict(sys.modules, modules), patch.dict(os.environ, clear=True):
                 exec(embedded, handler)
 
-                def fetch(header):
-                    request = SimpleNamespace(headers={"authorization": header})
+                def fetch():
                     with self.assertRaises(StopIteration) as done:
-                        handler["blocklist"](request).send(None)
+                        handler["blocklist"](SimpleNamespace(headers={})).send(None)
                     return done.exception.value
 
-                self.assertEqual(fetch("")["code"], 401)
-                self.assertEqual(fetch("Bearer wrong")["code"], 401)
-                accepted = fetch("Bearer test-only-token")
+                accepted = fetch()
                 self.assertEqual((accepted["code"], accepted["data"]), (200, []))
                 self.assertEqual(accepted["headers"]["Cache-Control"], "no-store")
                 state.write_text("invalid")
-                self.assertEqual(fetch("Bearer test-only-token")["code"], 503)
+                self.assertEqual(fetch()["code"], 503)
 
     def test_manager_syslog_attribution_and_counts(self):
         from types import SimpleNamespace

@@ -6,7 +6,6 @@ import grp
 import os
 from pathlib import Path
 import pwd
-import secrets
 import stat
 import subprocess
 import sys
@@ -15,12 +14,28 @@ import tempfile
 GATEWAY = Path("/opt/wazuh-mcp-gateway/gateway.py")
 SOC_MODULE = Path("/opt/wazuh-ai/active_response.py")
 DATA = Path("/mnt/data/wazuh-ai-blocklist")
-TOKEN = Path("/etc/wazuh-mcp/blocklist-token")
 UNIT_DIR = Path("/etc/systemd/system")
 GATEWAY_UNIT = "wazuh-mcp-gateway.service"
 PATROL_UNIT = "wazuh-ai-patrol.service"
 GROUP = "wazuh-ai-blocklist"
-GATEWAY_SOURCE = 'from datetime import datetime, timezone\nfrom pathlib import Path\nimport hmac\nimport os\n\nfrom starlette.responses import JSONResponse\n\nfrom active_response import publish_view, STATE\n\n\nasync def blocklist(request):\n    headers = {"Cache-Control": "no-store"}\n    token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "blocklist-token").read_text().strip()\n    provided = request.headers.get("authorization", "")\n    if not token or not hmac.compare_digest(provided.encode(), ("Bearer " + token).encode()):\n        return JSONResponse({"error": "Unauthorized"}, status_code=401, headers=headers)\n    try:\n        if not STATE.parent.is_dir():\n            raise OSError("Blocklist directory unavailable")\n        rows = publish_view(STATE, datetime.now(timezone.utc))\n    except (OSError, ValueError, TypeError, KeyError, AttributeError):\n        return JSONResponse({"error": "Blocklist unavailable"}, status_code=503, headers=headers)\n    return JSONResponse(rows, headers=headers)\n'
+GATEWAY_SOURCE = """\
+from datetime import datetime, timezone
+
+from starlette.responses import JSONResponse
+
+from active_response import publish_view, STATE
+
+
+async def blocklist(_request):
+    headers = {"Cache-Control": "no-store"}
+    try:
+        if not STATE.parent.is_dir():
+            raise OSError("Blocklist directory unavailable")
+        rows = publish_view(STATE, datetime.now(timezone.utc))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return JSONResponse({"error": "Blocklist unavailable"}, status_code=503, headers=headers)
+    return JSONResponse(rows, headers=headers)
+"""
 HOOK = """
 
 # SOC blocklist, read-only on the existing HTTPS listener.
@@ -63,7 +78,6 @@ def install():
 def deploy():
     safe(GATEWAY)
     safe(SOC_MODULE)
-    safe(TOKEN)
     source = GATEWAY.read_text(encoding="utf-8")
     if HOOK not in source:
         if "app = Starlette(" not in source or '"/mcp"' not in source or '"/soc/blocklist"' in source:
@@ -89,7 +103,7 @@ def deploy():
         GATEWAY.parent / "active_response.py": SOC_MODULE.read_bytes(),
         gateway_dropin: (
             f"[Service]\nSupplementaryGroups={GROUP}\n"
-            f"LoadCredential=blocklist-token:{TOKEN}\nReadOnlyPaths={DATA}\n"
+            f"ReadOnlyPaths={DATA}\n"
         ).encode(),
         patrol_dropin: f"[Service]\nReadWritePaths={DATA}\n".encode(),
         GATEWAY: source.encode(),
@@ -107,14 +121,9 @@ def deploy():
         os.chown(DATA, user.pw_uid, group.gr_gid)
         DATA.chmod(0o2750)
 
-    if TOKEN.exists():
-        info = TOKEN.stat()
-        if info.st_uid != 0 or stat.S_IMODE(info.st_mode) & 0o077:
-            raise ValueError("Blocklist token must be root-only")
-    created_token = not TOKEN.exists()
     changes = {p: data for p, data in edits.items() if not p.exists() or p.read_bytes() != data}
-    if not changes and not created_token:
-        print(f"Gateway route already installed. Router credential file: {TOKEN}")
+    if not changes:
+        print("GET /soc/blocklist is already installed (no token required)")
         return
     backup = Path(tempfile.mkdtemp(prefix="wazuh-blocklist-gateway-", dir="/root"))
     print(f"Backup: {backup}", flush=True)
@@ -133,9 +142,6 @@ def deploy():
     restart_started = False
     with contextlib.ExitStack() as undo:
         undo.callback(reload_previous)
-        if created_token:
-            atomic(TOKEN, (secrets.token_urlsafe(32) + "\n").encode(), 0o600)
-            undo.callback(TOKEN.unlink, missing_ok=True)
         for i, (path, data) in enumerate(changes.items()):
             path.parent.mkdir(mode=0o755, exist_ok=True)
             st = path.stat() if path.exists() else None
@@ -151,7 +157,7 @@ def deploy():
         run("systemctl", "restart", GATEWAY_UNIT)
         run("systemctl", "is-active", "--quiet", GATEWAY_UNIT)
         undo.pop_all()
-    print(f"GET /soc/blocklist installed. Router credential file: {TOKEN}")
+    print("GET /soc/blocklist installed (no token required)")
 
 
 if __name__ == "__main__":
