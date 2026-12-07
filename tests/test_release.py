@@ -286,6 +286,36 @@ class ReleaseTests(unittest.TestCase):
         policy.profiles = [profile,context]
         self.assertEqual(policy.filter(rows),rows)
 
+    def test_manager_syslog_attribution_and_counts(self):
+        from types import SimpleNamespace
+        def event(host, sender, rule, second, agent="000"):
+            return {"timestamp": f"2026-12-07T08:26:{second:02}Z",
+                    "agent": {"id": agent, "name": "wazuh"}, "predecoder": {"hostname": host},
+                    "location": sender, "rule": {"id": rule, "level": 12},
+                    "data": {"srcip": "172.29.254.1"}}
+        events = [
+            event("071-sw-05148","10.71.90.20","100006",10),
+            event("071-sw-05148","10.71.90.20","100006",36),
+            event("036-sw-05029","10.36.200.25","100006",42),
+            event("052-gw-01128","10.52.211.1","100006",50),
+        ]
+        window_class = UPGRADE["Window"]
+        env = window_class.evaluate.__globals__
+        soc = SimpleNamespace(CFG={"special_rule_ids":[]}, ALERT_INDEX="alerts", time_filter=lambda *a:{})
+        window = window_class(soc,None,UPGRADE["instant"]("2026-12-07T08:26:00Z"),
+                             UPGRADE["instant"]("2026-12-07T08:27:00Z"),{}, {})
+        with patch.dict(env, documents=lambda *a,**kw:dict(enumerate(events))):
+            group = window.evaluate({"agent_id":"000","rule_id":"100006","count":4})
+        self.assertEqual(group["count"],4)
+        counts = {row["hostname"]:row["count"] for row in group["syslog_breakdown"]["sources"]}
+        self.assertEqual(counts, {"071-sw-05148":2, "036-sw-05029":1, "052-gw-01128":1})
+        card = UPGRADE["alert_card"](events[0],"test")
+        self.assertEqual(card["syslog_source"],{"hostname":"071-sw-05148","sender_ip":"10.71.90.20"})
+        self.assertEqual(card["data.srcip"],"172.29.254.1")
+        self.assertIsNone(UPGRADE["syslog_origin"](dict(events[0], location="/var/log/messages")))
+        self.assertIsNone(UPGRADE["syslog_origin"](dict(events[0], agent={"id":"237"})))
+        self.assertIsNone(UPGRADE["syslog_origin"](events[0] | {"predecoder": {}})["hostname"])
+
     def test_install_settings(self):
         files = INSTALL["payload"]()
         cfgpath = INSTALL["CONF"]/"config.json"

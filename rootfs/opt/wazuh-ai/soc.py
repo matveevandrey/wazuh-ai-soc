@@ -368,7 +368,10 @@ def patrol_candidates(client, start, end):
                     "rule.level",
                     "rule.description",
                     "data.srcip",
-                    "data.dstip"
+                    "data.dstip",
+                    "location",
+                    "predecoder.hostname",
+                    "decoder.name"
                 ]
             }
         }
@@ -432,6 +435,10 @@ def patrol_candidates(client, start, end):
             if hits else {}
         )
 
+        from known_activity import syslog_origin
+        origin = syslog_origin(sample)
+        if origin:
+            sample["syslog_source"] = origin
         candidates.append({
             "key": fingerprint([agent, rule]),
             "agent_id": agent,

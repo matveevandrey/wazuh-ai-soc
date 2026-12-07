@@ -152,6 +152,42 @@ def field(s, path):
         return str(s)
 
 
+SYSLOG_FIELDS = ("location", "predecoder.hostname", "decoder.name")
+
+
+def syslog_origin(event):
+    if field(event, "agent.id") != "000":
+        return None
+    try:
+        sender = str(ipaddress.ip_address(field(event, "location")))
+    except ValueError:
+        return None  # Local manager events can carry file paths as location.
+    hostname = field(event, "predecoder.hostname")
+    if (not hostname or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}", hostname)
+            or hostname.casefold() in {"unknown", "unknow", "localhost"}):
+        hostname = None
+    return {"hostname": hostname, "sender_ip": sender}
+
+
+def syslog_breakdown(events):
+    sources = {}
+    unattributed = 0
+    for event in events:
+        origin = syslog_origin(event)
+        if origin is None:
+            unattributed += 1
+            continue
+        key = (origin["hostname"], origin["sender_ip"])
+        row = sources.setdefault(key, dict(origin, count=0))
+        row["count"] += 1
+    if not sources:
+        return None
+    rows = sorted(sources.values(), key=lambda row: (-row["count"], row["hostname"] or "", row["sender_ip"]))
+    return {"sources": rows[:20], "unattributed_count": unattributed,
+            "omitted_source_count": max(0, len(rows) - 20),
+            "omitted_event_count": sum(row["count"] for row in rows[20:])}
+
+
 def one(s, paths):
     vals = {field(s,k) for k in paths} - {None}
     return next(iter(vals)) if len(vals)==1 else None
@@ -296,6 +332,7 @@ def documents(client,index,filters,expected=None):
     for paths in FIELDS.values():
         fields.update(paths)
     fields.update(WINDOWS_FIELDS)
+    fields.update(SYSLOG_FIELDS)
     try:
         response = client.post(f"/{index}/_search",params={"scroll":"2m","allow_partial_search_results":"false"},
             json={"query":{"bool":{"filter":filters}},"size":256,"sort":["_doc"],
@@ -418,12 +455,19 @@ class Window:
             sample = {k:latest[k] for k in ("timestamp","agent","rule") if k in latest}
             sample["data"] = {k:latest["data"][k] for k in ("srcip","dstip","protocol","id")
                               if k in (latest.get("data") or {})}
+            origin = syslog_origin(latest)
+            if origin:
+                sample["syslog_source"] = origin
             card = windows_card(latest)
             if card:
                 sample["windows_event"] = card
             out = dict(c, count=len(keep), level=max(int(s["rule"]["level"]) for s in keep),
                        latest=latest["timestamp"],sample=sample,selected_group_count=c["count"],
                        known_activity=hints,policy_event_counts=dict(counts))
+            if c["agent_id"] == "000":
+                breakdown = syslog_breakdown(keep)
+                if breakdown:
+                    out["syslog_breakdown"] = breakdown
         self.ledger.update(changes)
         self.counts.update(counts)
         return out
@@ -1541,6 +1585,9 @@ def alert_card(event, ref):
         value = field(event, path)
         if value is not None:
             row[path] = value if len(value) <= 240 else value[:239] + "…"
+    origin = syslog_origin(event)
+    if origin:
+        row["syslog_source"] = origin
     return row
 
 
@@ -1812,6 +1859,31 @@ def stage_mcp_event_policy(files):
     return files
 
 
+SYSLOG_REPORT_GUIDANCE = '\nДля событий agent.id=000 отличай менеджер Wazuh от устройства, отправившего syslog. Если есть syslog_source, syslog_breakdown или подтверждённые predecoder.hostname и IP в location, подписывай устройство «имя · syslog» (при неизвестном имени используй IP отправителя). Указывай «Принял: <имя менеджера> (Wazuh Manager, ID 000)» отдельно. Для таких устройств этот формат имеет приоритет над шаблоном «агент id». Не используй часть имени устройства как ID агента. location/sender_ip — адрес отправителя журнала; data.srcip — адрес из самого события. Совпадение data.srcip само по себе не подтверждает общего пользователя или сеанс. Для счётчиков по устройствам используй syslog_breakdown.sources, если это поле есть. Общий count группы 000/Rule ID может охватывать несколько устройств. Если есть omitted_event_count или unattributed_count, не распределяй эти события по показанным устройствам. Если есть только syslog_source отдельного алерта, это пример события, а не разбивка всей группы. Для локальных событий менеджера указывай его имя и ID 000.'
+
+
+def stage_syslog_origin(files):
+    path = APP/'soc.py'
+    source = files[path] if path in files else path.read_text(encoding="utf-8")
+    if '                    "data.dstip",\n                    "location",\n                    "predecoder.hostname",\n                    "decoder.name"\n                ]' not in source:
+        source = once(source, '                    "data.dstip"\n                ]',
+                      '                    "data.dstip",\n                    "location",\n                    "predecoder.hostname",\n                    "decoder.name"\n                ]')
+        source = once(source, '        candidates.append({\n            "key": fingerprint([agent, rule]),',
+                      '        from known_activity import syslog_origin\n        origin = syslog_origin(sample)\n        if origin:\n            sample["syslog_source"] = origin\n        candidates.append({\n            "key": fingerprint([agent, rule]),')
+        compile(source,str(path),"exec")
+        files[path] = source
+    path = APP/'analyst.py'
+    source = files[path] if path in files else path.read_text(encoding="utf-8")
+    if '            from known_activity import SYSLOG_REPORT_GUIDANCE\n            structured_evidence = StructuredEvidence(event_policy)\n            instructions += SYSLOG_REPORT_GUIDANCE' not in source:
+        source = once(source, '            structured_evidence = StructuredEvidence(event_policy)',
+                      '            from known_activity import SYSLOG_REPORT_GUIDANCE\n            structured_evidence = StructuredEvidence(event_policy)\n            instructions += SYSLOG_REPORT_GUIDANCE')
+        source = once(source, '                                if (event_policy and event_policy.active and backend_name in MCP_EVENT_TOOLS\n                                        and "compact" in allowed[backend_name].inputSchema.get("properties", {})):',
+                      '                                needs_source_fields = arguments.get("agent_id") in (None, "000")\n                                needs_policy_fields = event_policy is not None and event_policy.active\n                                if (backend_name in MCP_EVENT_TOOLS and (needs_source_fields or needs_policy_fields)\n                                        and "compact" in allowed[backend_name].inputSchema.get("properties", {})):')
+        compile(source,str(path),"exec")
+        files[path] = source
+    return files
+
+
 def stage_final_limit(files):
     analyst = APP/"analyst.py"
     original = analyst.read_text(encoding="utf-8")
@@ -1830,7 +1902,8 @@ def stage_final_limit(files):
                 "Unrecognized token limit configuration")
         files[cfg] = updated
     files = stage_auth_pairs(stage_auth_evidence(stage_llm(stage_telegram_layout(files))))
-    return stage_mcp_event_policy(stage_structured_evidence(stage_card_style(files)))
+    files = stage_mcp_event_policy(stage_structured_evidence(stage_card_style(files)))
+    return stage_syslog_origin(files)
 
 
 def stage():
@@ -1923,6 +1996,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "9677a15d55a3c591a37734b1f7d2ad9b041338191a5386e2c7db64af92193959",
             "0ea577e861e08006b96d83913a63a9b62c665a441d268ffd8c2577c44521adea",
             "1fd4e22be14dfb7e42cb019ea3e38330c0409254bfa03358eea685212a4d98df",
             "cb7236fd9bf5ce45bf24317ee9b30464e8dacf2082fc7a0f31b82afb8bd166e0",

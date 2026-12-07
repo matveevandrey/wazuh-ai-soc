@@ -361,7 +361,9 @@ async def analyze(
             evidence = AuthEvidence()
             from known_activity import StructuredEvidence, STRUCTURED_TOOLS, ALERT_DETAIL, ALERT_DETAIL_DEF
             from known_activity import MCP_EVENT_TOOLS
+            from known_activity import SYSLOG_REPORT_GUIDANCE
             structured_evidence = StructuredEvidence(event_policy)
+            instructions += SYSLOG_REPORT_GUIDANCE
             instructions += ("\nskipped_by_policy — записи MCP, исключённые профилем. "
                              "Агрегаты Wazuh включают их в общий объём.")
             instructions += ("\nВ структурном ответе MCP received — полученные строки, sent — переданные строки. "
@@ -528,7 +530,9 @@ async def analyze(
                                             )
                                         )
 
-                                if (event_policy and event_policy.active and backend_name in MCP_EVENT_TOOLS
+                                needs_source_fields = arguments.get("agent_id") in (None, "000")
+                                needs_policy_fields = event_policy is not None and event_policy.active
+                                if (backend_name in MCP_EVENT_TOOLS and (needs_source_fields or needs_policy_fields)
                                         and "compact" in allowed[backend_name].inputSchema.get("properties", {})):
                                     arguments["compact"] = False
 
