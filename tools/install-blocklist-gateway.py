@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add the deny-list route to the existing Wazuh MCP HTTPS gateway."""
+"""Install the deny-list routes on the existing Wazuh MCP HTTPS gateway."""
 import contextlib
 import fcntl
 import grp
@@ -26,7 +26,7 @@ from starlette.responses import JSONResponse
 from active_response import publish_view, STATE
 
 
-async def blocklist(_request):
+def blocklist_response(compact=False):
     headers = {"Cache-Control": "no-store"}
     try:
         if not STATE.parent.is_dir():
@@ -34,13 +34,34 @@ async def blocklist(_request):
         rows = publish_view(STATE, datetime.now(timezone.utc))
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return JSONResponse({"error": "Blocklist unavailable"}, status_code=503, headers=headers)
-    return JSONResponse(rows, headers=headers)
+
+    if compact:
+        fields = ("ip", "timeout", "agent_id")
+        rows = [{field: row[field] for field in fields} for row in rows]
+    response = JSONResponse(rows, headers=headers)
+    if compact and len(response.body) >= 64512:
+        # RouterOS fetch output=user can silently truncate at this size.
+        return JSONResponse({"error": "Blocklist exceeds RouterOS fetch limit"},
+                            status_code=503, headers=headers)
+    return response
+
+
+async def blocklist(_request):
+    return blocklist_response()
+
+
+async def mikrotik_blocklist(_request):
+    return blocklist_response(compact=True)
 """
 HOOK = """
 
 # SOC blocklist, read-only on the existing HTTPS listener.
 from soc_blocklist import blocklist as soc_blocklist
 app.add_route("/soc/blocklist", soc_blocklist, methods=["GET"])
+"""
+MIKROTIK_HOOK = """\
+from soc_blocklist import mikrotik_blocklist
+app.add_route("/soc/blocklist/mikrotik", mikrotik_blocklist, methods=["GET"])
 """
 
 
@@ -79,10 +100,16 @@ def deploy():
     safe(GATEWAY)
     safe(SOC_MODULE)
     source = GATEWAY.read_text(encoding="utf-8")
-    if HOOK not in source:
-        if "app = Starlette(" not in source or '"/mcp"' not in source or '"/soc/blocklist"' in source:
-            raise ValueError("Unrecognized gateway source or conflicting route")
-        source = source.rstrip() + HOOK
+    hooks = HOOK + MIKROTIK_HOOK
+    if hooks not in source:
+        if '"/soc/blocklist/mikrotik"' in source:
+            raise ValueError("Conflicting MikroTik blocklist route")
+        if HOOK in source:
+            source = source.replace(HOOK, hooks, 1)
+        else:
+            if "app = Starlette(" not in source or '"/mcp"' not in source or '"/soc/blocklist"' in source:
+                raise ValueError("Unrecognized gateway source or conflicting route")
+            source = source.rstrip() + hooks
     compile(source, str(GATEWAY), "exec")
     compile(GATEWAY_SOURCE, "soc_blocklist.py", "exec")
     if not SOC_MODULE.is_file():
@@ -123,7 +150,7 @@ def deploy():
 
     changes = {p: data for p, data in edits.items() if not p.exists() or p.read_bytes() != data}
     if not changes:
-        print("GET /soc/blocklist is already installed (no token required)")
+        print("GET /soc/blocklist and /soc/blocklist/mikrotik are already installed")
         return
     backup = Path(tempfile.mkdtemp(prefix="wazuh-blocklist-gateway-", dir="/root"))
     print(f"Backup: {backup}", flush=True)
@@ -157,7 +184,7 @@ def deploy():
         run("systemctl", "restart", GATEWAY_UNIT)
         run("systemctl", "is-active", "--quiet", GATEWAY_UNIT)
         undo.pop_all()
-    print("GET /soc/blocklist installed (no token required)")
+    print("GET /soc/blocklist and /soc/blocklist/mikrotik installed (no token required)")
 
 
 if __name__ == "__main__":

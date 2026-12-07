@@ -392,28 +392,59 @@ class ReleaseTests(unittest.TestCase):
         nodes = ast.parse(gateway.read_bytes()).body
         embedded = next(ast.literal_eval(node.value) for node in nodes
                         if isinstance(node, ast.Assign) and node.targets[0].id == "GATEWAY_SOURCE")
-        reply = lambda data, status_code=200, **extra: dict(data=data, code=status_code, **extra)
+        class Reply(dict):
+            def __init__(self, data, status_code=200, **extra):
+                super().__init__(data=data, code=status_code, **extra)
+                self.body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state = root/"active.json"
             modules = {
-                "starlette.responses": SimpleNamespace(JSONResponse=reply),
+                "starlette.responses": SimpleNamespace(JSONResponse=Reply),
                 "active_response": SimpleNamespace(publish_view=module["publish_view"], STATE=state),
             }
             handler = {}
             with patch.dict(sys.modules, modules), patch.dict(os.environ, clear=True):
                 exec(embedded, handler)
 
-                def fetch():
+                now = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
+                handler["datetime"] = SimpleNamespace(now=lambda zone: now)
+
+                def fetch(route):
                     with self.assertRaises(StopIteration) as done:
-                        handler["blocklist"](SimpleNamespace(headers={})).send(None)
+                        handler[route](SimpleNamespace(headers={})).send(None)
                     return done.exception.value
 
-                accepted = fetch()
-                self.assertEqual((accepted["code"], accepted["data"]), (200, []))
-                self.assertEqual(accepted["headers"]["Cache-Control"], "no-store")
+                routes = ("blocklist", "mikrotik_blocklist")
+                for route in routes:
+                    accepted = fetch(route)
+                    self.assertEqual((accepted["code"], accepted["data"]), (200, []))
+                    self.assertEqual(accepted["headers"]["Cache-Control"], "no-store")
+
+                example = {
+                    "ip": "8.8.8.8", "agent_id": "008", "agent_name": "host",
+                    "rule_id": "100001", "alert_id": "test-alert", "reason": "Тест",
+                    "alert_ids": ["test-alert"], "created_at": (now - timedelta(seconds=7)).isoformat(),
+                    "duration_seconds": 3600,
+                }
+                expired = dict(example, ip="8.8.4.4", created_at=(now - timedelta(hours=1)).isoformat())
+                state.write_text(json.dumps([example, expired]))
+                compact = {"ip": "8.8.8.8", "timeout": "3593s", "agent_id": "008"}
+                self.assertEqual(fetch("mikrotik_blocklist")["data"], [compact])
+                self.assertEqual(fetch("blocklist")["data"], [{
+                    **compact, "created_at": example["created_at"], "agent_name": "host",
+                    "rule_id": "100001", "alert_id": "test-alert", "reason": "Тест",
+                }])
+
+                large = [dict(example, agent_id="12345678", duration_seconds=86400,
+                              ip=f"123.123.{100 + i // 100}.{100 + i % 100}") for i in range(1000)]
+                state.write_text(json.dumps(large))
+                self.assertEqual(fetch("mikrotik_blocklist")["code"], 503)
+                self.assertEqual(len(fetch("blocklist")["data"]), 1000)
                 state.write_text("invalid")
-                self.assertEqual(fetch()["code"], 503)
+                for route in routes:
+                    self.assertEqual(fetch(route)["code"], 503)
 
     def test_manager_syslog_attribution_and_counts(self):
         from types import SimpleNamespace
