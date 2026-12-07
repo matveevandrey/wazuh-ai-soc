@@ -1,0 +1,32 @@
+{
+  "id": "zabbix-jsrpc",
+  "name": "Zabbix — RPC веб-интерфейса",
+  "description": "Веб-интерфейс Zabbix использует jsrpc.php для штатных RPC-вызовов, в том числе для проверки статуса сервера. Браузерный клиент обращается к URL с параметром output=json-rpc. Если доступен метод RPC, учитывай его вместе с источником, частотой и соседними событиями. Сам URL и HTTP 200 не подтверждают назначение конкретного вызова.",
+  "enabled": true,
+  "action": "context_only",
+  "match": {
+    "rule_ids": [
+      "31533"
+    ],
+    "agent_names": [
+      "zabbix.zim-service.ru"
+    ],
+    "http_methods": [
+      "POST"
+    ],
+    "url_paths": [
+      "/zabbix/jsrpc.php"
+    ],
+    "http_status_codes": [
+      200
+    ],
+    "url_query": {
+      "output": [
+        "json-rpc"
+      ]
+    }
+  },
+  "limits": {
+    "max_rule_level": 10
+  }
+}

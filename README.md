@@ -73,7 +73,9 @@ wazuh-ai-soc policies list
 
 ## Профили известной активности
 
-Оба штатных профиля включены с действием `context_only`. [SOGo ActiveSync](rootfs/etc/wazuh-ai/known-activity/activesync.json) учитывает POST с HTTP 200 к пути ActiveSync независимо от команды. [Zabbix](rootfs/etc/wazuh-ai/known-activity/zabbix-dashboard-refresh.json) учитывает девять операций обновления панели на агенте `zabbix.zim-service.ru`. Для обоих требуется Rule ID 31533 и уровень до 10 включительно.
+Штатные профили включены с действием `context_only`. [SOGo ActiveSync](rootfs/etc/wazuh-ai/known-activity/activesync.json) учитывает POST с HTTP 200 к пути ActiveSync независимо от команды. [Zabbix](rootfs/etc/wazuh-ai/known-activity/zabbix-dashboard-refresh.json) учитывает девять операций обновления панели на агенте `zabbix.zim-service.ru`. [Zabbix JS RPC](rootfs/etc/wazuh-ai/known-activity/zabbix-jsrpc.json) добавляет контекст для POST к `/zabbix/jsrpc.php?output=json-rpc` с HTTP 200 на том же агенте. Для всех трёх профилей требуется Rule ID 31533 и уровень до 10 включительно.
+
+Для отдельной установки профиля JS RPC на действующем SOC выполните `bash tools/apply-context-profiles.sh --jsrpc-only`. Скрипт проверит профиль и покажет число совпадений среди алертов 31533 на агенте Zabbix за последние 24 часа.
 
 При действии `skip_ai` SOC проверяет отдельные события из `get_wazuh_alerts` и `search_security_events` перед отправкой моделям. При запросе полного события MCP передаёт поля, нужные для сопоставления профиля. При отсутствующих полях или неполной проверке лимита частоты событие сохраняется для анализа. В `MCP coverage` поле `skipped_by_policy` показывает число исключённых записей в ответе. Общие сводки Wazuh учитывают полный объём событий.
 

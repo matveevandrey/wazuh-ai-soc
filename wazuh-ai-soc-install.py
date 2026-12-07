@@ -31,7 +31,8 @@ def payload():
     files.extend(CONF / "prompts" / (n + ".txt") for n in
                  ("system", *TIMED[:4], "briefing-nps", "briefing-groups"))
     files.extend(CONF / "known-activity" / n for n in
-                 ("activesync.json", "zabbix-dashboard-refresh.json", "README.md", "examples.json.example", "template.json.example"))
+                 ("activesync.json", "zabbix-dashboard-refresh.json", "zabbix-jsrpc.json",
+                  "README.md", "examples.json.example", "template.json.example"))
     files.extend(UNITS / ("wazuh-ai-" + n + ".service") for n in MODES)
     files.extend(UNITS / ("wazuh-ai-" + n + ".timer") for n in TIMED)
     result = {p: (TREE / p.relative_to("/")).read_bytes() for p in files}

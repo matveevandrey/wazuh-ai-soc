@@ -1,14 +1,20 @@
 #!/bin/bash
-# Apply the two shipped profiles to an existing SOC and audit their coverage.
+# Apply the selected profiles to an existing SOC and audit their coverage.
 set -euo pipefail
 umask 077
 [[ $(id -u) == 0 ]] || { echo "Run as root" >&2; exit 1; }
+case "${1:-}" in
+    "") selection=default ;;
+    --jsrpc-only) selection=zabbix-jsrpc ;;
+    *) echo "Usage: $0 [--jsrpc-only]" >&2; exit 2 ;;
+esac
+[[ $# -le 1 ]] || { echo "Usage: $0 [--jsrpc-only]" >&2; exit 2; }
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 python=/opt/wazuh-mcp/venv/bin/python
 cli=/opt/wazuh-scripts/wazuh-ai-soc
 [[ $("$cli" version) == "Wazuh AI SOC 1.4.0" ]] || { echo "Expected SOC 1.4.0" >&2; exit 1; }
 
-"$python" -B - "$repo/rootfs/etc/wazuh-ai/known-activity" <<'PY'
+"$python" -B - "$repo/rootfs/etc/wazuh-ai/known-activity" "$selection" <<'PY'
 import fcntl
 import grp
 import json
@@ -24,6 +30,8 @@ source = Path(sys.argv[1])
 dest = ka.PROFILES
 cfg = json.loads((ka.CONF / "config.json").read_bytes())
 names = {"activesync.json":"sogo-activesync", "zabbix-dashboard-refresh.json":"zabbix-dashboard-refresh"}
+if sys.argv[2] == "zabbix-jsrpc":
+    names = {"zabbix-jsrpc.json":"zabbix-jsrpc"}
 with (Path(cfg["data_directory"]) / "state/soc.lock").open("r+") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     with tempfile.TemporaryDirectory() as tmp:
@@ -69,7 +77,7 @@ with (Path(cfg["data_directory"]) / "state/soc.lock").open("r+") as lock:
                         (dest / name).unlink(missing_ok=True)
                 raise
         else:
-            print("Both profiles already current")
+            print("Selected profiles already current")
 PY
 
 "$cli" policies validate
@@ -78,14 +86,20 @@ systemd-run --quiet --wait --pipe --collect \
     -p User=wazuh-ai -p Group=wazuh-ai -p SupplementaryGroups=wazuh-mcp-runtime \
     -p WorkingDirectory=/opt/wazuh-ai -p ProtectSystem=strict -p NoNewPrivileges=true \
     -p LoadCredential=credentials.json:/etc/wazuh-ai/credentials.json \
-    "$python" -u -B - <<'PY'
+    "$python" -u -B - "$selection" <<'PY'
+import sys
 from collections import Counter
 from datetime import timedelta
 import soc
 import known_activity as ka
 
 loaded = ka.profiles()
-ps = {k:loaded[k] for k in ("sogo-activesync", "zabbix-dashboard-refresh")}
+keys = ("sogo-activesync", "zabbix-dashboard-refresh")
+filters = [{"term":{"rule.id":"31533"}}]
+if sys.argv[1] == "zabbix-jsrpc":
+    keys = ("zabbix-jsrpc",)
+    filters.append({"terms":{"agent.name":loaded[keys[0]]["match"]["agent_names"]}})
+ps = {k:loaded[k] for k in keys}
 special = set(map(str,soc.CFG["special_rule_ids"])) | {"40112"}
 end = soc.utcnow()
 start = end - timedelta(hours=24)
@@ -97,13 +111,19 @@ with soc.index_client() as client:
         right = min(end, left + timedelta(minutes=15))
         window = ka.Window(soc, client, left, right, ps, {})
         docs = ka.documents(client, soc.ALERT_INDEX, [
-            soc.time_filter(left, right), {"term":{"rule.id":"31533"}}])
+            soc.time_filter(left, right), *filters])
         for uid, event in docs.items():
             matches = tuple(k for k,p in ps.items() if ka.matches(p, event, special)
                             and window.within_limit(p, uid, ka.instant(event["timestamp"])))
             counts[matches] += 1
         left = right
 total = sum(counts.values())
+if sys.argv[1] == "zabbix-jsrpc":
+    print("Агент Zabbix:", ", ".join(ps["zabbix-jsrpc"]["match"]["agent_names"]))
+    print("Алертов Rule 31533 на агенте:", total)
+    print("Совпало с zabbix-jsrpc (context_only):", total-counts[()])
+    print("Вне профиля:", counts[()])
+    sys.exit(0)
 print("Всего алертов:", total)
 for k in ps:
     print(k, "(context_only):", sum(n for group,n in counts.items() if k in group))
