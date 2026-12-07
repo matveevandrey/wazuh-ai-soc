@@ -771,6 +771,8 @@ def investigate(mode, context):
         )
     if cards:
         analysis["technical_report"] += "\n\n" + cards
+    from active_response import review
+    review(sys.modules[__name__], mode, context, analysis, usage)
     return save_report(mode, analysis, context, usage)
 
 

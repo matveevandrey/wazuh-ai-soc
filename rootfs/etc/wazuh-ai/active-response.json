@@ -1,0 +1,27 @@
+{
+  "enabled": false,
+  "allowed_timeouts": [
+    "30m",
+    "1h",
+    "4h"
+  ],
+  "allowlist": [
+    {
+      "address": "10.0.0.0/8",
+      "reason": "Частная сеть"
+    },
+    {
+      "address": "172.16.0.0/12",
+      "reason": "Частная сеть"
+    },
+    {
+      "address": "192.168.0.0/16",
+      "reason": "Частная сеть"
+    }
+  ],
+  "trusted_sources": {},
+  "max_new_per_patrol": 3,
+  "max_active": 100,
+  "max_alert_age_minutes": 60,
+  "max_initial_timeout": "1h"
+}

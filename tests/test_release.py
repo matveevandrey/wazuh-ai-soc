@@ -1,6 +1,6 @@
 """Offline packaging checks. Set WAZUH_SOC_SOURCE_132 to exercise a real source archive."""
 import contextlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -342,6 +342,82 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(result["count"],2)
         self.assertEqual(result["policy_event_counts"],{"context_only":1,"unmatched":1})
         self.assertIn("cryptopto",result["known_activity"])
+
+    def test_active_response_expiry_and_deduplication(self):
+        module = runpy.run_path(str(INSTALL["TREE"]/"opt/wazuh-ai/active_response.py"))
+        cfg, timeouts, networks = module["load_config"](INSTALL["TREE"]/"etc/wazuh-ai/active-response.json")
+        self.assertFalse(cfg["enabled"])
+        for bad in ("10.1.1.1","172.16.0.5","192.168.3.4","0.0.0.0","0.0.0.0/0","8.8.8.8/32",
+                    "224.1.1.1","100.64.10.1","127.0.0.1"):
+            self.assertIsNone(module["public_ipv4"](bad))
+        now = module["utc"]("2026-12-07T12:00:00Z")
+        apply = module["apply_proposals"]
+        ip = "8.8.8.8"
+        evidence = {ip: {f"event{i}": {"alert_id":f"event{i}", "timestamp":f"2026-12-07T11:59:0{i}Z",
+                                      "rule_id":"101", "agent_id":"008","agent_name":"test"}
+                         for i in (0,1,2,3)}}
+        proposal = {"ip":ip,"timeout":"30m","alert_ids":["event0","event1"],"reason":"Тест"}
+        self.assertEqual(apply([dict(proposal,timeout="4h")],evidence,timeouts,cfg,[],now,str)[2],0)
+        self.assertEqual(apply([dict(proposal,alert_ids=["event0","invented"])],
+                               evidence,timeouts,cfg,[],now,str)[2],0)
+        entries, results, added = apply([proposal],evidence,timeouts,cfg,[],now,str)
+        self.assertEqual((added,results[0]["status"]),(1,"published"))
+        second, results, added = apply([dict(proposal,timeout="1h")],evidence,timeouts,cfg,entries,now,str)
+        self.assertEqual(second, entries)
+        self.assertEqual((added,results[0]["status"]),(0,"already_active"))
+        _,_,added = apply([dict(proposal,alert_ids=["event2","event3"])],evidence,timeouts,cfg,entries,
+                          now + timedelta(minutes=31),str)
+        self.assertEqual(added,0)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)/"active.json"
+            state.write_text(json.dumps(entries))
+            self.assertEqual(module["publish_view"](state,now+timedelta(minutes=11))[0]["timeout"],"1140s")
+            self.assertFalse(module["publish_view"](state,now+timedelta(minutes=30)))
+            analysis = {"summary": "Вывод", "technical_report": "Доказательства", "structured": True}
+            usage = {}
+            context = {"start": "2026-12-07T00:00:00Z", "end": "2026-12-08T00:00:00Z"}
+            module["period_summary"](context, analysis, usage, state)
+            self.assertEqual(usage["active_response"], {"published": 1, "unique_ips": 1})
+            self.assertIn("Публикаций в списке SOC за период — 1", analysis["summary"])
+            self.assertTrue(analysis["technical_report"].startswith("## Активная реакция"))
+            context["end"] = "2026-12-07T12:00:00Z"
+            module["period_summary"](context, analysis, usage, state)
+            self.assertEqual(usage["active_response"]["published"], 0)
+
+    def test_gateway_blocklist_authorization_and_invalid_state(self):
+        import ast
+        from types import SimpleNamespace
+        module = runpy.run_path(str(INSTALL["TREE"]/"opt/wazuh-ai/active_response.py"))
+        gateway = REPO/"tools/install-blocklist-gateway.py"
+        nodes = ast.parse(gateway.read_bytes()).body
+        embedded = next(ast.literal_eval(node.value) for node in nodes
+                        if isinstance(node, ast.Assign) and node.targets[0].id == "GATEWAY_SOURCE")
+        reply = lambda data, status_code=200, **extra: dict(data=data, code=status_code, **extra)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/"blocklist-token").write_text("test-only-token")
+            state = root/"active.json"
+            modules = {
+                "starlette.responses": SimpleNamespace(JSONResponse=reply),
+                "active_response": SimpleNamespace(publish_view=module["publish_view"], STATE=state),
+            }
+            handler = {}
+            with patch.dict(sys.modules, modules), patch.dict(os.environ, CREDENTIALS_DIRECTORY=tmp):
+                exec(embedded, handler)
+
+                def fetch(header):
+                    request = SimpleNamespace(headers={"authorization": header})
+                    with self.assertRaises(StopIteration) as done:
+                        handler["blocklist"](request).send(None)
+                    return done.exception.value
+
+                self.assertEqual(fetch("")["code"], 401)
+                self.assertEqual(fetch("Bearer wrong")["code"], 401)
+                accepted = fetch("Bearer test-only-token")
+                self.assertEqual((accepted["code"], accepted["data"]), (200, []))
+                self.assertEqual(accepted["headers"]["Cache-Control"], "no-store")
+                state.write_text("invalid")
+                self.assertEqual(fetch("Bearer test-only-token")["code"], 503)
 
     def test_manager_syslog_attribution_and_counts(self):
         from types import SimpleNamespace
