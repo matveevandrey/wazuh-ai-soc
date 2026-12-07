@@ -17,13 +17,14 @@ DATA = Path("/mnt/data/wazuh-ai-blocklist")
 UNIT_DIR = Path("/etc/systemd/system")
 GATEWAY_UNIT = "wazuh-mcp-gateway.service"
 PATROL_UNIT = "wazuh-ai-patrol.service"
+MAINTENANCE_UNIT = "wazuh-ai-maintenance.service"
 GROUP = "wazuh-ai-blocklist"
 GATEWAY_SOURCE = """\
 from datetime import datetime, timezone
 
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
-from active_response import publish_view, STATE
+from active_response import ROUTEROS_FETCH_BYTES, STATE, compact_json, publish_view
 
 
 def blocklist_response(compact=False):
@@ -35,15 +36,13 @@ def blocklist_response(compact=False):
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return JSONResponse({"error": "Blocklist unavailable"}, status_code=503, headers=headers)
 
-    if compact:
-        fields = ("ip", "timeout", "agent_id")
-        rows = [{field: row[field] for field in fields} for row in rows]
-    response = JSONResponse(rows, headers=headers)
-    if compact and len(response.body) >= 64512:
-        # RouterOS fetch output=user can silently truncate at this size.
+    if not compact:
+        return JSONResponse(rows, headers=headers)
+    body = compact_json(rows)
+    if len(body) >= ROUTEROS_FETCH_BYTES:
         return JSONResponse({"error": "Blocklist exceeds RouterOS fetch limit"},
                             status_code=503, headers=headers)
-    return response
+    return Response(body, media_type="application/json", headers=headers)
 
 
 async def blocklist(_request):
@@ -114,7 +113,10 @@ def deploy():
     compile(GATEWAY_SOURCE, "soc_blocklist.py", "exec")
     if not SOC_MODULE.is_file():
         raise ValueError("Run the SOC update before installing the gateway route")
-    compile(SOC_MODULE.read_bytes(), str(SOC_MODULE), "exec")
+    runtime = SOC_MODULE.read_bytes()
+    runtime_code = compile(runtime, str(SOC_MODULE), "exec")
+    if not {"compact_json", "ROUTEROS_FETCH_BYTES"}.issubset(runtime_code.co_names):
+        raise ValueError("Update SOC before installing this gateway version")
     run("systemctl", "is-active", "--quiet", GATEWAY_UNIT)
     user = pwd.getpwnam("wazuh-ai")
     try:
@@ -124,15 +126,16 @@ def deploy():
         group = grp.getgrnam(GROUP)
 
     gateway_dropin = UNIT_DIR / (GATEWAY_UNIT + ".d") / "60-soc-blocklist.conf"
-    patrol_dropin = UNIT_DIR / (PATROL_UNIT + ".d") / "60-soc-blocklist.conf"
+    writer_units = (PATROL_UNIT, MAINTENANCE_UNIT)
+    writable = f"[Service]\nReadWritePaths={DATA}\n".encode()
     edits = {
         GATEWAY.parent / "soc_blocklist.py": GATEWAY_SOURCE.encode(),
-        GATEWAY.parent / "active_response.py": SOC_MODULE.read_bytes(),
+        GATEWAY.parent / "active_response.py": runtime,
         gateway_dropin: (
             f"[Service]\nSupplementaryGroups={GROUP}\n"
             f"ReadOnlyPaths={DATA}\n"
         ).encode(),
-        patrol_dropin: f"[Service]\nReadWritePaths={DATA}\n".encode(),
+        **{UNIT_DIR / (unit + ".d") / "60-soc-blocklist.conf": writable for unit in writer_units},
         GATEWAY: source.encode(),
     }
     for path in edits:
@@ -178,7 +181,7 @@ def deploy():
                 old.write_bytes(path.read_bytes())
             undo.callback(rollback, path, old, mode, uid, gid)
             atomic(path, data, mode, uid, gid)
-        run("systemd-analyze", "verify", GATEWAY_UNIT, PATROL_UNIT)
+        run("systemd-analyze", "verify", GATEWAY_UNIT, *writer_units)
         run("systemctl", "daemon-reload")
         restart_started = True
         run("systemctl", "restart", GATEWAY_UNIT)

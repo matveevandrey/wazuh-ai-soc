@@ -19,9 +19,5 @@
       "reason": "Частная сеть"
     }
   ],
-  "trusted_sources": {},
-  "max_new_per_patrol": 3,
-  "max_active": 100,
-  "max_alert_age_minutes": 60,
-  "max_initial_timeout": "1h"
+  "trusted_sources": {}
 }

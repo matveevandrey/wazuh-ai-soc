@@ -10,7 +10,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 STATE = Path("/mnt/data/wazuh-ai-blocklist/active.json")
-TIME = re.compile(r"([1-9]\d{0,4})([smh])", re.ASCII)
+TIME = re.compile(r"([1-9]\d{0,7})([smhd])", re.ASCII)
+ROUTEROS_TIMEOUT_SECONDS = 21_474_836
+ROUTEROS_FETCH_BYTES = 64_512
+COMPACT_FIELDS = ("ip", "timeout", "agent_id")
+DECISION_BATCH_SIZE = 20
+HISTORY_RETENTION = timedelta(days=15)
 
 
 def public_ipv4(value):
@@ -28,16 +33,16 @@ def load_config(path):
     if type(cfg["enabled"]) is not bool:
         raise ValueError("Invalid active-response enabled flag")
     timeouts = {}
+    if not isinstance(cfg["allowed_timeouts"], list) or not cfg["allowed_timeouts"]:
+        raise ValueError("Set allowed_timeouts")
     for value in cfg["allowed_timeouts"]:
-        match = TIME.fullmatch(value)
+        match = TIME.fullmatch(value) if isinstance(value, str) else None
         if not match:
             raise ValueError("Invalid timeout")
-        secs = int(match[1]) * {"s": 1, "m": 60, "h": 3600}[match[2]]
-        if secs > 86400:
-            raise ValueError("Timeout exceeds 24 hours")
+        secs = int(match[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[match[2]]
+        if secs > ROUTEROS_TIMEOUT_SECONDS:
+            raise ValueError("Timeout exceeds RouterOS address-list limit")
         timeouts[value] = secs
-    if not timeouts or cfg["max_initial_timeout"] not in timeouts:
-        raise ValueError("Set allowed_timeouts and max_initial_timeout")
     if cfg["enabled"] and not cfg["trusted_sources"]:
         raise ValueError("Active response requires trusted_sources")
     networks = []
@@ -51,9 +56,6 @@ def load_config(path):
             raise ValueError("trusted_sources maps Wazuh agent IDs to rule IDs")
         if not all(isinstance(rule, str) and re.fullmatch(r"[0-9]+", rule) for rule in rules):
             raise ValueError("Invalid trusted rule ID")
-    for field, cap in (("max_new_per_patrol", 20), ("max_active", 1000), ("max_alert_age_minutes", 120)):
-        if type(cfg[field]) is not int or not 1 <= cfg[field] <= cap:
-            raise ValueError(f"Invalid {field}")
     return cfg, timeouts, networks
 
 
@@ -66,7 +68,7 @@ def utc(value):
 
 def expires(row):
     seconds = row["duration_seconds"]
-    if type(seconds) is not int or not 1 <= seconds <= 86400:
+    if type(seconds) is not int or not 1 <= seconds <= ROUTEROS_TIMEOUT_SECONDS:
         raise ValueError("Invalid stored duration")
     return utc(row["created_at"]) + timedelta(seconds=seconds)
 
@@ -85,8 +87,12 @@ def load_state(path):
 
 
 def publish_view(path, now):
+    return live_view(load_state(path), now)
+
+
+def live_view(entries, now):
     result = []
-    for row in load_state(path):
+    for row in entries:
         remaining = math.floor((expires(row) - now).total_seconds())
         if remaining > 0:
             exposed = {key: row[key] for key in
@@ -95,7 +101,14 @@ def publish_view(path, now):
     return result
 
 
+def compact_json(rows):
+    compact = [{key: row[key] for key in COMPACT_FIELDS} for row in rows]
+    return json.dumps(compact, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
 def write_state(path, entries):
+    if len(compact_json(live_view(entries, datetime.now(timezone.utc)))) >= ROUTEROS_FETCH_BYTES:
+        raise ValueError("Blocklist exceeds RouterOS fetch limit")
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
         staging = Path(temp.name)
         try:
@@ -108,9 +121,23 @@ def write_state(path, entries):
             staging.unlink(missing_ok=True)
 
 
+def retained_entries(entries, now):
+    cutoff = now - HISTORY_RETENTION
+    return [row for row in entries if expires(row) > cutoff]
+
+
+def prune_state(path, now):
+    entries = load_state(path)
+    retained = retained_entries(entries, now)
+    removed = len(entries) - len(retained)
+    if removed:
+        write_state(path, retained)
+    return removed
+
+
 def collect(soc, context, cfg, networks, now):
     from known_activity import documents, field, matches, profiles
-    lower = max(utc(context["start"]), now - timedelta(minutes=cfg["max_alert_age_minutes"]))
+    lower = utc(context["start"])
     upper = min(utc(context["end"]), now)
     if lower >= upper:
         return {}
@@ -148,20 +175,21 @@ def collect(soc, context, cfg, networks, now):
             if len({utc(row["timestamp"]) for row in rows.values()}) >= 2}
 
 
-def apply_proposals(proposals, groups, timeouts, cfg, entries, now, clean):
+def apply_proposals(proposals, groups, timeouts, entries, now, clean):
     if not isinstance(proposals, list):
         raise ValueError("Expected an array of reactions")
-    recent = [row for row in entries if expires(row) > now - timedelta(days=1)]
-    history = [row for row in entries if expires(row) > now - timedelta(days=15)]
-    active = {row["ip"] for row in recent if expires(row) > now}
-    seen = {alert for row in recent for alert in row["alert_ids"]}
+    history = retained_entries(entries, now)
+    active = {row["ip"] for row in history if expires(row) > now}
+    seen = {alert for row in history for alert in row["alert_ids"]}
+    compact_bytes = len(compact_json(live_view(history, now)))
     previous = {}
-    for row in recent:
+    for row in history:
         ip = row["ip"]
-        previous[ip] = max(previous.get(ip, expires(row)), expires(row))
+        end = expires(row)
+        previous[ip] = max(previous.get(ip, end), end)
     results = []
     added = 0
-    for proposal in proposals[:20]:
+    for proposal in proposals:
         if not isinstance(proposal, dict) or set(proposal) != {"ip", "timeout", "alert_ids", "reason"}:
             continue
         ip = public_ipv4(proposal["ip"])
@@ -186,41 +214,55 @@ def apply_proposals(proposals, groups, timeouts, cfg, entries, now, clean):
                       alert_id=row["alert_id"], reason=safe_reason)
         if ip in active:
             results.append(dict(result, status="already_active"))
-        elif ip in previous and any(utc(rows[i]["timestamp"]) <= previous[ip] for i in ids):
             continue
-        elif ip not in previous and timeouts[timeout] > timeouts[cfg["max_initial_timeout"]]:
+        if ip in previous and any(utc(rows[i]["timestamp"]) <= previous[ip] for i in ids):
             continue
-        elif set(ids) & seen:
+        if set(ids) & seen:
             continue
-        elif len(active) < cfg["max_active"] and added < cfg["max_new_per_patrol"]:
-            history.append(dict(
-                {k: v for k,v in result.items() if k != "timeout"},
-                created_at=now.isoformat(), duration_seconds=timeouts[timeout], alert_ids=ids
-            ))
-            active.add(ip)
-            seen.update(ids)
-            added += 1
-            results.append(dict(result, status="published"))
+        record = dict(
+            {key: value for key, value in result.items() if key != "timeout"},
+            created_at=now.isoformat(), duration_seconds=timeouts[timeout], alert_ids=ids
+        )
+        # Account for the new object's bytes and the comma if the array is nonempty.
+        next_size = compact_bytes + len(compact_json(live_view([record], now))) - 2 + int(compact_bytes > 2)
+        if next_size >= ROUTEROS_FETCH_BYTES:
+            results.append(dict(result, status="fetch_limit"))
+            continue
+        history.append(record)
+        active.add(ip)
+        seen.update(ids)
+        compact_bytes = next_size
+        added += 1
+        results.append(dict(result, status="published"))
     return history, results, added
 
 
 async def request_decisions(soc, prompt, groups, timeouts):
     from openai import AsyncOpenAI
     candidates = []
-    for ip, rows in sorted(groups.items(), key=lambda entry: (-len(entry[1]), entry[0]))[:20]:
-        candidates.append(dict(ip=ip, evidence=sorted(rows.values(), key=lambda row:utc(row["timestamp"]),
-                                                    reverse=True)[:5]))
+    for ip, rows in sorted(groups.items(), key=lambda entry: (-len(entry[1]), entry[0])):
+        evidence = sorted(rows.values(), key=lambda row: utc(row["timestamp"]), reverse=True)[:5]
+        candidates.append({"ip": ip, "evidence": evidence})
+    proposals = []
     async with AsyncOpenAI(api_key=soc.CREDS["openai_api_key"],
                            timeout=soc.CFG["api_timeout_seconds"], max_retries=0) as client:
-        response = await client.responses.create(
-            model=soc.CREDS["model"], instructions=prompt, store=False,
-            input=json.dumps({"allowed_timeouts": list(timeouts), "candidates": candidates}, ensure_ascii=False),
-            max_output_tokens=2000,
-        )
-    if response.status != "completed":
-        raise ValueError("Incomplete active-response result")
+        for offset in range(0, len(candidates), DECISION_BATCH_SIZE):
+            batch = candidates[offset:offset + DECISION_BATCH_SIZE]
+            response = await client.responses.create(
+                model=soc.CREDS["model"], instructions=prompt, store=False,
+                input=json.dumps({"allowed_timeouts": list(timeouts), "candidates": batch}, ensure_ascii=False),
+                max_output_tokens=soc.CFG.get("final_max_output_tokens", 16000),
+            )
+            if response.status != "completed":
+                raise ValueError("Incomplete active-response result")
+            decisions = json.loads(response.output_text)
+            if not isinstance(decisions, list):
+                raise ValueError("Expected an array of reactions")
+            batch_ips = {item["ip"] for item in batch}
+            proposals.extend(item for item in decisions if isinstance(item, dict)
+                             and public_ipv4(item.get("ip")) in batch_ips)
     exposed = {item["ip"]: {row["alert_id"]: row for row in item["evidence"]} for item in candidates}
-    return json.loads(response.output_text), exposed
+    return proposals, exposed
 
 
 def attach_section(analysis, details, published, period=False):
@@ -268,16 +310,20 @@ def review(soc, mode, context, analysis, usage):
         prompt = (soc.CONF / "prompts/active-response.txt").read_text(encoding="utf-8")
         proposals, exposed = asyncio.run(request_decisions(soc, prompt, groups, timeouts))
         now = datetime.now(timezone.utc)
-        rows, results, added = apply_proposals(proposals, exposed, timeouts, cfg, load_state(STATE),
+        rows, results, added = apply_proposals(proposals, exposed, timeouts, load_state(STATE),
                                                now, soc.clean_report)
         if added:
             write_state(STATE, rows)
-        usage["active_response"] = {"published": added, "decisions": results}
-        soc.LOG.info("Active response: eligible_ips=%d published=%d", len(groups), added)
+        at_capacity = sum(row["status"] == "fetch_limit" for row in results)
+        usage["active_response"] = {"published": added, "fetch_limit": at_capacity, "decisions": results}
+        soc.LOG.info("Active response: eligible_ips=%d published=%d fetch_limit=%d",
+                     len(groups), added, at_capacity)
         lines = []
         for row in results:
             if row["status"] == "published":
                 status = "Опубликован в списке на " + row["timeout"]
+            elif row["status"] == "fetch_limit":
+                status = "Пропущен из-за лимита размера RouterOS Fetch"
             else:
                 status = "Уже в списке, срок сохранён"
             lines.append(f"- {row['ip']} · {status}. Wazuh {row['agent_name']} "

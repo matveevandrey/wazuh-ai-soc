@@ -1109,6 +1109,12 @@ def maintenance():
         "Maintenance removed=%d",
         removed
     )
+    from active_response import STATE as BLOCKLIST_STATE, prune_state
+    try:
+        removed = prune_state(BLOCKLIST_STATE, utcnow())
+        LOG.info("Active response maintenance removed=%d", removed)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        LOG.warning("Active response maintenance unavailable (%s)", type(error).__name__)
 
 def check_all():
 

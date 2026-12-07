@@ -357,20 +357,28 @@ class ReleaseTests(unittest.TestCase):
                                       "rule_id":"101", "agent_id":"008","agent_name":"test"}
                          for i in (0,1,2,3)}}
         proposal = {"ip":ip,"timeout":"30m","alert_ids":["event0","event1"],"reason":"Тест"}
-        self.assertEqual(apply([dict(proposal,timeout="4h")],evidence,timeouts,cfg,[],now,str)[2],0)
+        self.assertEqual(apply([dict(proposal,timeout="4h")],evidence,timeouts,[],now,str)[2],1)
         self.assertEqual(apply([dict(proposal,alert_ids=["event0","invented"])],
-                               evidence,timeouts,cfg,[],now,str)[2],0)
-        entries, results, added = apply([proposal],evidence,timeouts,cfg,[],now,str)
+                               evidence,timeouts,[],now,str)[2],0)
+        entries, results, added = apply([proposal],evidence,timeouts,[],now,str)
         self.assertEqual((added,results[0]["status"]),(1,"published"))
-        second, results, added = apply([dict(proposal,timeout="1h")],evidence,timeouts,cfg,entries,now,str)
+        second, results, added = apply([dict(proposal,timeout="1h")],evidence,timeouts,entries,now,str)
         self.assertEqual(second, entries)
         self.assertEqual((added,results[0]["status"]),(0,"already_active"))
-        _,_,added = apply([dict(proposal,alert_ids=["event2","event3"])],evidence,timeouts,cfg,entries,
+        _,_,added = apply([dict(proposal,alert_ids=["event2","event3"])],evidence,timeouts,entries,
                           now + timedelta(minutes=31),str)
         self.assertEqual(added,0)
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)/"active.json"
             state.write_text(json.dumps(entries))
+            conf = Path(tmp)/"active-response.json"
+            conf.write_text(json.dumps(dict(cfg, allowed_timeouts=["1d", "7d", "30d"])))
+            _, long_timeouts, _ = module["load_config"](conf)
+            self.assertEqual(long_timeouts, {"1d": 86400, "7d": 604800, "30d": 2592000})
+            long_entries, _, _ = apply([dict(proposal, timeout="30d")], evidence, long_timeouts, [], now, str)
+            long_state = Path(tmp)/"long.json"
+            long_state.write_text(json.dumps(long_entries))
+            self.assertEqual(module["publish_view"](long_state, now + timedelta(days=1))[0]["timeout"], "2505600s")
             self.assertEqual(module["publish_view"](state,now+timedelta(minutes=11))[0]["timeout"],"1140s")
             self.assertFalse(module["publish_view"](state,now+timedelta(minutes=30)))
             analysis = {"summary": "Вывод", "technical_report": "Доказательства", "structured": True}
@@ -383,6 +391,54 @@ class ReleaseTests(unittest.TestCase):
             context["end"] = "2026-12-07T12:00:00Z"
             module["period_summary"](context, analysis, usage, state)
             self.assertEqual(usage["active_response"]["published"], 0)
+
+    def test_active_response_counts_follow_compact_bytes(self):
+        module = runpy.run_path(str(INSTALL["TREE"]/"opt/wazuh-ai/active_response.py"))
+        now = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
+        groups, proposals = {}, []
+        for index in range(110):
+            ip = f"8.8.8.{index + 100}"
+            alert_ids = [f"{index}-a", f"{index}-b"]
+            groups[ip] = {
+                aid: {
+                    "alert_id": aid, "timestamp": (now - timedelta(seconds=second)).isoformat(),
+                    "agent_id": "008", "agent_name": "agent", "rule_id": "31533",
+                }
+                for second, aid in enumerate(alert_ids, 1)
+            }
+            proposals.append({"ip": ip, "timeout": "30m", "alert_ids": alert_ids, "reason": "Тест"})
+        apply = module["apply_proposals"]
+        args = (proposals, groups, {"30m": 1800})
+        entries, _, added = apply(*args, [], now, str)
+        self.assertEqual(added, 110)
+        compact = module["compact_json"]
+        capacity = len(compact(module["live_view"](entries, now)))
+        with patch.dict(apply.__globals__, ROUTEROS_FETCH_BYTES=capacity):
+            accepted, results, added = apply(*args, entries[:109], now, str)
+        self.assertEqual(added, 0)
+        self.assertEqual(accepted, entries[:109])
+        self.assertEqual(results[-1]["status"], "fetch_limit")
+        self.assertTrue(all(result["status"] == "already_active" for result in results[:-1]))
+
+    def test_active_response_daily_pruning_preserves_recent_and_live_entries(self):
+        module = runpy.run_path(str(INSTALL["TREE"]/"opt/wazuh-ai/active_response.py"))
+        now = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
+        prune = module["prune_state"]
+        row = dict(ip="8.8.8.8", agent_id="008", agent_name="host", rule_id="31168",
+                   alert_ids=["a"], alert_id="a", reason="test", duration_seconds=3600)
+        expired = dict(row, created_at=(now - timedelta(days=15, hours=1)).isoformat())
+        recent = dict(row, created_at=(now - timedelta(days=8)).isoformat())
+        active = dict(row, created_at=(now - timedelta(minutes=10)).isoformat())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"active.json"
+            self.assertEqual(prune(path, now), 0)
+            self.assertFalse(path.exists())
+            path.write_text(json.dumps([expired, recent, active]))
+            with patch.dict(prune.__globals__, write_state=lambda path, rows: path.write_text(json.dumps(rows))):
+                self.assertEqual(prune(path, now), 1)
+                self.assertEqual(prune(path, now), 0)
+            self.assertEqual(module["load_state"](path), [recent, active])
+            self.assertEqual(module["publish_view"](path, now)[0]["timeout"], "3000s")
 
     def test_gateway_blocklist_without_credentials_and_invalid_state(self):
         import ast
@@ -397,12 +453,18 @@ class ReleaseTests(unittest.TestCase):
                 super().__init__(data=data, code=status_code, **extra)
                 self.body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
 
+        def raw_response(body, media_type, **kwargs):
+            return Reply(json.loads(body), **kwargs)
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state = root/"active.json"
             modules = {
-                "starlette.responses": SimpleNamespace(JSONResponse=Reply),
-                "active_response": SimpleNamespace(publish_view=module["publish_view"], STATE=state),
+                "starlette.responses": SimpleNamespace(JSONResponse=Reply, Response=raw_response),
+                "active_response": SimpleNamespace(
+                    publish_view=module["publish_view"], compact_json=module["compact_json"],
+                    ROUTEROS_FETCH_BYTES=module["ROUTEROS_FETCH_BYTES"], STATE=state,
+                ),
             }
             handler = {}
             with patch.dict(sys.modules, modules), patch.dict(os.environ, clear=True):
