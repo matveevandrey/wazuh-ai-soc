@@ -183,8 +183,7 @@ def collect(soc, context, cfg, networks, now):
                     summary=soc.clean_report(field(row, "rule.description") or "")[:160],
                     request_path=soc.clean_report((field(row, "data.url") or "").split("?", 1)[0])[:160]
                 )
-    return {ip: rows for ip, rows in groups.items()
-            if len({utc(row["timestamp"]) for row in rows.values()}) >= 2}
+    return dict(groups)
 
 
 def apply_proposals(proposals, groups, timeouts, entries, now, clean, *,
@@ -211,12 +210,12 @@ def apply_proposals(proposals, groups, timeouts, entries, now, clean, *,
         reason = proposal["reason"]
         if not ip or ip not in groups or not isinstance(timeout, str) or timeout not in timeouts:
             continue
-        if not isinstance(ids, list) or not 2 <= len(ids) <= 5 or not all(isinstance(i, str) for i in ids):
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 5 or not all(isinstance(i, str) for i in ids):
             continue
         if not isinstance(reason, str) or not reason.strip() or len(set(ids)) != len(ids):
             continue
         rows = groups[ip]
-        if not all(i in rows for i in ids) or len({utc(rows[i]["timestamp"]) for i in ids}) < 2:
+        if not all(i in rows for i in ids):
             continue
         row = rows[ids[-1]]
         safe_reason = " ".join(clean(reason).split())[:240]

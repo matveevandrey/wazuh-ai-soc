@@ -408,7 +408,7 @@ class ReleaseTests(unittest.TestCase):
         def documents(client, index, filters):
             agent = filters[1]["term"]["agent.id"]
             return {i: {"id": agent + str(i), "timestamp": (now - timedelta(seconds=i)).isoformat(),
-                        "data.srcip": {"085": "8.8.8.8", "199": "1.1.1.1"}[agent]} for i in (1, 2)}
+                        "data.srcip": {"085": "8.8.8.8", "199": "1.1.1.1"}[agent]} for i in (1,)}
 
         policy = SimpleNamespace(documents=documents, field=dict.get, profiles=dict, matches=lambda *args: False)
         soc = SimpleNamespace(ALERT_INDEX="alerts", index_client=contextlib.nullcontext,
@@ -431,8 +431,12 @@ class ReleaseTests(unittest.TestCase):
         evidence = {ip: {f"event{i}": {"alert_id":f"event{i}", "timestamp":f"2026-12-07T11:59:0{i}Z",
                                       "rule_id":"101", "agent_id":"008","agent_name":"test"}
                          for i in (0,1,2,3)}}
-        proposal = {"ip":ip,"timeout":"30m","alert_ids":["event0","event1"],"reason":"Тест"}
+        proposal = {"ip":ip,"timeout":"30m","alert_ids":["event0"],"reason":"Тест"}
         self.assertEqual(apply([dict(proposal,timeout="4h")],evidence,timeouts,[],now,str)[2],1)
+        self.assertEqual(apply([dict(proposal,alert_ids=[])],evidence,timeouts,[],now,str)[2],0)
+        evidence[ip]["event1"]["timestamp"] = evidence[ip]["event0"]["timestamp"]
+        self.assertEqual(apply([dict(proposal,alert_ids=["event0","event1"])],
+                               evidence,timeouts,[],now,str)[2],1)
         self.assertEqual(apply([dict(proposal,alert_ids=["event0","invented"])],
                                evidence,timeouts,[],now,str)[2],0)
         entries, results, added = apply([proposal],evidence,timeouts,[],now,str)
