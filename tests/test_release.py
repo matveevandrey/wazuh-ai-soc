@@ -790,12 +790,13 @@ class ReleaseTests(unittest.TestCase):
                     rendered = rich.render_markdown(mode,sample)
                     self.assertIn("# "+("🔎 Повторные ошибки входа" if mode == "patrol" else heading)+"\n",rendered)
                     self.assertIn("🟠 ВЫСОКИЙ",rendered)
-                    self.assertIn("⚪ НЕ УСТАНОВЛЕНА",rendered)
+                    status = "Охват проверки" if mode == "vulnerability" else "⚪ НЕ УСТАНОВЛЕНА"
+                    self.assertIn(status, rendered)
                     self.assertIn(scale,rendered)
                     sender = Mock(return_value={"message_id":123})
                     rich.deliver(mode,sample,{"telegram_rich_enabled":False},1,sender,Mock())
                     card = sender.call_args_list[0].args[1]["text"]
-                    for label in (heading,scale,"⚪ НЕ УСТАНОВЛЕНА","🟠 ВЫСОКИЙ"):
+                    for label in (heading,scale,status,"🟠 ВЫСОКИЙ"):
                         self.assertIn(label,card)
                     self.assertIn(scale,sender.call_args_list[-1].args[1]["text"])
 
@@ -814,6 +815,12 @@ class ReleaseTests(unittest.TestCase):
                     self.assertIn("17 ошибок входа", front)
                     self.assertNotIn("<table", front)
                     self.assertIn("Хронология", details)
+                elif mode == "vulnerability":
+                    self.assertIn("Охват проверки", front)
+                    self.assertIn("Приоритеты", front)
+                    self.assertIn("mail.example.invalid", front)
+                    self.assertNotIn("Компрометация", front)
+                    self.assertNotIn("<table", front)
                 else:
                     self.assertIn("<table bordered striped compact>", front)
                 self.assertNotIn("Рекомендации", front)

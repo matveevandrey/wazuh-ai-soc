@@ -301,6 +301,30 @@ def _patrol_summary(summary, technical):
     return title, '\n\n'.join(visible), technical
 
 
+def _vulnerability_summary(summary, technical):
+    visible, extra = [], []
+    got_conclusion = False
+    details_started = False
+    for block in re.split(r'\n\s*\n', summary.strip()):
+        if not block:
+            continue
+        if block.startswith('**ТЕСТОВОЕ СООБЩЕНИЕ'):
+            visible.append(block)
+        elif not details_started and block.startswith(('Приоритетное направление:', '**Приоритетное направление:**')):
+            visible.append(block.splitlines()[0])
+            extra.extend(block.splitlines()[1:])
+        elif not details_started and not got_conclusion and not block.startswith(('#', '|', '-')):
+            visible.append(block.splitlines()[0])
+            extra.extend(block.splitlines()[1:])
+            got_conclusion = True
+        else:
+            extra.append(block)
+            details_started = True
+    if extra:
+        technical = '\n\n'.join(filter(None, (technical, '## Дополнительные данные\n\n' + '\n\n'.join(extra))))
+    return '\n\n'.join(visible), technical
+
+
 def render_markdown(mode, analysis, cfg=None, now=None):
     cfg=cfg or {}
     max_total=max(8000,min(30000,int(cfg.get('telegram_rich_max_chars',30000))))
@@ -316,6 +340,11 @@ def render_markdown(mode, analysis, cfg=None, now=None):
           f'**Компрометация:** **{compromise[0]} {compromise[1]}**\n\n'
           f'*Время отчёта: {now:%d.%m.%Y %H:%M:%S} МСК*\n\n---\n\n'
           '## Заключение\n\n')
+    if mode == 'vulnerability':
+        coverage = clean_markdown(analysis.get('vulnerability_coverage')) or 'Данные об охвате недоступны.'
+        head = (f'*ZIMGUARD | SOC · {now:%d.%m.%Y %H:%M} МСК*\n\n# {LABELS["vulnerability"]}\n\n'
+                f'**Приоритет:** {priority[0]} {priority[1]} · **Уверенность AI:** {confidence[0]} {confidence[1]}\n\n'
+                f'**Охват проверки:** {coverage}\n\n## Приоритеты\n\n')
     if not structured:
         return head+'> Не удалось получить корректное структурированное заключение AI. Требуется ручная проверка.'
     summary=clean_markdown(analysis.get('summary')) or 'Краткое заключение отсутствует.'
@@ -331,6 +360,9 @@ def render_markdown(mode, analysis, cfg=None, now=None):
                 f'**Компрометация:** {compromise[0]} {compromise[1]}\n\n')
         summary = summary or 'Краткое заключение отсутствует.'
         max_visible = min(max_visible, 1200)
+    elif mode == 'vulnerability':
+        summary, technical = _vulnerability_summary(summary, technical)
+        max_visible = min(max_visible, 1200)
     p=clean_markdown(analysis.get('priority_reason'))
     c=clean_markdown(analysis.get('confidence_reason'))
     reason='\n\n'.join(x for x in ('### Обоснование приоритета\n\n'+p if p else '', '### Обоснование уверенности\n\n'+c if c else '') if x)
@@ -341,7 +373,7 @@ def render_markdown(mode, analysis, cfg=None, now=None):
     visible_budget=max_visible
     for _ in range(12):
         visible = _bounded(summary,visible_budget,60)
-        result = head + _styled_sections(visible if mode == 'patrol' else _conclusion(_summary_layout(visible)))
+        result = head + _styled_sections(visible if mode in {'patrol', 'vulnerability'} else _conclusion(_summary_layout(visible)))
         if utf16_length(result)<=min(max_total-200,max_visible+utf16_length(head)+1500): break
         visible_budget=max(100,visible_budget*2//3)
     if utf16_length(result)>max_total-200:
@@ -419,6 +451,10 @@ def deliver(mode, analysis, cfg, chat_id, request, log, now=None):
         safe["technical_report"] = actions + "\n\n" + safe["technical_report"]
     if mode == 'patrol' and safe.get('structured'):
         _, safe["summary"], safe["technical_report"] = _patrol_summary(safe["summary"], safe["technical_report"])
+    if mode == 'vulnerability':
+        safe.setdefault("vulnerability_coverage", "Данные об охвате недоступны.")
+        safe["vulnerability_coverage"] = remove_links(safe["vulnerability_coverage"])
+        safe["summary"], safe["technical_report"] = _vulnerability_summary(safe["summary"], safe["technical_report"])
     limit = max(500, min(1800, int(cfg.get('telegram_max_chars', 1800))))
     text = telegram_summary_text(safe, min(950, int(cfg.get('telegram_summary_chars', 950))))
     parts = _safe_fallback_messages(text, LABELS[mode], limit)
@@ -427,9 +463,11 @@ def deliver(mode, analysis, cfg, chat_id, request, log, now=None):
         priority = '<b>' + ' '.join(PRIORITIES.get(safe.get('priority'), PRIORITIES['undetermined'])) + '</b>'
         confidence = '<b>' + ' '.join(CONFIDENCE.get(safe.get('confidence'), CONFIDENCE['undetermined'])) + '</b>'
         compromise = '<b>' + ' '.join(COMPROMISE.get(safe.get('compromise_status'), COMPROMISE['undetermined'])) + '</b>'
+        status = ('<b>Охват проверки:</b> ' + html.escape(safe["vulnerability_coverage"])
+                  if mode == 'vulnerability' else '<b>Компрометация:</b> ' + compromise)
         base = ('<b>ZIMGUARD | SOC</b>\n<b>' + html.escape(LABELS[mode]) + '</b>\n\n'
                 + '<b>Приоритет:</b> ' + priority + '\n<b>Уверенность AI:</b> ' + confidence
-                + '\n<b>Компрометация:</b> ' + compromise + '\n\n')
+                + '\n' + status + '\n\n')
         suffix = '\n\n<i>Резюме сокращено.</i>'
         room = limit - utf16_length(base + suffix)
         escaped, used = [], 0

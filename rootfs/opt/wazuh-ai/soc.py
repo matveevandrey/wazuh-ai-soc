@@ -12,6 +12,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import re
 import httpx
 
 from analyst import analyze, check, clean
@@ -620,6 +621,36 @@ def vulnerability_snapshot(client):
 
     return snapshot
 
+def vulnerability_agent_names(client, ids):
+    """Resolve names by agent ID without relying on the MCP inventory response."""
+    names = {}
+    for index in (VULN_INDEX, ALERT_INDEX):
+        pending = sorted(set(ids) - names.keys())
+        for offset in range(0, len(pending), 100):
+            batch = pending[offset:offset + 100]
+            filters = [{"terms": {"agent.id": batch}}, {"exists": {"field": "agent.name"}}]
+            by_name = {"terms": {"field": "agent.name", "size": 2, "exclude": ["", "unknow", "unknown"]}}
+            if index == ALERT_INDEX:
+                filters.append({"range": {"timestamp": {"gte": "now-30d"}}})
+                by_name["terms"]["order"] = {"latest": "desc"}
+                by_name["aggs"] = {"latest": {"max": {"field": "timestamp"}}}
+            try:
+                result = search(client, index, {
+                    "size": 0, "query": {"bool": {"filter": filters}},
+                    "aggs": {"agents": {"terms": {"field": "agent.id", "size": len(batch)},
+                                        "aggs": {"names": by_name}}},
+                })
+            except (RuntimeError, httpx.HTTPError, ValueError) as error:
+                LOG.warning("Vulnerability name lookup index=%s error=%s", index, type(error).__name__)
+                break
+            for bucket in result["aggregations"]["agents"]["buckets"]:
+                found = bucket["names"]["buckets"]
+                if found and (len(found) == 1 or (index == ALERT_INDEX
+                              and found[0]["latest"]["value"] > found[1]["latest"]["value"])):
+                    names[str(bucket["key"])] = found[0]["key"]
+    return names
+
+
 def telegram_request(method, payload=None):
     # Never expose the Telegram token or response body in logs/exceptions.
     url = "https://api.telegram.org/bot" + CREDS["telegram_token"] + "/" + method
@@ -691,6 +722,24 @@ def save_report(mode, analysis, context, usage):
             analysis.update(telegram_skip_reason=DEFERRED, telegram_min_priority=minimum)
     elif mode == "daily":
         append_patrol_digest(analysis, context, REPORTS / "patrol", LOG)
+    elif mode == "vulnerability":
+        analysis["vulnerability_coverage"] = (
+            f"Снимки: {context['previous_total']} → {context['total']} записей. "
+            f"Выборка изменений: +{len(context['added_sample'])}/{context['added_count']}, "
+            f"−{len(context['removed_sample'])}/{context['removed_count']}."
+        )
+        if context["initial_snapshot"]:
+            analysis["vulnerability_coverage"] = (
+                f"Первичный снимок: {context['total']} записей. "
+                f"Выборка: {len(context['added_sample'])} записей."
+            )
+        names = context.get("agent_names", {})
+        for field in ("summary", "technical_report"):
+            analysis[field] = re.sub(
+                r"\bunknow(?:n)?(?=\s+\(агент\s+id\s+([0-9]+)\))",
+                lambda match: clean_report(names.get(match[1], match[0])),
+                analysis[field], flags=re.I,
+            )
     report = analysis["technical_report"]
 
     text = (
@@ -1057,6 +1106,14 @@ def run_vulnerability(client):
         return
 
     if added:
+        agents = {item["agent_id"] for sample in ("added_sample", "removed_sample") for item in context[sample]}
+        try:
+            names = vulnerability_agent_names(client, agents)
+        except (RuntimeError, httpx.HTTPError, KeyError, TypeError, ValueError) as error:
+            LOG.warning("Vulnerability agent names unavailable (%s)", type(error).__name__)
+            names = {}
+        context = {"agent_names": names, **context}
+        LOG.info("Vulnerability agent names resolved=%d total=%d", len(names), len(agents))
 
         path, report = investigate(
             "vulnerability",

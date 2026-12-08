@@ -110,12 +110,19 @@ def telegram_summary_text(analysis, summary_limit=950):
     confidence = CONFIDENCE.get(analysis.get("confidence"), CONFIDENCE["undetermined"])
     compromise = COMPROMISE.get(analysis.get("compromise_status"), COMPROMISE["undetermined"])
     summary = _truncate_utf16(analysis.get("summary", ""), summary_limit)
+    status = telegram_status_line(analysis, compromise)
     return (
         f"**Приоритет:** **{priority[0]} {priority[1]}**\n"
         f"**Уверенность AI:** **{confidence[0]} {confidence[1]}**\n"
-        f"**Компрометация:** **{compromise[0]} {compromise[1]}**\n\n"
+        f"{status}\n\n"
         f"**ВЫВОД**\n{summary}"
     )
+
+def telegram_status_line(analysis, compromise):
+    if "vulnerability_coverage" in analysis:
+        return f"**Охват проверки:** {analysis['vulnerability_coverage']}"
+    return f"**Компрометация:** **{compromise[0]} {compromise[1]}**"
+
 
 def telegram_technical_preamble(analysis):
     priority = PRIORITIES.get(analysis.get("priority"), PRIORITIES["undetermined"])
@@ -124,7 +131,7 @@ def telegram_technical_preamble(analysis):
     return (
         f"**Приоритет:** **{priority[0]} {priority[1]}**\n"
         f"**Уверенность AI:** **{confidence[0]} {confidence[1]}**\n"
-        f"**Компрометация:** **{compromise[0]} {compromise[1]}**\n\n"
+        f"{telegram_status_line(analysis, compromise)}\n\n"
         f"**Основание приоритета:** {analysis.get('priority_reason') or 'Не указано'}\n\n"
         f"**Основание уверенности:** {analysis.get('confidence_reason') or 'Не указано'}\n\n"
         + analysis.get("technical_report", "")

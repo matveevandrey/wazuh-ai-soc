@@ -47,7 +47,13 @@ def demo(mode):
                            '\n\nПериод: 10:00–10:30 МСК.')
         base['technical_report'] += '\n\n## Рекомендации\n\n1. Проверить отображение таблицы.'
     if mode == 'vulnerability':
-        base.update(priority='high', compromise_status='not_applicable')
+        base.update(priority='high', compromise_status='not_applicable',
+                    vulnerability_coverage='Снимки: 200 → 220 записей. Выборка изменений: +30/35, −10/15.')
+        base['summary'] = ('**ТЕСТОВОЕ СООБЩЕНИЕ — демонстрационные данные.**\n\n'
+                           'Почтовый сервер и ядра Linux требуют проверки.\n\n'
+                           '**Приоритетное направление:** mail.example.invalid (агент id 008) — критические находки в пакетах.\n\n'
+                           '**Приоритетное направление:** ядра Linux — повторяющиеся находки на нескольких узлах.')
+        base['technical_report'] += '\n\n## Рекомендации\n\n1. Проверить отображение таблицы.'
     return base
 
 
