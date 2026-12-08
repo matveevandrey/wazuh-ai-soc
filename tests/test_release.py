@@ -486,6 +486,7 @@ class ReleaseTests(unittest.TestCase):
                                evidence,timeouts,[],now,str)[2],0)
         entries, results, added = apply([proposal],evidence,timeouts,[],now,str)
         self.assertEqual((added,results[0]["status"]),(1,"published"))
+        self.assertEqual(module["utc"](results[0]["expires_at"]), module["expires"](entries[-1]))
         second, results, added = apply([dict(proposal,timeout="1h")],evidence,timeouts,entries,now,str)
         self.assertEqual(second, entries)
         self.assertEqual((added,results[0]["status"]),(0,"already_active"))
@@ -630,7 +631,8 @@ class ReleaseTests(unittest.TestCase):
         from types import SimpleNamespace
 
         modules = {
-            "active_response": SimpleNamespace(),
+            "active_response": SimpleNamespace(
+                utc=lambda value: datetime.fromisoformat(value).astimezone(timezone.utc)),
             "known_activity": SimpleNamespace(documents=lambda *a, **k: {}, profiles=lambda: {}),
             "respond_event": SimpleNamespace(candidate=None, MAX_EVENT_AGE=timedelta(minutes=10)),
         }
@@ -649,22 +651,32 @@ class ReleaseTests(unittest.TestCase):
             path = Path(tmp)
             (path / "active-response.json").touch()
             modules["active_response"].load_config = lambda x: ({"enabled": True}, {}, [])
+            def telegram_request(*args):
+                sent.append(args)
+                return {"message_id": 42}
+
             soc = SimpleNamespace(
                 CONF=path, ALERT_INDEX="alerts", time_filter=lambda *a: {},
+                LOCAL_TZ=timezone(timedelta(hours=3)),
                 CFG={"indexing_delay_minutes": 2, "telegram_enabled": True},
                 CREDS={"telegram_chat": "test"},
                 LOG=SimpleNamespace(info=lambda *a: logs.append(a)),
-                telegram_request=lambda *a: sent.append(a),
+                telegram_request=telegram_request,
             )
             runtime["run"](soc, None, when)
             self.assertIn("llm=false", logs[0][0])
             row = dict(ip="8.8.8.8", timeout="30m", agent_name="host <one>",
-                       agent_id="008", rule_id="31168", alert_id="123.456", reason="a & b")
+                       agent_id="008", rule_id="31168", alert_id="123.456", reason="a & b",
+                       expires_at="2026-12-08T12:30:07+00:00")
             runtime["announce"](soc, [dict(row, status="already_active")])
             self.assertFalse(sent)
             runtime["announce"](soc, [dict(row, status="published")])
             self.assertIn("host &lt;one&gt;", sent[0][1]["text"])
             self.assertIn("a &amp; b", sent[0][1]["text"])
+            self.assertIn("30 мин", sent[0][1]["text"])
+            self.assertIn("08.12 15:30:07 МСК", sent[0][1]["text"])
+            self.assertIn("Запись доступна MikroTik для загрузки.", sent[0][1]["text"])
+            self.assertEqual(logs[-1][-1], 42)
 
     def test_gateway_blocklist_without_credentials_and_invalid_state(self):
         import ast

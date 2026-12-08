@@ -256,7 +256,7 @@ def apply_proposals(proposals, groups, timeouts, entries, now, clean, *,
         seen.update(ids)
         compact_bytes = next_size
         added += 1
-        results.append(dict(result, status="published"))
+        results.append(dict(result, status="published", expires_at=expires(record).isoformat()))
     return history, results, added
 
 

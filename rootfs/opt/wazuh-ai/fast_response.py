@@ -20,20 +20,27 @@ def full_patrol_due(now, previous_slot):
     return slot, slot > previous_slot
 
 
-def notification(rows):
-    lines = ["🛡 <b>ZIMGUARD | Активная реакция</b>",
-             "Опубликовано в списке MikroTik: " + str(len(rows))]
+def notification(rows, local_tz):
+    head = "SOC добавил IP в список блокировки" if len(rows) == 1 else "SOC добавил адреса в список блокировки"
+    lines = [f"🛡 <b>{head}</b>"]
     for row in rows[:5]:
         host = " ".join(str(row["agent_name"]).split())[:100]
         reason = " ".join(str(row["reason"]).split())[:120]
+        timeout = row["timeout"]
+        end = active_response.utc(row["expires_at"]).astimezone(local_tz)
+        unit = {"s": "сек", "m": "мин", "h": "ч", "d": "дн"}[timeout[-1]]
         lines.extend((
             "",
-            f'<code>{escape(row["ip"])}</code> · <b>{escape(row["timeout"])}</b>',
-            f'{escape(host)} · Rule <code>{escape(row["rule_id"])}</code>',
-            escape(reason),
+            f'<code>{escape(row["ip"])}</code> · <b>{timeout[:-1]} {unit}</b>'
+            f' · до {end:%d.%m %H:%M:%S} МСК',
+            f'Обнаружено на {escape(host)} · агент <code>{escape(row["agent_id"])}</code>'
+            f' · Rule <code>{escape(row["rule_id"])}</code>',
+            f'Причина — {escape(reason)}',
         ))
     if len(rows) > 5:
-        lines.append(f"Ещё адресов: {len(rows) - 5}. Полный список в журнале SOC.")
+        lines.append(f"Ещё {len(rows) - 5} записей в журнале SOC.")
+    lines.extend(("", "Запись доступна MikroTik для загрузки." if len(rows) == 1
+                  else "Записи доступны MikroTik для загрузки."))
     return "\n".join(lines)
 
 
@@ -46,12 +53,16 @@ def announce(soc, results, mode="fast"):
                      mode, row["ip"], row["timeout"], row["agent_id"], row["rule_id"], row["alert_id"])
     if soc.CFG.get("telegram_enabled") and soc.CFG.get("telegram_active_response", True):
         try:
-            soc.telegram_request("sendMessage", {
+            message = soc.telegram_request("sendMessage", {
                 "chat_id": soc.CREDS["telegram_chat"],
-                "text": notification(published),
+                "text": notification(published, soc.LOCAL_TZ),
                 "parse_mode": "HTML",
             })
-            soc.LOG.info("Active response Telegram delivered mode=%s published=%d", mode, len(published))
+            message_id = message.get("message_id")
+            if type(message_id) is not int:
+                raise ValueError("Missing Telegram message ID")
+            soc.LOG.info("Active response Telegram delivered mode=%s published=%d message_id=%d",
+                         mode, len(published), message_id)
         except Exception as error:
             soc.LOG.warning("Active response Telegram unavailable mode=%s (%s)", mode, type(error).__name__)
 

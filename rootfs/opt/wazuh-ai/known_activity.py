@@ -2210,7 +2210,7 @@ def apply_proposals(proposals, groups, timeouts, entries, now, clean, *,
         seen.update(ids)
         compact_bytes = next_size
         added += 1
-        results.append(dict(result, status="published"))
+        results.append(dict(result, status="published", expires_at=expires(record).isoformat()))
     return history, results, added
 
 
@@ -2479,20 +2479,27 @@ def full_patrol_due(now, previous_slot):
     return slot, slot > previous_slot
 
 
-def notification(rows):
-    lines = ["🛡 <b>ZIMGUARD | Активная реакция</b>",
-             "Опубликовано в списке MikroTik: " + str(len(rows))]
+def notification(rows, local_tz):
+    head = "SOC добавил IP в список блокировки" if len(rows) == 1 else "SOC добавил адреса в список блокировки"
+    lines = [f"🛡 <b>{head}</b>"]
     for row in rows[:5]:
         host = " ".join(str(row["agent_name"]).split())[:100]
         reason = " ".join(str(row["reason"]).split())[:120]
+        timeout = row["timeout"]
+        end = active_response.utc(row["expires_at"]).astimezone(local_tz)
+        unit = {"s": "сек", "m": "мин", "h": "ч", "d": "дн"}[timeout[-1]]
         lines.extend((
             "",
-            f'<code>{escape(row["ip"])}</code> · <b>{escape(row["timeout"])}</b>',
-            f'{escape(host)} · Rule <code>{escape(row["rule_id"])}</code>',
-            escape(reason),
+            f'<code>{escape(row["ip"])}</code> · <b>{timeout[:-1]} {unit}</b>'
+            f' · до {end:%d.%m %H:%M:%S} МСК',
+            f'Обнаружено на {escape(host)} · агент <code>{escape(row["agent_id"])}</code>'
+            f' · Rule <code>{escape(row["rule_id"])}</code>',
+            f'Причина — {escape(reason)}',
         ))
     if len(rows) > 5:
-        lines.append(f"Ещё адресов: {len(rows) - 5}. Полный список в журнале SOC.")
+        lines.append(f"Ещё {len(rows) - 5} записей в журнале SOC.")
+    lines.extend(("", "Запись доступна MikroTik для загрузки." if len(rows) == 1
+                  else "Записи доступны MikroTik для загрузки."))
     return "\n".join(lines)
 
 
@@ -2505,12 +2512,16 @@ def announce(soc, results, mode="fast"):
                      mode, row["ip"], row["timeout"], row["agent_id"], row["rule_id"], row["alert_id"])
     if soc.CFG.get("telegram_enabled") and soc.CFG.get("telegram_active_response", True):
         try:
-            soc.telegram_request("sendMessage", {
+            message = soc.telegram_request("sendMessage", {
                 "chat_id": soc.CREDS["telegram_chat"],
-                "text": notification(published),
+                "text": notification(published, soc.LOCAL_TZ),
                 "parse_mode": "HTML",
             })
-            soc.LOG.info("Active response Telegram delivered mode=%s published=%d", mode, len(published))
+            message_id = message.get("message_id")
+            if type(message_id) is not int:
+                raise ValueError("Missing Telegram message ID")
+            soc.LOG.info("Active response Telegram delivered mode=%s published=%d message_id=%d",
+                         mode, len(published), message_id)
         except Exception as error:
             soc.LOG.warning("Active response Telegram unavailable mode=%s (%s)", mode, type(error).__name__)
 
@@ -3210,6 +3221,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "80aaac3177d68233eb07f0198ed012d7b4a27c5ee3eed3ba92dd7c7df169be51",
             "dd2d3378e1de57c4f2f481d03dbbc4176dfaf019db3a98e06344e80f64b56412",
             "6107682bbfbdc0331dbb15bacc4a42d64baa291a839108fdcac78fa5ba52a966",
             "da5451d3780b44367bc178555a4fb2e89c6c15c90ad88132ea3a40d6e55e3fa3",
