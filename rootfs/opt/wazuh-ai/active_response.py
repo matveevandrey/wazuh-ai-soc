@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -134,16 +135,26 @@ def retained_entries(entries, now, retention):
     return [row for row in entries if now - expires(row) < retention]
 
 
+@contextmanager
+def blocklist_lock(path):
+    import fcntl
+
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def prune_state(path, now, config_path):
-    entries = load_state(path)
-    if not entries:
+    if not path.exists():
         return 0
-    config = json.loads(config_path.read_bytes()) if config_path.exists() else {}
-    retained = retained_entries(entries, now, history_retention(config))
-    removed = len(entries) - len(retained)
-    if removed:
-        write_state(path, retained)
-    return removed
+    with blocklist_lock(path):
+        entries = load_state(path)
+        config = json.loads(config_path.read_bytes()) if config_path.exists() else {}
+        retained = retained_entries(entries, now, history_retention(config))
+        removed = len(entries) - len(retained)
+        if removed:
+            write_state(path, retained)
+        return removed
 
 
 def collect(soc, context, cfg, networks, now):
@@ -249,6 +260,18 @@ def apply_proposals(proposals, groups, timeouts, entries, now, clean, *,
     return history, results, added
 
 
+def commit_proposals(proposals, groups, timeouts, config, clean):
+    with blocklist_lock(STATE):
+        now = datetime.now(timezone.utc)
+        rows, results, added = apply_proposals(
+            proposals, groups, timeouts, load_state(STATE), now, clean,
+            retention=history_retention(config),
+        )
+        if added:
+            write_state(STATE, rows)
+        return results, added
+
+
 async def request_decisions(soc, prompt, groups, timeouts):
     from openai import AsyncOpenAI
     candidates = []
@@ -321,11 +344,7 @@ def review(soc, mode, context, analysis, usage):
         import asyncio
         prompt = (soc.CONF / "prompts/active-response.txt").read_text(encoding="utf-8")
         proposals, exposed = asyncio.run(request_decisions(soc, prompt, groups, timeouts))
-        now = datetime.now(timezone.utc)
-        rows, results, added = apply_proposals(proposals, exposed, timeouts, load_state(STATE),
-                                               now, soc.clean_report, retention=history_retention(cfg))
-        if added:
-            write_state(STATE, rows)
+        results, added = commit_proposals(proposals, exposed, timeouts, cfg, soc.clean_report)
         at_capacity = sum(row["status"] == "fetch_limit" for row in results)
         usage["active_response"] = {"published": added, "fetch_limit": at_capacity, "decisions": results}
         soc.LOG.info("Active response: eligible_ips=%d published=%d fetch_limit=%d",

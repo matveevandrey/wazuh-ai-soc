@@ -1959,6 +1959,7 @@ import os
 import re
 import tempfile
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -2087,16 +2088,26 @@ def retained_entries(entries, now, retention):
     return [row for row in entries if now - expires(row) < retention]
 
 
+@contextmanager
+def blocklist_lock(path):
+    import fcntl
+
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def prune_state(path, now, config_path):
-    entries = load_state(path)
-    if not entries:
+    if not path.exists():
         return 0
-    config = json.loads(config_path.read_bytes()) if config_path.exists() else {}
-    retained = retained_entries(entries, now, history_retention(config))
-    removed = len(entries) - len(retained)
-    if removed:
-        write_state(path, retained)
-    return removed
+    with blocklist_lock(path):
+        entries = load_state(path)
+        config = json.loads(config_path.read_bytes()) if config_path.exists() else {}
+        retained = retained_entries(entries, now, history_retention(config))
+        removed = len(entries) - len(retained)
+        if removed:
+            write_state(path, retained)
+        return removed
 
 
 def collect(soc, context, cfg, networks, now):
@@ -2202,6 +2213,18 @@ def apply_proposals(proposals, groups, timeouts, entries, now, clean, *,
     return history, results, added
 
 
+def commit_proposals(proposals, groups, timeouts, config, clean):
+    with blocklist_lock(STATE):
+        now = datetime.now(timezone.utc)
+        rows, results, added = apply_proposals(
+            proposals, groups, timeouts, load_state(STATE), now, clean,
+            retention=history_retention(config),
+        )
+        if added:
+            write_state(STATE, rows)
+        return results, added
+
+
 async def request_decisions(soc, prompt, groups, timeouts):
     from openai import AsyncOpenAI
     candidates = []
@@ -2274,11 +2297,7 @@ def review(soc, mode, context, analysis, usage):
         import asyncio
         prompt = (soc.CONF / "prompts/active-response.txt").read_text(encoding="utf-8")
         proposals, exposed = asyncio.run(request_decisions(soc, prompt, groups, timeouts))
-        now = datetime.now(timezone.utc)
-        rows, results, added = apply_proposals(proposals, exposed, timeouts, load_state(STATE),
-                                               now, soc.clean_report, retention=history_retention(cfg))
-        if added:
-            write_state(STATE, rows)
+        results, added = commit_proposals(proposals, exposed, timeouts, cfg, soc.clean_report)
         at_capacity = sum(row["status"] == "fetch_limit" for row in results)
         usage["active_response"] = {"published": added, "fetch_limit": at_capacity, "decisions": results}
         soc.LOG.info("Active response: eligible_ips=%d published=%d fetch_limit=%d",
@@ -2299,6 +2318,135 @@ def review(soc, mode, context, analysis, usage):
         soc.LOG.warning("Active response unavailable (%s)", type(error).__name__)
         usage["active_response"] = {"status": "error"}
         attach_section(analysis, "Данные об активной реакции недоступны из-за ошибки.", 0)
+'''
+
+
+RESPOND_EVENT_SOURCE = r'''"""Handle one local Wazuh Integrator alert on standard input."""
+
+import argparse
+import asyncio
+import ipaddress
+import json
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+
+from active_response import (
+    STATE, commit_proposals, expires, load_config, load_state, public_ipv4,
+    request_decisions, utc,
+)
+
+MAX_ALERT_BYTES = 262144
+MAX_EVENT_AGE = timedelta(minutes=10)
+
+
+def candidate(soc, event, config, networks, now):
+    from known_activity import field, matches, profiles
+
+    if not isinstance(event, dict):
+        raise ValueError("Expected one Wazuh alert object")
+    level = field(event, "rule.level")
+    if level not in {"12", "13", "14", "15"}:
+        return "outside_levels", {}
+    agent = str(field(event, "agent.id"))
+    rule = str(field(event, "rule.id"))
+    alert_id = field(event, "id")
+    timestamp = field(event, "timestamp")
+    if (not re.fullmatch(r"[0-9]{3,8}", agent) or not re.fullmatch(r"[0-9]+", rule)
+            or not isinstance(alert_id, str) or not re.fullmatch(r"[0-9]+\.[0-9]+", alert_id)
+            or not isinstance(timestamp, str)):
+        raise ValueError("Missing or invalid Wazuh alert identity")
+    age = now - utc(timestamp)
+    if not -timedelta(seconds=30) <= age <= MAX_EVENT_AGE:
+        return "outside_event_age", {}
+    ip = public_ipv4(field(event, "data.srcip"))
+    if not ip or any(ipaddress.IPv4Address(ip) in network for network in networks):
+        return "excluded_source", {}
+    trusted = config["trusted_sources"]
+    if trusted and rule not in trusted.get(agent, []):
+        return "untrusted_source", {}
+    special = set(map(str, soc.CFG["special_rule_ids"]))
+    if any(matches(profile, event, special) for profile in profiles().values()):
+        return "known_activity", {}
+
+    def cleaned(path, limit, fallback=""):
+        value = field(event, path)
+        return soc.clean_report(value)[:limit] if isinstance(value, str) else fallback
+
+    path = cleaned("data.url", 1000).split("?", 1)[0][:256]
+    log = cleaned("full_log", 8192)
+    log = re.sub(r"(?i)\b(?:authorization|cookie|set-cookie)\s*:[^\r\n]*",
+                 "[REDACTED]", log)
+    log = re.sub(r"\?[^\s\"']*", "?[REDACTED]", log)
+    return "eligible", {ip: {alert_id: {
+        "alert_id": alert_id,
+        "timestamp": timestamp,
+        "agent_id": agent,
+        "rule_id": rule,
+        "agent_name": cleaned("agent.name", 160, agent),
+        "summary": cleaned("rule.description", 240),
+        "request_path": path,
+        "decoder": cleaned("decoder.name", 120),
+        "http_method": cleaned("data.protocol", 24),
+        "http_status": cleaned("data.id", 8),
+        "wazuh_log_excerpt": log[:1200],
+    }}}
+
+
+def respond(soc, event, verify_only=False):
+    now = datetime.now(timezone.utc)
+    config, timeouts, networks = load_config(soc.CONF / "active-response.json")
+    status, groups = candidate(soc, event, config, networks, now)
+    if verify_only:
+        return {"status": status, "verified_only": True, "published": 0}
+    if not config["enabled"]:
+        return {"status": "disabled", "published": 0}
+    if not groups:
+        return {"status": status, "published": 0}
+    ip, alerts = next(iter(groups.items()))
+    alert_id = next(iter(alerts))
+    for row in load_state(STATE):
+        if row["ip"] == ip and expires(row) > now:
+            return {"status": "already_active", "published": 0}
+        if alert_id in row["alert_ids"]:
+            return {"status": "duplicate_alert", "published": 0}
+    prompt = (soc.CONF / "prompts/active-response.txt").read_text(encoding="utf-8")
+    prompt += (
+        "\nРежим срочной проверки одного алерта Wazuh. Публикуй адрес только при убедительных "
+        "признаках внешней попытки и достоверном источнике. Если на входе лишь название "
+        "сигнатуры или недостаточно данных о запросе, верни []."
+    )
+    proposals, exposed = asyncio.run(request_decisions(soc, prompt, groups, timeouts))
+    results, added = commit_proposals(proposals, exposed, timeouts, config, soc.clean_report)
+    status = "published" if added else (results[0]["status"] if results else "no_action")
+    return {"status": status, "published": added, "alert_id": alert_id, "rule_id": alerts[alert_id]["rule_id"]}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify-only", action="store_true", help="Validate input without model calls or writes")
+    args = parser.parse_args()
+    try:
+        raw = sys.stdin.buffer.read(MAX_ALERT_BYTES + 1)
+        if len(raw) > MAX_ALERT_BYTES:
+            raise ValueError("Wazuh alert exceeds input limit")
+        event = json.loads(raw)
+        import soc
+
+        result = respond(soc, event, verify_only=args.verify_only)
+        alert_id = event.get("id")
+        if isinstance(alert_id, str) and re.fullmatch(r"[0-9]+\.[0-9]+", alert_id):
+            result.setdefault("alert_id", alert_id)
+        soc.LOG.info("Respond event %s", json.dumps(result, sort_keys=True))
+    except Exception as error:
+        print("Respond event failed: " + type(error).__name__, file=sys.stderr)
+        return 1
+    print(json.dumps(result), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 '''
 
 
@@ -2327,6 +2475,10 @@ def stage_active_response(files):
     compile(runtime,str(path),"exec")
     if not path.exists() or path.read_text(encoding="utf-8") != runtime:
         files[path] = runtime
+    path = APP / "respond_event.py"
+    compile(RESPOND_EVENT_SOURCE, str(path), "exec")
+    if not path.exists() or path.read_text(encoding="utf-8") != RESPOND_EVENT_SOURCE:
+        files[path] = RESPOND_EVENT_SOURCE
     path = CONF / "active-response.json"
     require(not path.is_symlink(), "Unexpected active-response config symlink")
     default_config = '{\n  "enabled": false,\n  "allowed_timeouts": [\n    "30m",\n    "1h",\n    "4h"\n  ],\n  "allowlist": [\n    {\n      "address": "10.0.0.0/8",\n      "reason": "Частная сеть"\n    },\n    {\n      "address": "172.16.0.0/12",\n      "reason": "Частная сеть"\n    },\n    {\n      "address": "192.168.0.0/16",\n      "reason": "Частная сеть"\n    }\n  ],\n  "trusted_sources": {},\n  "history_retention_days": 15\n}\n'
@@ -2876,6 +3028,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "6107682bbfbdc0331dbb15bacc4a42d64baa291a839108fdcac78fa5ba52a966",
             "da5451d3780b44367bc178555a4fb2e89c6c15c90ad88132ea3a40d6e55e3fa3",
             "a3997202774b40a0efda6884162f684886a68495263ac43f9067d7af62f05b75",
             "9677a15d55a3c591a37734b1f7d2ad9b041338191a5386e2c7db64af92193959",

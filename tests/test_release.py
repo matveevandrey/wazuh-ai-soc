@@ -563,7 +563,9 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(prune(path, now, settings), 0)
             self.assertFalse(path.exists())
             path.write_text(json.dumps([expired, recent, active]))
-            with patch.dict(prune.__globals__, write_state=lambda path, rows: path.write_text(json.dumps(rows))):
+            lock = contextlib.nullcontext if os.name == "nt" else module["blocklist_lock"]
+            with patch.dict(prune.__globals__, blocklist_lock=lock,
+                            write_state=lambda path, rows: path.write_text(json.dumps(rows))):
                 self.assertEqual(prune(path, now, settings), 1)
                 self.assertEqual(module["load_state"](path), [recent, active])
                 settings.write_text(json.dumps({"history_retention_days": 7, "enabled": False}))
@@ -571,6 +573,58 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(prune(path, now, settings), 0)
             self.assertEqual(module["load_state"](path), [active])
             self.assertEqual(module["publish_view"](path, now)[0]["timeout"], "3000s")
+
+    def test_event_reaction_validates_scope_and_uses_shared_publication(self):
+        from types import SimpleNamespace
+        import ipaddress
+
+        app = INSTALL["TREE"] / "opt/wazuh-ai"
+        active = runpy.run_path(str(app / "active_response.py"))
+        with patch.dict(sys.modules, {"active_response": SimpleNamespace(**active),
+                                      "known_activity": SimpleNamespace(
+                                          field=UPGRADE["field"], profiles=lambda: {},
+                                          matches=UPGRADE["matches"])}):
+            runtime = runpy.run_path(str(app / "respond_event.py"))
+            respond = runtime["respond"]
+            config = {"enabled": True, "trusted_sources": {"008": ["31168"]}}
+            alert = {"id": "123.456", "timestamp": datetime.now(timezone.utc).isoformat(),
+                     "agent": {"id": "008"}, "rule": {"id": "31168", "level": 15},
+                     "data": {"srcip": "8.8.8.8"}}
+            commits = []
+
+            async def decision(soc, prompt, groups, timeouts):
+                return [{"ip": "8.8.8.8"}], groups
+
+            def commit(*args):
+                commits.append(args)
+                return [{"status": "published"}], 1
+
+            def run_decision(coroutine):
+                with self.assertRaises(StopIteration) as completed:
+                    coroutine.send(None)
+                return completed.exception.value
+
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "prompts").mkdir()
+                (root / "prompts/active-response.txt").write_text("Prompt")
+                soc = SimpleNamespace(CONF=root, CFG={"special_rule_ids": []}, clean_report=lambda s: s)
+                with patch.dict(respond.__globals__, load_config=lambda _: (config, {"30m": 1800}, [
+                    ipaddress.IPv4Network("10.0.0.0/8")]),
+                    load_state=lambda _: [], request_decisions=decision, commit_proposals=commit), \
+                        patch.object(runtime["asyncio"], "run", run_decision):
+                    self.assertEqual(respond(soc, alert, verify_only=True)["published"], 0)
+                    self.assertEqual(respond(soc, dict(alert, data={"srcip": "10.1.2.3"}))["status"],
+                                     "excluded_source")
+                    self.assertEqual(respond(soc, dict(alert, rule={"id": "31168", "level": 10}))["status"],
+                                     "outside_levels")
+                    self.assertEqual(respond(soc, dict(alert, agent={"id": "009"}))["status"],
+                                     "untrusted_source")
+                    self.assertEqual(respond(soc, dict(alert, timestamp="2025-01-01T00:00:00Z"))["status"],
+                                     "outside_event_age")
+                    self.assertEqual(respond(soc, alert)["status"], "published")
+            self.assertEqual(len(commits), 1)
+            self.assertIn("123.456", commits[0][1]["8.8.8.8"])
 
     def test_gateway_blocklist_without_credentials_and_invalid_state(self):
         import ast
