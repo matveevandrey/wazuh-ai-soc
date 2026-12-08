@@ -7,6 +7,8 @@ from datetime import datetime
 
 MINIMUM_PRIORITY = "medium"
 DEFERRED = "below_min_priority"
+INCOMPLETE = "assessment_incomplete"
+DIGEST_REASONS = {DEFERRED, INCOMPLETE}
 PRIORITIES = {"informational": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
 
@@ -21,18 +23,98 @@ def delivery_threshold(config, analysis, context, usage):
             or not isinstance(priority, str) or priority not in PRIORITIES
             or PRIORITIES[priority] >= PRIORITIES[minimum]):
         return None
+    return None if requires_delivery(config, context, usage) else minimum
+
+
+def requires_delivery(config, context, usage):
     if usage.get("active_response", {}).get("published", 0):
-        return None
+        return True
     candidates = context.get("candidates")
     if not candidates or context.get("candidate_count", len(candidates)) != len(candidates):
-        return None
+        return True
     special = {"40112", *map(str, config.get("special_rule_ids", []))}
     for candidate in candidates:
         level = candidate.get("level")
         if (type(level) is not int or level >= 13 or str(candidate.get("rule_id")) in special
                 or candidate.get("reason") in {"critical", "special_rule"}):
-            return None
-    return minimum
+            return True
+    return False
+
+
+def prepare_cases(config, analysis, raw, context, usage, clean):
+    """Split a complete, verified partition of the candidates into delivery cards."""
+    candidates = context.get("candidates", [])
+    by_ref = {row["case_ref"]: row for row in candidates if "case_ref" in row}
+    if (analysis.get("structured") is not True or not isinstance(raw, list)
+            or not by_ref or len(by_ref) != len(candidates)
+            or context.get("candidate_count", len(candidates)) != len(candidates)):
+        return []
+    reaction = usage.get("active_response", {})
+    published = [row for row in reaction.get("decisions", []) if row.get("status") == "published"]
+    pair = lambda row: (str(row.get("agent_id")), str(row.get("rule_id")))
+    if (len(published) != reaction.get("published", 0)
+            or any(pair(row) not in {pair(candidate) for candidate in candidates} for row in published)):
+        return []
+    used = set()
+    cards = []
+    for item in raw:
+        if not isinstance(item, dict):
+            return []
+        refs = item.get("candidate_refs")
+        if (not isinstance(refs, list) or not refs
+                or any(not isinstance(ref, str) or ref not in by_ref for ref in refs)
+                or len(refs) != len(set(refs)) or used.intersection(refs)):
+            return []
+        used.update(refs)
+        priority = item.get("priority")
+        if not isinstance(priority, str) or priority not in (*PRIORITIES, "undetermined"):
+            return []
+        fields = {}
+        for field in ("title", "summary", "technical_report", "connection_reason"):
+            value = item.get(field, "")
+            if not isinstance(value, str):
+                return []
+            fields[field] = clean(value.strip()).strip()
+        if (not all(fields[key] for key in ("title", "summary", "technical_report"))
+                or (len(refs) > 1 and not fields["connection_reason"])):
+            return []
+        rows = [by_ref[ref] for ref in refs]
+        hosts = {}
+        for row in rows:
+            agent = str(row["agent_id"])
+            name = row.get("agent_name") or (row.get("sample", {}).get("agent") or {}).get("name")
+            hosts[agent] = clean(str(name)) if name else hosts.get(agent, "unknow")
+        node = ", ".join(f"{host} (агент id {agent})" for agent, host in hosts.items())
+        title = " ".join(fields["title"].split())[:100]
+        conclusion = " ".join(fields["summary"].split())[:600]
+        summary = f"## Тема: {title}\n\n{conclusion}\n\nУзел: {node}"
+        technical = fields["technical_report"]
+        if fields["connection_reason"]:
+            technical = "## Связь между событиями\n\n" + fields["connection_reason"] + "\n\n" + technical
+        hits = [record for record in published if pair(record) in {pair(row) for row in rows}]
+        if hits:
+            summary += f"\n\n**Активная реакция.** Публикаций в списке SOC — {len(hits)}."
+            lines = "\n".join(f"- {record['ip']} · {record['timeout']}" for record in hits)
+            technical = "## Активная реакция\n\n" + lines + "\n\n" + technical
+        confidence = item.get("confidence")
+        compromise = item.get("compromise_status")
+        case = {
+            "candidate_refs": refs, "structured": True, "priority": priority,
+            "confidence": confidence if confidence in ("low", "medium", "high") else "undetermined",
+            "compromise_status": compromise if compromise in ("confirmed", "likely", "not_confirmed", "unlikely", "not_applicable") else "undetermined",
+            "summary": summary, "technical_report": technical,
+            "digest_line": f"{node} — {title}. {conclusion}",
+        }
+        case_context = {"candidates": rows}
+        case_usage = {"active_response": {"published": len(hits)}}
+        minimum = delivery_threshold(config, case, case_context, case_usage)
+        if minimum:
+            case.update(telegram_skip_reason=DEFERRED, telegram_min_priority=minimum)
+        elif (priority == "undetermined" and config.get("telegram_enabled") and config.get("telegram_patrol")
+              and not requires_delivery(config, case_context, case_usage)):
+            case.update(telegram_skip_reason=INCOMPLETE, telegram_min_priority=config.get("telegram_patrol_min_priority", MINIMUM_PRIORITY))
+        cards.append(case)
+    return cards if used == by_ref.keys() else []
 
 
 def summary_line(summary):
@@ -52,17 +134,24 @@ def append_patrol_digest(analysis, context, report_directory, log):
     for path in sorted(report_directory.glob(f"{start:%Y%m%d}-*-patrol.json")):
         try:
             patrol = json.loads(path.read_bytes())
-            if patrol.get("mode") != "patrol" or patrol.get("analysis", {}).get("telegram_skip_reason") != DEFERRED:
+            if patrol.get("mode") != "patrol":
                 continue
             created = datetime.fromisoformat(patrol["created"])
             if start <= created < end:
                 time = created.astimezone(start.tzinfo).strftime("%H:%M")
-                lines.append(f"- {time} {summary_line(patrol.get('summary'))}")
+                stored = patrol.get("analysis", {})
+                if stored.get("telegram_skip_reason") == DEFERRED:
+                    lines.append(f"- {time} {summary_line(patrol.get('summary'))}")
+                for case in stored.get("telegram_cases", []):
+                    reason = case.get("telegram_skip_reason")
+                    if reason in DIGEST_REASONS:
+                        status = " · оценка не завершена" if reason == INCOMPLETE else ""
+                        lines.append(f"- {time} {summary_line(case.get('digest_line'))}{status}")
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
             log.warning("Patrol digest skipped unreadable report %s (%s)", path.name, type(error).__name__)
     if lines:
-        analysis["summary"] += f"\n\n**Отчётов патруля ниже порога Telegram:** {len(lines)}."
+        analysis["summary"] += f"\n\n**Случаев патруля в суточной сводке:** {len(lines)}."
         details = "\n".join(lines)
         analysis["technical_report"] = (
-            "## Отчёты патруля ниже порога Telegram\n\n" + details + "\n\n" + analysis["technical_report"]
+            "## Случаи патруля без отдельного уведомления\n\n" + details + "\n\n" + analysis["technical_report"]
         )

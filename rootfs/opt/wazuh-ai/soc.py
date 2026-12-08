@@ -681,10 +681,11 @@ def notify(mode, analysis, path):
     if not CFG["telegram_enabled"] or not CFG.get("telegram_" + mode, False):
         LOG.info("Telegram disabled mode=%s", mode)
         return False
-    from patrol_notifications import DEFERRED
-    if mode == "patrol" and analysis.get("telegram_skip_reason") == DEFERRED:
+    from patrol_notifications import DIGEST_REASONS
+    reason = analysis.get("telegram_skip_reason")
+    if mode == "patrol" and reason in DIGEST_REASONS:
         LOG.info("Telegram skipped mode=patrol reason=%s priority=%s min_priority=%s report=%s",
-                 DEFERRED, analysis["priority"], analysis["telegram_min_priority"], path)
+                 reason, analysis["priority"], analysis["telegram_min_priority"], path)
         return False
     try:
         safe = dict(analysis)
@@ -725,11 +726,16 @@ def save_report(mode, analysis, context, usage):
             agents[agent] = clean_report(str(name)) if name else agents.get(agent)
         if len(agents) > 1:
             analysis["patrol_agents"] = agents
-    from patrol_notifications import DEFERRED, append_patrol_digest, delivery_threshold
+    from patrol_notifications import DEFERRED, append_patrol_digest, delivery_threshold, prepare_cases
+    raw_cases = analysis.pop("patrol_cases", None)
     if mode == "patrol":
-        minimum = delivery_threshold(CFG, analysis, context, usage)
-        if minimum:
-            analysis.update(telegram_skip_reason=DEFERRED, telegram_min_priority=minimum)
+        cases = prepare_cases(CFG, analysis, raw_cases, context, usage, clean_report)
+        if cases:
+            analysis["telegram_cases"] = cases
+        else:
+            minimum = delivery_threshold(CFG, analysis, context, usage)
+            if minimum:
+                analysis.update(telegram_skip_reason=DEFERRED, telegram_min_priority=minimum)
     elif mode == "daily":
         append_patrol_digest(analysis, context, REPORTS / "patrol", LOG)
     elif mode == "vulnerability":
@@ -932,7 +938,7 @@ def run_patrol(client):
         "start": stamp(start),
         "end": stamp(end),
         "candidate_count": len(selected),
-        "candidates": selected[:100],
+        "candidates": [dict(row, case_ref=f"C{i}") for i, row in enumerate(selected[:100], 1)],
         "candidate_sample_truncated": (
             more
         )
@@ -950,7 +956,13 @@ def run_patrol(client):
         "seen": seen, **policy_state
     })
 
-    notify("patrol", report, path)
+    if "telegram_cases" in report:
+        for case in report["telegram_cases"]:
+            LOG.info("Patrol Telegram case refs=%s priority=%s report=%s", ",".join(case["candidate_refs"]),
+                     case["priority"], path)
+            notify("patrol", case, path)
+    else:
+        notify("patrol", report, path)
 
 def run_daily(client):
 

@@ -2360,6 +2360,8 @@ from datetime import datetime
 
 MINIMUM_PRIORITY = "medium"
 DEFERRED = "below_min_priority"
+INCOMPLETE = "assessment_incomplete"
+DIGEST_REASONS = {DEFERRED, INCOMPLETE}
 PRIORITIES = {"informational": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
 
@@ -2374,18 +2376,98 @@ def delivery_threshold(config, analysis, context, usage):
             or not isinstance(priority, str) or priority not in PRIORITIES
             or PRIORITIES[priority] >= PRIORITIES[minimum]):
         return None
+    return None if requires_delivery(config, context, usage) else minimum
+
+
+def requires_delivery(config, context, usage):
     if usage.get("active_response", {}).get("published", 0):
-        return None
+        return True
     candidates = context.get("candidates")
     if not candidates or context.get("candidate_count", len(candidates)) != len(candidates):
-        return None
+        return True
     special = {"40112", *map(str, config.get("special_rule_ids", []))}
     for candidate in candidates:
         level = candidate.get("level")
         if (type(level) is not int or level >= 13 or str(candidate.get("rule_id")) in special
                 or candidate.get("reason") in {"critical", "special_rule"}):
-            return None
-    return minimum
+            return True
+    return False
+
+
+def prepare_cases(config, analysis, raw, context, usage, clean):
+    """Split a complete, verified partition of the candidates into delivery cards."""
+    candidates = context.get("candidates", [])
+    by_ref = {row["case_ref"]: row for row in candidates if "case_ref" in row}
+    if (analysis.get("structured") is not True or not isinstance(raw, list)
+            or not by_ref or len(by_ref) != len(candidates)
+            or context.get("candidate_count", len(candidates)) != len(candidates)):
+        return []
+    reaction = usage.get("active_response", {})
+    published = [row for row in reaction.get("decisions", []) if row.get("status") == "published"]
+    pair = lambda row: (str(row.get("agent_id")), str(row.get("rule_id")))
+    if (len(published) != reaction.get("published", 0)
+            or any(pair(row) not in {pair(candidate) for candidate in candidates} for row in published)):
+        return []
+    used = set()
+    cards = []
+    for item in raw:
+        if not isinstance(item, dict):
+            return []
+        refs = item.get("candidate_refs")
+        if (not isinstance(refs, list) or not refs
+                or any(not isinstance(ref, str) or ref not in by_ref for ref in refs)
+                or len(refs) != len(set(refs)) or used.intersection(refs)):
+            return []
+        used.update(refs)
+        priority = item.get("priority")
+        if not isinstance(priority, str) or priority not in (*PRIORITIES, "undetermined"):
+            return []
+        fields = {}
+        for field in ("title", "summary", "technical_report", "connection_reason"):
+            value = item.get(field, "")
+            if not isinstance(value, str):
+                return []
+            fields[field] = clean(value.strip()).strip()
+        if (not all(fields[key] for key in ("title", "summary", "technical_report"))
+                or (len(refs) > 1 and not fields["connection_reason"])):
+            return []
+        rows = [by_ref[ref] for ref in refs]
+        hosts = {}
+        for row in rows:
+            agent = str(row["agent_id"])
+            name = row.get("agent_name") or (row.get("sample", {}).get("agent") or {}).get("name")
+            hosts[agent] = clean(str(name)) if name else hosts.get(agent, "unknow")
+        node = ", ".join(f"{host} (агент id {agent})" for agent, host in hosts.items())
+        title = " ".join(fields["title"].split())[:100]
+        conclusion = " ".join(fields["summary"].split())[:600]
+        summary = f"## Тема: {title}\n\n{conclusion}\n\nУзел: {node}"
+        technical = fields["technical_report"]
+        if fields["connection_reason"]:
+            technical = "## Связь между событиями\n\n" + fields["connection_reason"] + "\n\n" + technical
+        hits = [record for record in published if pair(record) in {pair(row) for row in rows}]
+        if hits:
+            summary += f"\n\n**Активная реакция.** Публикаций в списке SOC — {len(hits)}."
+            lines = "\n".join(f"- {record['ip']} · {record['timeout']}" for record in hits)
+            technical = "## Активная реакция\n\n" + lines + "\n\n" + technical
+        confidence = item.get("confidence")
+        compromise = item.get("compromise_status")
+        case = {
+            "candidate_refs": refs, "structured": True, "priority": priority,
+            "confidence": confidence if confidence in ("low", "medium", "high") else "undetermined",
+            "compromise_status": compromise if compromise in ("confirmed", "likely", "not_confirmed", "unlikely", "not_applicable") else "undetermined",
+            "summary": summary, "technical_report": technical,
+            "digest_line": f"{node} — {title}. {conclusion}",
+        }
+        case_context = {"candidates": rows}
+        case_usage = {"active_response": {"published": len(hits)}}
+        minimum = delivery_threshold(config, case, case_context, case_usage)
+        if minimum:
+            case.update(telegram_skip_reason=DEFERRED, telegram_min_priority=minimum)
+        elif (priority == "undetermined" and config.get("telegram_enabled") and config.get("telegram_patrol")
+              and not requires_delivery(config, case_context, case_usage)):
+            case.update(telegram_skip_reason=INCOMPLETE, telegram_min_priority=config.get("telegram_patrol_min_priority", MINIMUM_PRIORITY))
+        cards.append(case)
+    return cards if used == by_ref.keys() else []
 
 
 def summary_line(summary):
@@ -2405,19 +2487,26 @@ def append_patrol_digest(analysis, context, report_directory, log):
     for path in sorted(report_directory.glob(f"{start:%Y%m%d}-*-patrol.json")):
         try:
             patrol = json.loads(path.read_bytes())
-            if patrol.get("mode") != "patrol" or patrol.get("analysis", {}).get("telegram_skip_reason") != DEFERRED:
+            if patrol.get("mode") != "patrol":
                 continue
             created = datetime.fromisoformat(patrol["created"])
             if start <= created < end:
                 time = created.astimezone(start.tzinfo).strftime("%H:%M")
-                lines.append(f"- {time} {summary_line(patrol.get('summary'))}")
+                stored = patrol.get("analysis", {})
+                if stored.get("telegram_skip_reason") == DEFERRED:
+                    lines.append(f"- {time} {summary_line(patrol.get('summary'))}")
+                for case in stored.get("telegram_cases", []):
+                    reason = case.get("telegram_skip_reason")
+                    if reason in DIGEST_REASONS:
+                        status = " · оценка не завершена" if reason == INCOMPLETE else ""
+                        lines.append(f"- {time} {summary_line(case.get('digest_line'))}{status}")
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
             log.warning("Patrol digest skipped unreadable report %s (%s)", path.name, type(error).__name__)
     if lines:
-        analysis["summary"] += f"\n\n**Отчётов патруля ниже порога Telegram:** {len(lines)}."
+        analysis["summary"] += f"\n\n**Случаев патруля в суточной сводке:** {len(lines)}."
         details = "\n".join(lines)
         analysis["technical_report"] = (
-            "## Отчёты патруля ниже порога Telegram\n\n" + details + "\n\n" + analysis["technical_report"]
+            "## Случаи патруля без отдельного уведомления\n\n" + details + "\n\n" + analysis["technical_report"]
         )
 '''
 
@@ -2427,11 +2516,11 @@ def stage_patrol_notifications(files):
     original = files[path] if path in files else path.read_text(encoding="utf-8")
     updated = original
     block = '    from patrol_notifications import DEFERRED\n    if mode == "patrol" and analysis.get("telegram_skip_reason") == DEFERRED:\n        LOG.info("Telegram skipped mode=patrol reason=%s priority=%s min_priority=%s report=%s",\n                 DEFERRED, analysis["priority"], analysis["telegram_min_priority"], path)\n        return False\n'
-    if block not in updated:
+    if block not in updated and "from patrol_notifications import DIGEST_REASONS" not in updated:
         anchor = '        LOG.info("Telegram disabled mode=%s", mode)\n        return False\n'
         updated = once(updated, anchor, anchor + block)
     block = '    from patrol_notifications import DEFERRED, append_patrol_digest, delivery_threshold\n    if mode == "patrol":\n        minimum = delivery_threshold(CFG, analysis, context, usage)\n        if minimum:\n            analysis.update(telegram_skip_reason=DEFERRED, telegram_min_priority=minimum)\n    elif mode == "daily":\n        append_patrol_digest(analysis, context, REPORTS / "patrol", LOG)\n'
-    if block not in updated:
+    if block not in updated and "raw_cases = analysis.pop" not in updated:
         anchor = '    analysis["compromise_status"] = str(analysis.get("compromise_status", "undetermined"))\n'
         updated = once(updated, anchor, anchor + block)
     if updated != original:
@@ -2563,6 +2652,38 @@ def stage_patrol_other_candidates(files):
         original = files[path] if path in files else path.read_text(encoding="utf-8")
         text = original
         for before, after in replacements:
+            if path.name == "soc.py" and "raw_cases = analysis.pop" in text:
+                continue
+            if after not in text:
+                text = once(text, before, after)
+        if text != original:
+            if path.suffix == ".py":
+                compile(text, str(path), "exec")
+            files[path] = text
+    return files
+
+
+def stage_patrol_cases(files):
+    edits = (
+        (APP / "soc.py", (
+            ('def notify(mode, analysis, path):\n    if not CFG["telegram_enabled"] or not CFG.get("telegram_" + mode, False):\n        LOG.info("Telegram disabled mode=%s", mode)\n        return False\n    from patrol_notifications import DEFERRED\n    if mode == "patrol" and analysis.get("telegram_skip_reason") == DEFERRED:\n        LOG.info("Telegram skipped mode=patrol reason=%s priority=%s min_priority=%s report=%s",\n                 DEFERRED, analysis["priority"], analysis["telegram_min_priority"], path)\n        return False\n    try:\n        safe = dict(analysis)\n        for field in ("summary", "technical_report", "priority_reason", "confidence_reason"):\n            safe[field] = clean_report(str(safe.get(field, "")))\n        transport = deliver(mode, safe, CFG, CREDS["telegram_chat"], telegram_request, LOG)\n        LOG.info("Telegram delivery complete mode=%s transport=%s", mode, transport)\n        return True\n    except Exception as exc:\n        # Do not log request URLs, headers, raw reports or arbitrary exception content.\n        LOG.error("Telegram delivery failed mode=%s error=%s", mode, type(exc).__name__)\n        return False\n\n\ndef save_report(mode, analysis, context, usage):\n\n    now = datetime.now(LOCAL_TZ)\n    name = now.strftime("%Y%m%d-%H%M%S-%f") + "-" + mode\n    directory = REPORTS / mode\n    md = directory / (name + ".md")\n    js = directory / (name + ".json")\n\n    analysis = dict(analysis)\n    analysis["summary"] = clean_report(str(analysis.get("summary", "")))\n    analysis["technical_report"] = clean_report(str(analysis.get("technical_report", "")))\n    for field in ("priority_reason", "confidence_reason"):\n        analysis[field] = clean_report(str(analysis.get(field, "")))\n    analysis["priority"] = str(analysis.get("priority", "undetermined"))\n    analysis["confidence"] = str(analysis.get("confidence", "undetermined"))\n    analysis["compromise_status"] = str(analysis.get("compromise_status", "undetermined"))\n    if mode == "patrol":\n        agents = {}\n        for candidate in context.get("candidates", []):\n            agent = str(candidate.get("agent_id", ""))\n            if not agent.isdecimal():\n                continue\n            name = candidate.get("agent_name") or (candidate.get("sample", {}).get("agent") or {}).get("name")\n            agents[agent] = clean_report(str(name)) if name else agents.get(agent)\n        if len(agents) > 1:\n            analysis["patrol_agents"] = agents\n    from patrol_notifications import DEFERRED, append_patrol_digest, delivery_threshold\n    if mode == "patrol":\n        minimum = delivery_threshold(CFG, analysis, context, usage)\n        if minimum:\n            analysis.update(telegram_skip_reason=DEFERRED, telegram_min_priority=minimum)\n    elif mode == "daily":\n        append_patrol_digest(analysis, context, REPORTS / "patrol", LOG)\n    elif mode == "vulnerability":\n        analysis["vulnerability_coverage"] = (\n            f"Снимки: {context[\'previous_total\']} → {context[\'total\']} записей. "\n            f"Выборка изменений: +{len(context[\'added_sample\'])}/{context[\'added_count\']}, "\n            f"−{len(context[\'removed_sample\'])}/{context[\'removed_count\']}."\n        )\n        if context["initial_snapshot"]:\n            analysis["vulnerability_coverage"] = (\n                f"Первичный снимок: {context[\'total\']} записей. "\n                f"Выборка: {len(context[\'added_sample\'])} записей."\n            )\n        names = context.get("agent_names", {})\n        for field in ("summary", "technical_report"):\n            analysis[field] = re.sub(\n                r"\\bunknow(?:n)?(?=\\s+\\(агент\\s+id\\s+([0-9]+)\\))",\n                lambda match: clean_report(names.get(match[1], match[0])),\n                analysis[field], flags=re.I,\n            )\n    report = analysis["technical_report"]\n\n    text = (\n        "# ZIMGUARD | SOC\\n\\n"\n        + "Режим: " + mode + "\\n\\n"\n        + "Дата: " + now.isoformat() + "\\n\\n"\n        + "Приоритет: " + analysis["priority"] + "\\n"\n        + "Уверенность AI: " + analysis["confidence"] + "\\n"\n        + "Статус компрометации: " + analysis["compromise_status"] + "\\n\\n"\n        + "## Краткое заключение\\n\\n"\n        + analysis["summary"] + "\\n\\n"\n        + "## Полный технический отчёт\\n\\n"\n        + report\n        + "\\n\\n## Usage\\n\\n"\n        + "```json\\n"\n        + json.dumps(usage, ensure_ascii=False, indent=2)\n        + "\\n```\\n"\n    )\n\n    atomic_write(md, text)\n    save_json(js, {\n        "version": VERSION,\n        "mode": mode,\n        "created": now.isoformat(),\n        "priority": analysis["priority"],\n        "confidence": analysis["confidence"],\n        "compromise_status": analysis["compromise_status"],\n        "summary": analysis["summary"],\n        "report": report,\n        "analysis": analysis,\n        "context": clean(context),\n        "usage": usage\n    })\n\n    LOG.info("Report saved: %s", md)\n    LOG.info("Usage: %s", json.dumps(usage))\n    return md, analysis\n\n\n',
+             'def notify(mode, analysis, path):\n    if not CFG["telegram_enabled"] or not CFG.get("telegram_" + mode, False):\n        LOG.info("Telegram disabled mode=%s", mode)\n        return False\n    from patrol_notifications import DIGEST_REASONS\n    reason = analysis.get("telegram_skip_reason")\n    if mode == "patrol" and reason in DIGEST_REASONS:\n        LOG.info("Telegram skipped mode=patrol reason=%s priority=%s min_priority=%s report=%s",\n                 reason, analysis["priority"], analysis["telegram_min_priority"], path)\n        return False\n    try:\n        safe = dict(analysis)\n        for field in ("summary", "technical_report", "priority_reason", "confidence_reason"):\n            safe[field] = clean_report(str(safe.get(field, "")))\n        transport = deliver(mode, safe, CFG, CREDS["telegram_chat"], telegram_request, LOG)\n        LOG.info("Telegram delivery complete mode=%s transport=%s", mode, transport)\n        return True\n    except Exception as exc:\n        # Do not log request URLs, headers, raw reports or arbitrary exception content.\n        LOG.error("Telegram delivery failed mode=%s error=%s", mode, type(exc).__name__)\n        return False\n\n\ndef save_report(mode, analysis, context, usage):\n\n    now = datetime.now(LOCAL_TZ)\n    name = now.strftime("%Y%m%d-%H%M%S-%f") + "-" + mode\n    directory = REPORTS / mode\n    md = directory / (name + ".md")\n    js = directory / (name + ".json")\n\n    analysis = dict(analysis)\n    analysis["summary"] = clean_report(str(analysis.get("summary", "")))\n    analysis["technical_report"] = clean_report(str(analysis.get("technical_report", "")))\n    for field in ("priority_reason", "confidence_reason"):\n        analysis[field] = clean_report(str(analysis.get(field, "")))\n    analysis["priority"] = str(analysis.get("priority", "undetermined"))\n    analysis["confidence"] = str(analysis.get("confidence", "undetermined"))\n    analysis["compromise_status"] = str(analysis.get("compromise_status", "undetermined"))\n    if mode == "patrol":\n        agents = {}\n        for candidate in context.get("candidates", []):\n            agent = str(candidate.get("agent_id", ""))\n            if not agent.isdecimal():\n                continue\n            name = candidate.get("agent_name") or (candidate.get("sample", {}).get("agent") or {}).get("name")\n            agents[agent] = clean_report(str(name)) if name else agents.get(agent)\n        if len(agents) > 1:\n            analysis["patrol_agents"] = agents\n    from patrol_notifications import DEFERRED, append_patrol_digest, delivery_threshold, prepare_cases\n    raw_cases = analysis.pop("patrol_cases", None)\n    if mode == "patrol":\n        cases = prepare_cases(CFG, analysis, raw_cases, context, usage, clean_report)\n        if cases:\n            analysis["telegram_cases"] = cases\n        else:\n            minimum = delivery_threshold(CFG, analysis, context, usage)\n            if minimum:\n                analysis.update(telegram_skip_reason=DEFERRED, telegram_min_priority=minimum)\n    elif mode == "daily":\n        append_patrol_digest(analysis, context, REPORTS / "patrol", LOG)\n    elif mode == "vulnerability":\n        analysis["vulnerability_coverage"] = (\n            f"Снимки: {context[\'previous_total\']} → {context[\'total\']} записей. "\n            f"Выборка изменений: +{len(context[\'added_sample\'])}/{context[\'added_count\']}, "\n            f"−{len(context[\'removed_sample\'])}/{context[\'removed_count\']}."\n        )\n        if context["initial_snapshot"]:\n            analysis["vulnerability_coverage"] = (\n                f"Первичный снимок: {context[\'total\']} записей. "\n                f"Выборка: {len(context[\'added_sample\'])} записей."\n            )\n        names = context.get("agent_names", {})\n        for field in ("summary", "technical_report"):\n            analysis[field] = re.sub(\n                r"\\bunknow(?:n)?(?=\\s+\\(агент\\s+id\\s+([0-9]+)\\))",\n                lambda match: clean_report(names.get(match[1], match[0])),\n                analysis[field], flags=re.I,\n            )\n    report = analysis["technical_report"]\n\n    text = (\n        "# ZIMGUARD | SOC\\n\\n"\n        + "Режим: " + mode + "\\n\\n"\n        + "Дата: " + now.isoformat() + "\\n\\n"\n        + "Приоритет: " + analysis["priority"] + "\\n"\n        + "Уверенность AI: " + analysis["confidence"] + "\\n"\n        + "Статус компрометации: " + analysis["compromise_status"] + "\\n\\n"\n        + "## Краткое заключение\\n\\n"\n        + analysis["summary"] + "\\n\\n"\n        + "## Полный технический отчёт\\n\\n"\n        + report\n        + "\\n\\n## Usage\\n\\n"\n        + "```json\\n"\n        + json.dumps(usage, ensure_ascii=False, indent=2)\n        + "\\n```\\n"\n    )\n\n    atomic_write(md, text)\n    save_json(js, {\n        "version": VERSION,\n        "mode": mode,\n        "created": now.isoformat(),\n        "priority": analysis["priority"],\n        "confidence": analysis["confidence"],\n        "compromise_status": analysis["compromise_status"],\n        "summary": analysis["summary"],\n        "report": report,\n        "analysis": analysis,\n        "context": clean(context),\n        "usage": usage\n    })\n\n    LOG.info("Report saved: %s", md)\n    LOG.info("Usage: %s", json.dumps(usage))\n    return md, analysis\n\n\n'),
+            ('def run_patrol(client):\n\n    now = utcnow()\n\n    end = now - timedelta(\n        minutes=CFG["indexing_delay_minutes"]\n    )\n\n    state = load_state("patrol", {\n        "checkpoint": stamp(\n            end - timedelta(\n                minutes=CFG["patrol_interval_minutes"]\n            )\n        ),\n        "seen": {}\n    })\n\n    checkpoint = parse_time(\n        state["checkpoint"]\n    )\n\n    if checkpoint >= end:\n        LOG.info("No new patrol interval")\n        return\n\n    # Process large gaps gradually after downtime.\n    end = min(\n        end,\n        checkpoint + timedelta(hours=1)\n    )\n\n    if state.get("policy_batch_end"):\n        end = min(end, parse_time(state["policy_batch_end"]))\n\n    start = checkpoint - timedelta(\n        minutes=CFG["patrol_overlap_minutes"]\n    )\n\n    LOG.info(\n        "Patrol window: %s - %s",\n        stamp(start), stamp(end)\n    )\n\n    candidates = patrol_candidates(\n        client, start, end\n    )\n\n    seen = state.get("seen", {})\n\n    cutoff = now - timedelta(hours=48)\n\n    seen = {\n        key: value\n        for key, value in seen.items()\n        if parse_time(value["reported"]) > cutoff\n    }\n\n    selected, more, policy_state = live_plan(\n        sys.modules[__name__], client, start, end, now, candidates, seen, state\n    )\n\n    LOG.info(\n        "Patrol candidates=%d selected=%d",\n        len(candidates),\n        len(selected)\n    )\n\n    if not selected:\n\n        save_state("patrol", {\n            "checkpoint": stamp(checkpoint if more else end),\n            "seen": seen, **policy_state\n        })\n\n        LOG.info(\n            "No new suspicious activity. "\n            "OpenAI not called."\n        )\n\n        return\n\n    context = {\n        "start": stamp(start),\n        "end": stamp(end),\n        "candidate_count": len(selected),\n        "candidates": selected[:100],\n        "candidate_sample_truncated": (\n            more\n        )\n    }\n\n    path, report = investigate(\n        "patrol",\n        context\n    )\n\n    new_checkpoint = checkpoint if more else end\n\n    save_state("patrol", {\n        "checkpoint": stamp(new_checkpoint),\n        "seen": seen, **policy_state\n    })\n\n    notify("patrol", report, path)\n\n',
+             'def run_patrol(client):\n\n    now = utcnow()\n\n    end = now - timedelta(\n        minutes=CFG["indexing_delay_minutes"]\n    )\n\n    state = load_state("patrol", {\n        "checkpoint": stamp(\n            end - timedelta(\n                minutes=CFG["patrol_interval_minutes"]\n            )\n        ),\n        "seen": {}\n    })\n\n    checkpoint = parse_time(\n        state["checkpoint"]\n    )\n\n    if checkpoint >= end:\n        LOG.info("No new patrol interval")\n        return\n\n    # Process large gaps gradually after downtime.\n    end = min(\n        end,\n        checkpoint + timedelta(hours=1)\n    )\n\n    if state.get("policy_batch_end"):\n        end = min(end, parse_time(state["policy_batch_end"]))\n\n    start = checkpoint - timedelta(\n        minutes=CFG["patrol_overlap_minutes"]\n    )\n\n    LOG.info(\n        "Patrol window: %s - %s",\n        stamp(start), stamp(end)\n    )\n\n    candidates = patrol_candidates(\n        client, start, end\n    )\n\n    seen = state.get("seen", {})\n\n    cutoff = now - timedelta(hours=48)\n\n    seen = {\n        key: value\n        for key, value in seen.items()\n        if parse_time(value["reported"]) > cutoff\n    }\n\n    selected, more, policy_state = live_plan(\n        sys.modules[__name__], client, start, end, now, candidates, seen, state\n    )\n\n    LOG.info(\n        "Patrol candidates=%d selected=%d",\n        len(candidates),\n        len(selected)\n    )\n\n    if not selected:\n\n        save_state("patrol", {\n            "checkpoint": stamp(checkpoint if more else end),\n            "seen": seen, **policy_state\n        })\n\n        LOG.info(\n            "No new suspicious activity. "\n            "OpenAI not called."\n        )\n\n        return\n\n    context = {\n        "start": stamp(start),\n        "end": stamp(end),\n        "candidate_count": len(selected),\n        "candidates": [dict(row, case_ref=f"C{i}") for i, row in enumerate(selected[:100], 1)],\n        "candidate_sample_truncated": (\n            more\n        )\n    }\n\n    path, report = investigate(\n        "patrol",\n        context\n    )\n\n    new_checkpoint = checkpoint if more else end\n\n    save_state("patrol", {\n        "checkpoint": stamp(new_checkpoint),\n        "seen": seen, **policy_state\n    })\n\n    if "telegram_cases" in report:\n        for case in report["telegram_cases"]:\n            LOG.info("Patrol Telegram case refs=%s priority=%s report=%s", ",".join(case["candidate_refs"]),\n                     case["priority"], path)\n            notify("patrol", case, path)\n    else:\n        notify("patrol", report, path)\n\n'),
+        )),
+        (APP / "reporting.py", (
+            ('def parse_ai_report(raw):\n    """Parse JSON envelope; malformed output is never promoted to high priority."""\n    raw = str(raw or "").strip()\n    obj = _first_json_object(raw)\n    if obj is not None:\n        summary = _text(obj.get("summary"), 16000)\n        technical = _text(obj.get("technical_report"), 64000)\n        if summary and technical:\n            return {\n                "priority": _enum(obj.get("priority"), set(PRIORITIES)),\n                "confidence": _enum(obj.get("confidence"), set(CONFIDENCE)),\n                "compromise_status": _enum(obj.get("compromise_status"), set(COMPROMISE)),\n                "priority_reason": _text(obj.get("priority_reason"), 1000),\n                "confidence_reason": _text(obj.get("confidence_reason"), 1000),\n                "summary": summary,\n                "technical_report": technical,\n                "structured": True,\n            }\n    fallback = re.sub(r"^\\s*```(?:json|markdown)?\\s*", "", raw, flags=re.I)\n    fallback = re.sub(r"\\s*```\\s*$", "", fallback)\n    paragraphs = [line.strip() for line in fallback.splitlines() if line.strip()]\n    summary = " ".join(paragraphs[:4])[:900]\n    if not summary:\n        summary = "AI не вернул корректное структурированное заключение. Требуется ручная проверка."\n    return {\n        "priority": "undetermined",\n        "confidence": "undetermined",\n        "compromise_status": "undetermined",\n        "priority_reason": "Структурированный ответ модели не прошёл проверку.",\n        "confidence_reason": "Автоматическая оценка не может быть подтверждена.",\n        "summary": summary,\n        "technical_report": fallback or "Пустой ответ AI.",\n        "structured": False,\n    }\n\n',
+             'def parse_ai_report(raw):\n    """Parse JSON envelope; malformed output is never promoted to high priority."""\n    raw = str(raw or "").strip()\n    obj = _first_json_object(raw)\n    if obj is not None:\n        summary = _text(obj.get("summary"), 16000)\n        technical = _text(obj.get("technical_report"), 64000)\n        if summary and technical:\n            return {\n                "priority": _enum(obj.get("priority"), set(PRIORITIES)),\n                "confidence": _enum(obj.get("confidence"), set(CONFIDENCE)),\n                "compromise_status": _enum(obj.get("compromise_status"), set(COMPROMISE)),\n                "priority_reason": _text(obj.get("priority_reason"), 1000),\n                "confidence_reason": _text(obj.get("confidence_reason"), 1000),\n                "summary": summary,\n                "technical_report": technical,\n                "patrol_cases": obj.get("patrol_cases"),\n                "structured": True,\n            }\n    fallback = re.sub(r"^\\s*```(?:json|markdown)?\\s*", "", raw, flags=re.I)\n    fallback = re.sub(r"\\s*```\\s*$", "", fallback)\n    paragraphs = [line.strip() for line in fallback.splitlines() if line.strip()]\n    summary = " ".join(paragraphs[:4])[:900]\n    if not summary:\n        summary = "AI не вернул корректное структурированное заключение. Требуется ручная проверка."\n    return {\n        "priority": "undetermined",\n        "confidence": "undetermined",\n        "compromise_status": "undetermined",\n        "priority_reason": "Структурированный ответ модели не прошёл проверку.",\n        "confidence_reason": "Автоматическая оценка не может быть подтверждена.",\n        "summary": summary,\n        "technical_report": fallback or "Пустой ответ AI.",\n        "structured": False,\n    }\n\n'),
+        )),
+        (CONF / "prompts/patrol.txt", (
+            ('Соблюдай общий JSON-формат и правила именования серверов.\n',
+             'Соблюдай общий JSON-формат и правила именования серверов.\n\nДОСТАВКА КАРТОЧЕК ПО СЛУЧАЯМ\nВ итоговый JSON добавь поле patrol_cases с массивом самостоятельных случаев. Каждый\ncase_ref из candidates используй ровно один раз в candidate_refs. Обычно хост и тип\nсобытия образуют отдельный случай. Объединяй группы только при установленной связи\nи объясняй её в connection_reason. Общий IP или близкое время сами по себе не\nдоказывают связь. Структура элемента:\n{"candidate_refs":["C1"],"title":"краткий заголовок","priority":"medium","confidence":"high",\n "compromise_status":"not_confirmed","summary":"короткий вывод по этому случаю",\n "technical_report":"его доказательства, ограничения и рекомендации","connection_reason":""}\nОцени приоритет, уверенность и статус каждого случая отдельно. При нехватке данных\nиспользуй priority=undetermined и укажи, какие сведения отсутствуют. Не помещай\nв summary другого кандидата. Сохрани общий summary и technical_report для полного\nотчёта патруля, даже когда случаи будут доставлены отдельными карточками.\n'),
+        )),
+    )
+    for path, replacements in edits:
+        original = files[path] if path in files else path.read_text(encoding="utf-8")
+        text = original
+        for before, after in replacements:
             if after not in text:
                 text = once(text, before, after)
         if text != original:
@@ -2593,7 +2714,8 @@ def stage_final_limit(files):
     files = stage_mcp_event_policy(stage_structured_evidence(stage_card_style(files)))
     files = stage_syslog_origin(files)
     files = stage_patrol_notifications(stage_active_response(stage_cryptopto_profile(files)))
-    return stage_patrol_other_candidates(stage_vulnerability_priorities(stage_operational_patrol(files)))
+    files = stage_patrol_other_candidates(stage_vulnerability_priorities(stage_operational_patrol(files)))
+    return stage_patrol_cases(files)
 
 
 def stage_cryptopto_profile(files):
@@ -2725,7 +2847,8 @@ def stage_windows():
             "afe560271cb4aef4d8f6ce42c94951f81e9a871dd70674dae1f053bd4d0adebb",
             "3c466fa07c8f0e742cd595dc5843b95b0b8ac3ed2942b4bf96aeb9d66ea4c2ea",
             "d2f4390bb14ebadfe90503a77f423a2de48f0f18c346fabe32193ce0d6af5e0a",
-            "07f26684a7b02d59af8f00439c899ab93c89b503fc08dcb5604af46d82ee1c58"},
+            "07f26684a7b02d59af8f00439c899ab93c89b503fc08dcb5604af46d82ee1c58",
+            "04db1f79cab6437d9b2f017e38f43e04ff2a1b827c8a1ce8fe745ee201758093"},
             "Unrecognized installed policy runtime; local changes require review")
     if "from known_activity import live_plan, daily_windows, windows_report" in original:
         require("cards = windows_report(context)" in original and

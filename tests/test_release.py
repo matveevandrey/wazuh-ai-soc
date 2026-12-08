@@ -58,10 +58,51 @@ class ReleaseTests(unittest.TestCase):
             analysis = {"summary": "Суточное заключение.", "technical_report": "Основные детали."}
             context = {"start": "2026-12-07T00:00:00+03:00", "end": "2026-12-08T00:00:00+03:00"}
             module["append_patrol_digest"](analysis, context, reports, Mock())
-            self.assertIn("Отчётов патруля ниже порога Telegram:** 1.", analysis["summary"])
+            self.assertIn("Случаев патруля в суточной сводке:** 1.", analysis["summary"])
             self.assertIn("- 21:00 На ts1 зафиксированы ошибки КриптоПро.", analysis["technical_report"])
             for omitted in ("Хронология", "уже отправлен", "вне периода"):
                 self.assertNotIn(omitted, analysis["technical_report"])
+
+    def test_patrol_cases_threshold_and_independent_digest(self):
+        from unittest.mock import Mock
+
+        module = runpy.run_path(str(INSTALL["TREE"]/"opt/wazuh-ai/patrol_notifications.py"))
+        cfg = {"telegram_enabled": True, "telegram_patrol": True, "telegram_patrol_min_priority": "medium"}
+        analysis = {"structured": True, "priority": "medium"}
+        rows = [
+            {"case_ref": "C1", "agent_id": "237", "agent_name": "ts2.example", "rule_id": "61061", "level": 10},
+            {"case_ref": "C2", "agent_id": "321", "agent_name": "mail.example", "rule_id": "31533", "level": 10},
+        ]
+        context = {"candidate_count": 2, "candidates": rows}
+        base = {"confidence": "medium", "compromise_status": "not_confirmed", "technical_report": "Хронология и рекомендации."}
+        raw = [
+            dict(base, candidate_refs=["C1"], title="CSP", summary="Серия сбоев.", priority="medium"),
+            dict(base, candidate_refs=["C2"], title="ActiveSync", summary="Данных на всё окно не хватило.", priority="undetermined"),
+        ]
+        prepare = module["prepare_cases"]
+        cards = prepare(cfg, analysis, raw, context, {}, str)
+        self.assertNotIn("telegram_skip_reason", cards[0])
+        self.assertEqual(cards[1]["telegram_skip_reason"], "assessment_incomplete")
+        self.assertNotIn("mail.example", cards[0]["summary"])
+        self.assertIn("mail.example", cards[1]["digest_line"])
+        self.assertFalse(prepare(cfg, analysis, raw[:1], context, {}, str))
+        low = [raw[0], dict(raw[1], priority="low")]
+        self.assertEqual(prepare(cfg, analysis, low, context, {}, str)[1]["telegram_skip_reason"], "below_min_priority")
+        rows[1]["level"] = 13
+        self.assertNotIn("telegram_skip_reason", prepare(cfg, analysis, raw, context, {}, str)[1])
+        self.assertFalse(prepare(cfg, analysis, [dict(raw[0], candidate_refs=["C1", "C2"])], context, {}, str))
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            (reports/"20261208-130100-000001-patrol.json").write_text(json.dumps({
+                "mode": "patrol", "created": "2026-12-08T13:01:00+03:00",
+                "analysis": {"telegram_cases": cards},
+            }))
+            digest = {"summary": "Суточная сводка", "technical_report": ""}
+            period = {"start": "2026-12-08T00:00:00+03:00", "end": "2026-12-09T00:00:00+03:00"}
+            module["append_patrol_digest"](digest, period, reports, Mock())
+            self.assertIn("mail.example", digest["technical_report"])
+            self.assertIn("оценка не завершена", digest["technical_report"])
+            self.assertNotIn("ts2.example", digest["technical_report"])
 
     def test_llm_settings_and_migration(self):
         stage = UPGRADE["stage_llm"]

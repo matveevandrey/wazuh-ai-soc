@@ -69,6 +69,7 @@ def parse_ai_report(raw):
                 "confidence_reason": _text(obj.get("confidence_reason"), 1000),
                 "summary": summary,
                 "technical_report": technical,
+                "patrol_cases": obj.get("patrol_cases"),
                 "structured": True,
             }
     fallback = re.sub(r"^\s*```(?:json|markdown)?\s*", "", raw, flags=re.I)
