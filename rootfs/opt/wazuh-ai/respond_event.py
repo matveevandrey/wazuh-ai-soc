@@ -17,7 +17,7 @@ MAX_ALERT_BYTES = 262144
 MAX_EVENT_AGE = timedelta(minutes=10)
 
 
-def candidate(soc, event, config, networks, now):
+def candidate(soc, event, config, networks, now, *, known_profiles=None):
     from known_activity import field, matches, profiles
 
     if not isinstance(event, dict):
@@ -43,7 +43,9 @@ def candidate(soc, event, config, networks, now):
     if trusted and rule not in trusted.get(agent, []):
         return "untrusted_source", {}
     special = set(map(str, soc.CFG["special_rule_ids"]))
-    if any(matches(profile, event, special) for profile in profiles().values()):
+    if known_profiles is None:
+        known_profiles = profiles().values()
+    if any(matches(profile, event, special) for profile in known_profiles):
         return "known_activity", {}
 
     def cleaned(path, limit, fallback=""):

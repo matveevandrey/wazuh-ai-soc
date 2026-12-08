@@ -2,7 +2,7 @@
 Description=Wazuh AI SOC timer - patrol
 
 [Timer]
-OnCalendar=*-*-* *:00,15,30,45:00
+OnCalendar=*-*-* *:00/5:00
 Persistent=true
 AccuracySec=30s
 Unit=wazuh-ai-patrol.service

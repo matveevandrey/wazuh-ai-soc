@@ -361,6 +361,10 @@ def review(soc, mode, context, analysis, usage):
                          f"(ID {row['agent_id']}), правило {row['rule_id']}, алерт {row['alert_id']}. {row['reason']}")
         details = "\n".join(lines) if lines else "Подходящих предложений для публикации не было."
         attach_section(analysis, details, added)
+        if added:
+            from fast_response import announce
+
+            announce(soc, results, mode="patrol")
     except Exception as error:
         soc.LOG.warning("Active response unavailable (%s)", type(error).__name__)
         usage["active_response"] = {"status": "error"}

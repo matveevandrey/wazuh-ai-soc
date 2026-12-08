@@ -626,6 +626,46 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(len(commits), 1)
             self.assertIn("123.456", commits[0][1]["8.8.8.8"])
 
+    def test_fast_timer_and_notification(self):
+        from types import SimpleNamespace
+
+        modules = {
+            "active_response": SimpleNamespace(),
+            "known_activity": SimpleNamespace(documents=lambda *a, **k: {}, profiles=lambda: {}),
+            "respond_event": SimpleNamespace(candidate=None, MAX_EVENT_AGE=timedelta(minutes=10)),
+        }
+        with patch.dict(sys.modules, modules):
+            app = INSTALL["TREE"] / "opt/wazuh-ai"
+            runtime = runpy.run_path(str(app / "fast_response.py"))
+        due = runtime["full_patrol_due"]
+        when = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+        slot, should_run = due(when, None)
+        self.assertTrue(should_run)
+        self.assertEqual(due(when + timedelta(minutes=5), slot), (slot, False))
+        self.assertEqual(due(when + timedelta(minutes=34), slot), (slot + 1, True))
+        sent = []
+        logs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "active-response.json").touch()
+            modules["active_response"].load_config = lambda x: ({"enabled": True}, {}, [])
+            soc = SimpleNamespace(
+                CONF=path, ALERT_INDEX="alerts", time_filter=lambda *a: {},
+                CFG={"indexing_delay_minutes": 2, "telegram_enabled": True},
+                CREDS={"telegram_chat": "test"},
+                LOG=SimpleNamespace(info=lambda *a: logs.append(a)),
+                telegram_request=lambda *a: sent.append(a),
+            )
+            runtime["run"](soc, None, when)
+            self.assertIn("llm=false", logs[0][0])
+            row = dict(ip="8.8.8.8", timeout="30m", agent_name="host <one>",
+                       agent_id="008", rule_id="31168", alert_id="123.456", reason="a & b")
+            runtime["announce"](soc, [dict(row, status="already_active")])
+            self.assertFalse(sent)
+            runtime["announce"](soc, [dict(row, status="published")])
+            self.assertIn("host &lt;one&gt;", sent[0][1]["text"])
+            self.assertIn("a &amp; b", sent[0][1]["text"])
+
     def test_gateway_blocklist_without_credentials_and_invalid_state(self):
         import ast
         from types import SimpleNamespace

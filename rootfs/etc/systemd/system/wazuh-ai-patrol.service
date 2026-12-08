@@ -15,7 +15,7 @@ WorkingDirectory=/opt/wazuh-ai
 
 LoadCredential=credentials.json:/etc/wazuh-ai/credentials.json
 
-ExecStart=/opt/wazuh-mcp/venv/bin/python /opt/wazuh-ai/soc.py patrol
+ExecStart=/opt/wazuh-mcp/venv/bin/python /opt/wazuh-ai/soc.py scheduled-patrol
 
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1

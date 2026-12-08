@@ -1321,6 +1321,7 @@ def main():
         choices=[
             "check",
             "patrol",
+            "scheduled-patrol",
             "daily",
             "vulnerability",
             "weekly",
@@ -1364,7 +1365,12 @@ def main():
                     "weekly": run_weekly
                 }
 
-                handlers[args.mode](client)
+                if args.mode == "scheduled-patrol":
+                    from fast_response import dispatch
+
+                    dispatch(sys.modules[__name__], client)
+                else:
+                    handlers[args.mode](client)
 
         LOG.info(
             "SOC mode completed: %s",
