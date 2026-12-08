@@ -263,6 +263,44 @@ def _conclusion(value):
     return '\n\n'.join(prefix+chunks)
 
 
+def _patrol_summary(summary, technical):
+    visible, extra = [], []
+    title = None
+    has_conclusion = False
+    is_detail = False
+    labels = re.compile(r'^(?:\*\*)?(Узел|Период|События|Источник):(?:\*\*)?\s+', re.I)
+    for block in re.split(r'\n\s*\n', _summary_layout(summary)):
+        if not block:
+            continue
+        if block.startswith('**ТЕСТОВОЕ СООБЩЕНИЕ'):
+            visible.append(block)
+        elif block.startswith('**Активная реакция.**'):
+            visible.append(block)
+        elif block.startswith('## Тема: ') and not title and not has_conclusion:
+            title = block.splitlines()[0][len('## Тема: '):].strip()[:100]
+            remaining = block.splitlines()[1:]
+            if remaining:
+                extra.append('\n'.join(remaining))
+        elif not is_detail and labels.match(block):
+            line = block.splitlines()[0]
+            visible.append(labels.sub(r'**\1:** ', line, count=1))
+            if len(block.splitlines()) > 1:
+                extra.append('\n'.join(block.splitlines()[1:]))
+        elif not is_detail and not has_conclusion and not block.startswith(('#', '|', '-')):
+            visible.append(block.splitlines()[0])
+            has_conclusion = True
+            if len(block.splitlines()) > 1:
+                extra.append('\n'.join(block.splitlines()[1:]))
+        else:
+            extra.append(block)
+            is_detail = True
+    if extra:
+        technical = '\n\n'.join(filter(None, (technical, '## Дополнительные наблюдения\n\n' + '\n\n'.join(extra))))
+    if re.search(r'^## Активная реакция\s*\n+Данные об активной реакции недоступны', technical, re.M):
+        visible.append('**Активная реакция.** Данные недоступны.')
+    return title, '\n\n'.join(visible), technical
+
+
 def render_markdown(mode, analysis, cfg=None, now=None):
     cfg=cfg or {}
     max_total=max(8000,min(30000,int(cfg.get('telegram_rich_max_chars',30000))))
@@ -285,6 +323,14 @@ def render_markdown(mode, analysis, cfg=None, now=None):
     summary, actions = split_summary_actions(summary)
     if actions:
         technical = "## Рекомендации\n\n" + actions + "\n\n" + technical
+    if mode == 'patrol':
+        title, summary, technical = _patrol_summary(summary, technical)
+        head = (f'*ZIMGUARD | SOC · {now:%d.%m.%Y %H:%M} МСК*\n\n'
+                f"# {('🔎 ' + title) if title else LABELS[mode]}\n\n"
+                f'**Приоритет:** {priority[0]} {priority[1]} · **Уверенность AI:** {confidence[0]} {confidence[1]}\n\n'
+                f'**Компрометация:** {compromise[0]} {compromise[1]}\n\n')
+        summary = summary or 'Краткое заключение отсутствует.'
+        max_visible = min(max_visible, 1200)
     p=clean_markdown(analysis.get('priority_reason'))
     c=clean_markdown(analysis.get('confidence_reason'))
     reason='\n\n'.join(x for x in ('### Обоснование приоритета\n\n'+p if p else '', '### Обоснование уверенности\n\n'+c if c else '') if x)
@@ -294,7 +340,8 @@ def render_markdown(mode, analysis, cfg=None, now=None):
     # Bound after decoration as HTML table markup adds overhead. Never cut generated tags.
     visible_budget=max_visible
     for _ in range(12):
-        result=head+_styled_sections(_conclusion(_summary_layout(_bounded(summary,visible_budget,60))))
+        visible = _bounded(summary,visible_budget,60)
+        result = head + _styled_sections(visible if mode == 'patrol' else _conclusion(_summary_layout(visible)))
         if utf16_length(result)<=min(max_total-200,max_visible+utf16_length(head)+1500): break
         visible_budget=max(100,visible_budget*2//3)
     if utf16_length(result)>max_total-200:
@@ -370,6 +417,8 @@ def deliver(mode, analysis, cfg, chat_id, request, log, now=None):
     safe["summary"], actions = split_summary_actions(safe["summary"])
     if actions:
         safe["technical_report"] = actions + "\n\n" + safe["technical_report"]
+    if mode == 'patrol' and safe.get('structured'):
+        _, safe["summary"], safe["technical_report"] = _patrol_summary(safe["summary"], safe["technical_report"])
     limit = max(500, min(1800, int(cfg.get('telegram_max_chars', 1800))))
     text = telegram_summary_text(safe, min(950, int(cfg.get('telegram_summary_chars', 950))))
     parts = _safe_fallback_messages(text, LABELS[mode], limit)

@@ -788,7 +788,7 @@ class ReleaseTests(unittest.TestCase):
                 for level, scale in (("low","▰▱▱"),("medium","▰▰▱"),("high","▰▰▰"),("undetermined","▱▱▱")):
                     sample["confidence"] = level
                     rendered = rich.render_markdown(mode,sample)
-                    self.assertIn("# "+heading+"\n",rendered)
+                    self.assertIn("# "+("🔎 Повторные ошибки входа" if mode == "patrol" else heading)+"\n",rendered)
                     self.assertIn("🟠 ВЫСОКИЙ",rendered)
                     self.assertIn("⚪ НЕ УСТАНОВЛЕНА",rendered)
                     self.assertIn(scale,rendered)
@@ -809,18 +809,26 @@ class ReleaseTests(unittest.TestCase):
                 self.assertIn("ZIMGUARD", message)
                 self.assertIn("ТЕСТОВОЕ СООБЩЕНИЕ", message)
                 front, details = message.split("<details>")
-                self.assertIn("<table bordered striped compact>", front)
+                if mode == "patrol":
+                    self.assertIn("🔎 Повторные ошибки входа", front)
+                    self.assertIn("17 ошибок входа", front)
+                    self.assertNotIn("<table", front)
+                    self.assertIn("Хронология", details)
+                else:
+                    self.assertIn("<table bordered striped compact>", front)
                 self.assertNotIn("Рекомендации", front)
                 self.assertIn("<summary>Показать ещё</summary>", details)
                 self.assertIn("Проверить отображение таблицы", details)
             layout = rich_preview.demo("patrol")
             layout["summary"] = "Заключение.\nУзел: сервер (агент 198). Период: 18:13–19:28 МСК.\n- Наблюдение"
             visible = rich_preview.render_markdown("patrol",layout,now=instant).split("<details>")[0]
-            self.assertIn("> Заключение.\n\n**Узел:** сервер (агент 198).\n\n**Период:** 18:13–19:28 МСК.\n\n- Наблюдение", visible)
+            self.assertIn("Заключение.\n\n**Узел:** сервер (агент 198).\n\n**Период:** 18:13–19:28 МСК.", visible)
+            self.assertNotIn("Наблюдение", visible)
             sample = rich_preview.demo("patrol")
             sample.update(summary="Факт.\n\n| Сервер | Что проверить |\n|---|---|\n| SQL01 | Доступ к БД |\n\n1. Сверить журналы.",technical_report="")
             front, details = rich_preview.render_markdown("patrol",sample,now=instant).split("<details>")
-            self.assertIn("SQL01", front)
+            self.assertNotIn("SQL01", front)
+            self.assertIn("SQL01", details)
             for action in ("Доступ к БД", "Сверить журналы"):
                 self.assertNotIn(action, front)
                 self.assertIn(action, details)

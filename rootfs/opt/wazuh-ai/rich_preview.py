@@ -40,6 +40,12 @@ def demo(mode):
     }
     summary, heading, table, technical = rows[mode]
     base.update(summary=('**ТЕСТОВОЕ СООБЩЕНИЕ — демонстрационные данные.**\n\n' + summary + '\n\n## ' + heading + '\n\n' + table + '\n\n## Рекомендации\n\n1. Проверить отображение таблицы.\n2. Раскрыть технический раздел.'), technical_report=technical)
+    if mode == 'patrol':
+        base['summary'] = ('**ТЕСТОВОЕ СООБЩЕНИЕ — демонстрационные данные.**\n\n'
+                           '## Тема: Повторные ошибки входа\n\n' + summary +
+                           '\n\nУзел: mail.example.invalid (агент id 008)\n\nСобытия: 17 ошибок входа.'
+                           '\n\nПериод: 10:00–10:30 МСК.')
+        base['technical_report'] += '\n\n## Рекомендации\n\n1. Проверить отображение таблицы.'
     if mode == 'vulnerability':
         base.update(priority='high', compromise_status='not_applicable')
     return base
