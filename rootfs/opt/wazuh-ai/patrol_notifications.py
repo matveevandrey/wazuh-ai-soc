@@ -41,6 +41,24 @@ def requires_delivery(config, context, usage):
     return False
 
 
+def case_conclusion(summary):
+    """Extract prose before rebuilding the card's heading and metadata."""
+    for line in summary.splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", "|", "-")):
+            continue
+        plain = line.lstrip("> ").strip()
+        if plain.startswith("**") and plain.endswith("**"):
+            plain = plain[2:-2].strip()
+        if re.match(r"^(?:\*\*)?(?:Тема|Узел|Период|События|Источник)\s*[:*]", plain, re.I):
+            continue
+        plain = re.sub(r"^(?:\*\*)?Вывод\s*:\**\s*", "", plain, flags=re.I)
+        conclusion = re.split(r"\s+(?:\*\*)?(?:Узел|Период|События|Источник)\s*:", plain, maxsplit=1, flags=re.I)[0]
+        if conclusion.strip():
+            return " ".join(conclusion.split())[:600]
+    return "Оценка случая приведена в подробностях."
+
+
 def prepare_cases(config, analysis, raw, context, usage, clean):
     """Split a complete, verified partition of the candidates into delivery cards."""
     candidates = context.get("candidates", [])
@@ -85,9 +103,14 @@ def prepare_cases(config, analysis, raw, context, usage, clean):
             name = row.get("agent_name") or (row.get("sample", {}).get("agent") or {}).get("name")
             hosts[agent] = clean(str(name)) if name else hosts.get(agent, "unknow")
         node = ", ".join(f"{host} (агент id {agent})" for agent, host in hosts.items())
-        title = " ".join(fields["title"].split())[:100]
-        conclusion = " ".join(fields["summary"].split())[:600]
-        summary = f"## Тема: {title}\n\n{conclusion}\n\nУзел: {node}"
+        title = " ".join(fields["title"].split()).lstrip("# ").removeprefix("Тема:").strip()[:100]
+        conclusion = case_conclusion(fields["summary"])
+        header = [f"## Тема: {title}", f"Узел: {node}"]
+        if context.get("start") and context.get("end"):
+            start, end = [datetime.fromisoformat(context[key]) for key in ("start", "end")]
+            last = f"{end:%H:%M:%S}" if start.date() == end.date() else f"{end:%d.%m.%Y %H:%M:%S}"
+            header.append(f"Период: {start:%d.%m.%Y %H:%M:%S}–{last} МСК")
+        summary = "\n\n".join((*header, conclusion))
         technical = fields["technical_report"]
         if fields["connection_reason"]:
             technical = "## Связь между событиями\n\n" + fields["connection_reason"] + "\n\n" + technical

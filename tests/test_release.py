@@ -76,7 +76,8 @@ class ReleaseTests(unittest.TestCase):
         context = {"candidate_count": 2, "candidates": rows}
         base = {"confidence": "medium", "compromise_status": "not_confirmed", "technical_report": "Хронология и рекомендации."}
         raw = [
-            dict(base, candidate_refs=["C1"], title="CSP", summary="Серия сбоев.", priority="medium"),
+            dict(base, candidate_refs=["C1"], title="CSP",
+                 summary="## Тема: Повторная шапка\n\nСерия сбоев.\n\nУзел: guessed.example.", priority="medium"),
             dict(base, candidate_refs=["C2"], title="ActiveSync", summary="Данных на всё окно не хватило.", priority="undetermined"),
         ]
         prepare = module["prepare_cases"]
@@ -84,6 +85,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn("telegram_skip_reason", cards[0])
         self.assertEqual(cards[1]["telegram_skip_reason"], "assessment_incomplete")
         self.assertNotIn("mail.example", cards[0]["summary"])
+        self.assertIn("Узел: ts2.example (агент id 237)\n\nСерия сбоев.", cards[0]["summary"])
+        self.assertNotIn("Повторная шапка", cards[0]["summary"])
+        self.assertNotIn("guessed.example", cards[0]["summary"])
         self.assertIn("mail.example", cards[1]["digest_line"])
         self.assertFalse(prepare(cfg, analysis, raw[:1], context, {}, str))
         low = [raw[0], dict(raw[1], priority="low")]
@@ -879,6 +883,25 @@ class ReleaseTests(unittest.TestCase):
             front = rich_preview.render_markdown("patrol", layout, now=instant).split("<details>")[0]
             self.assertIn("оценка не завершена", front)
             self.assertEqual(front.count("ts1.example.invalid"), 1)
+            sample = rich_preview.demo("patrol")
+            sample["summary"] = (
+                "## Тема: Повторные сбои Apache\n\n"
+                "Узел: app.example.invalid (агент id 201)\n\n"
+                "Период: 08.12.2026, 13:13–13:58 МСК.\n\n"
+                "Зафиксировано шесть ошибок сегментации."
+            )
+            sample["technical_report"] = (
+                "## Доказательства\n\n- Шесть алертов.\n\n"
+                "## Ограничения\n\nПроверено 18 из 37 событий.\n\n"
+                "## Рекомендации\n\n1. Сверить журналы."
+            )
+            front, details = rich_preview.render_markdown("patrol", sample, now=instant).split("<details>")
+            self.assertIn("**Узел:** app.example.invalid (агент id 201)", front)
+            self.assertIn("Зафиксировано шесть ошибок сегментации.", front)
+            self.assertNotIn("Краткое заключение отсутствует", front)
+            self.assertNotIn("app.example.invalid", details)
+            self.assertNotIn("*Проверено 18 из 37 событий.*", details)
+            self.assertIn("1. Сверить журналы.", details)
             sample = rich_preview.demo("patrol")
             sample.update(summary="Факт.\n\n| Сервер | Что проверить |\n|---|---|\n| SQL01 | Доступ к БД |\n\n1. Сверить журналы.",technical_report="")
             front, details = rich_preview.render_markdown("patrol",sample,now=instant).split("<details>")

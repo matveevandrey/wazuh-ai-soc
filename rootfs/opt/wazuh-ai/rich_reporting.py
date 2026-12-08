@@ -182,7 +182,7 @@ def _inline_table(value):
     return ''.join(out)
 
 
-def _styled_sections(value, technical=False):
+def _styled_sections(value, technical=False, italic_limitations=True):
     lines = value.splitlines()
     out, i, limitations = [], 0, False
     while i < len(lines):
@@ -223,7 +223,7 @@ def _styled_sections(value, technical=False):
             if not technical and any(x.strip() for x in out) and next((x.strip() for x in reversed(out) if x.strip()), '') != '---':
                 out.extend(['','---',''])
             out.extend(['', ('#' * ((3 if technical else 2) + int(depth >= 3)))+' '+label, ''])
-        elif technical and limitations and line.strip() and not re.match(r'^[-*+|>]|^\d+[.)]\s', line) and line != '---':
+        elif technical and italic_limitations and limitations and line.strip() and not re.match(r'^[-*+|>]|^\d+[.)]\s', line) and line != '---':
             out.append('*'+line+'*' if not any(x in line for x in ('*','_','`','==')) else line)
         else:
             out.append(line)
@@ -281,7 +281,7 @@ def _patrol_summary(summary, technical, agents=None):
             remaining = block.splitlines()[1:]
             if remaining:
                 extra.append('\n'.join(remaining))
-        elif labels.match(block) and (not is_detail or labels.match(block)[1].casefold() == 'другие кандидаты'):
+        elif labels.match(block) and (not is_detail or labels.match(block)[1].casefold() in {'другие кандидаты', 'узел'}):
             line = block.splitlines()[0]
             visible.append(labels.sub(r'**\1:** ', line, count=1))
             if len(block.splitlines()) > 1:
@@ -393,7 +393,7 @@ def render_markdown(mode, analysis, cfg=None, now=None):
     if room<100: return result
     budget=room
     for _ in range(16):
-        styled=_styled_sections(_bounded(detail,budget,150),technical=True)
+        styled=_styled_sections(_bounded(detail,budget,150),technical=True,italic_limitations=mode != 'patrol')
         candidate=result+opening+styled+closing
         if utf16_length(candidate)<=max_total:
             return candidate
