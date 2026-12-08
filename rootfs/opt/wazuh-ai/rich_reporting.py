@@ -263,12 +263,12 @@ def _conclusion(value):
     return '\n\n'.join(prefix+chunks)
 
 
-def _patrol_summary(summary, technical):
+def _patrol_summary(summary, technical, agents=None):
     visible, extra = [], []
     title = None
     has_conclusion = False
     is_detail = False
-    labels = re.compile(r'^(?:\*\*)?(Узел|Период|События|Источник):(?:\*\*)?\s+', re.I)
+    labels = re.compile(r'^(?:\*\*)?(Узел|Период|События|Источник|Другие кандидаты):(?:\*\*)?\s+', re.I)
     for block in re.split(r'\n\s*\n', _summary_layout(summary)):
         if not block:
             continue
@@ -281,7 +281,7 @@ def _patrol_summary(summary, technical):
             remaining = block.splitlines()[1:]
             if remaining:
                 extra.append('\n'.join(remaining))
-        elif not is_detail and labels.match(block):
+        elif labels.match(block) and (not is_detail or labels.match(block)[1].casefold() == 'другие кандидаты'):
             line = block.splitlines()[0]
             visible.append(labels.sub(r'**\1:** ', line, count=1))
             if len(block.splitlines()) > 1:
@@ -296,6 +296,15 @@ def _patrol_summary(summary, technical):
             is_detail = True
     if extra:
         technical = '\n\n'.join(filter(None, (technical, '## Дополнительные наблюдения\n\n' + '\n\n'.join(extra))))
+    if agents and len(agents) > 1 and not any(line.casefold().startswith('**другие кандидаты:**') for line in visible):
+        primary = next((re.search(r'\(агент\s+(?:id\s+)?([0-9]+)\)', line, re.I)
+                        for line in visible if line.startswith('**Узел:**')), None)
+        remaining = [(agent, name) for agent, name in agents.items() if not primary or agent != primary[1]]
+        names = [f'{name} (агент id {agent})' if name else f'агент {agent}' for agent, name in remaining[:2]]
+        if len(remaining) > 2:
+            names.append(f'ещё {len(remaining) - 2}')
+        label = 'Другие кандидаты' if primary else 'Кандидаты патруля'
+        visible.append(f'**{label}:** {clean_markdown(", ".join(names))} · оценки в подробностях.')
     if re.search(r'^## Активная реакция\s*\n+Данные об активной реакции недоступны', technical, re.M):
         visible.append('**Активная реакция.** Данные недоступны.')
     return title, '\n\n'.join(visible), technical
@@ -353,7 +362,7 @@ def render_markdown(mode, analysis, cfg=None, now=None):
     if actions:
         technical = "## Рекомендации\n\n" + actions + "\n\n" + technical
     if mode == 'patrol':
-        title, summary, technical = _patrol_summary(summary, technical)
+        title, summary, technical = _patrol_summary(summary, technical, analysis.get('patrol_agents'))
         head = (f'*ZIMGUARD | SOC · {now:%d.%m.%Y %H:%M} МСК*\n\n'
                 f"# {('🔎 ' + title) if title else LABELS[mode]}\n\n"
                 f'**Приоритет:** {priority[0]} {priority[1]} · **Уверенность AI:** {confidence[0]} {confidence[1]}\n\n'
@@ -450,7 +459,8 @@ def deliver(mode, analysis, cfg, chat_id, request, log, now=None):
     if actions:
         safe["technical_report"] = actions + "\n\n" + safe["technical_report"]
     if mode == 'patrol' and safe.get('structured'):
-        _, safe["summary"], safe["technical_report"] = _patrol_summary(safe["summary"], safe["technical_report"])
+        _, safe["summary"], safe["technical_report"] = _patrol_summary(safe["summary"], safe["technical_report"],
+                                                                       safe.get("patrol_agents"))
     if mode == 'vulnerability':
         safe.setdefault("vulnerability_coverage", "Данные об охвате недоступны.")
         safe["vulnerability_coverage"] = remove_links(safe["vulnerability_coverage"])

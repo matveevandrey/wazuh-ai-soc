@@ -715,6 +715,16 @@ def save_report(mode, analysis, context, usage):
     analysis["priority"] = str(analysis.get("priority", "undetermined"))
     analysis["confidence"] = str(analysis.get("confidence", "undetermined"))
     analysis["compromise_status"] = str(analysis.get("compromise_status", "undetermined"))
+    if mode == "patrol":
+        agents = {}
+        for candidate in context.get("candidates", []):
+            agent = str(candidate.get("agent_id", ""))
+            if not agent.isdecimal():
+                continue
+            name = candidate.get("agent_name") or (candidate.get("sample", {}).get("agent") or {}).get("name")
+            agents[agent] = clean_report(str(name)) if name else agents.get(agent)
+        if len(agents) > 1:
+            analysis["patrol_agents"] = agents
     from patrol_notifications import DEFERRED, append_patrol_digest, delivery_threshold
     if mode == "patrol":
         minimum = delivery_threshold(CFG, analysis, context, usage)
