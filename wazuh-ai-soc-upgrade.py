@@ -1997,15 +1997,16 @@ def load_config(path):
         if secs > ROUTEROS_TIMEOUT_SECONDS:
             raise ValueError("Timeout exceeds RouterOS address-list limit")
         timeouts[value] = secs
-    if cfg["enabled"] and not cfg["trusted_sources"]:
-        raise ValueError("Active response requires trusted_sources")
+    sources = cfg["trusted_sources"]
+    if not isinstance(sources, dict):
+        raise ValueError("trusted_sources must be an object")
     networks = []
     for item in cfg["allowlist"]:
         item = ipaddress.IPv4Network(item["address"], strict=True)
         if item.prefixlen < 1:
             raise ValueError("Allowlist prefix length must be 1–32")
         networks.append(item)
-    for agent, rules in cfg["trusted_sources"].items():
+    for agent, rules in sources.items():
         if not re.fullmatch(r"[0-9]{3,8}", agent) or not isinstance(rules, list) or not rules:
             raise ValueError("trusted_sources maps Wazuh agent IDs to rule IDs")
         if not all(isinstance(rule, str) and re.fullmatch(r"[0-9]+", rule) for rule in rules):
@@ -2104,9 +2105,10 @@ def collect(soc, context, cfg, networks, now):
     upper = min(utc(context["end"]), now)
     if lower >= upper:
         return {}
+    sources = cfg["trusted_sources"]
     scopes = {
         (str(row["agent_id"]), str(row["rule_id"])) for row in context["candidates"]
-        if str(row["rule_id"]) in cfg["trusted_sources"].get(str(row["agent_id"]), [])
+        if not sources or str(row["rule_id"]) in sources.get(str(row["agent_id"]), [])
     }
     groups = defaultdict(dict)
     if not scopes:
@@ -2596,7 +2598,8 @@ def stage_windows():
             "b5f925650f0631cc0ae526aca3bc3cde83628ea613409ddd24fbeb610f3180e8",
             "bef92aedeed0d40ad5be4ffff9e818b8d0d3defeab2483b2ed0596dbfd93e817",
             "8d7a4a8fc42f3d8364050da9e4dc5c478bef2bc341dc71190c66951ae114cbfc",
-            "0403b329101e4bfa0d42206ca33e0dee54e54c9586a38da8bc7a18499d39337a"},
+            "0403b329101e4bfa0d42206ca33e0dee54e54c9586a38da8bc7a18499d39337a",
+            "b55f4d0305f0d029f1a57d1ae1c0302dfb5491ffb8b387f38592c59345376bc7"},
             "Unrecognized installed policy runtime; local changes require review")
     if "from known_activity import live_plan, daily_windows, windows_report" in original:
         require("cards = windows_report(context)" in original and

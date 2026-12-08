@@ -44,15 +44,16 @@ def load_config(path):
         if secs > ROUTEROS_TIMEOUT_SECONDS:
             raise ValueError("Timeout exceeds RouterOS address-list limit")
         timeouts[value] = secs
-    if cfg["enabled"] and not cfg["trusted_sources"]:
-        raise ValueError("Active response requires trusted_sources")
+    sources = cfg["trusted_sources"]
+    if not isinstance(sources, dict):
+        raise ValueError("trusted_sources must be an object")
     networks = []
     for item in cfg["allowlist"]:
         item = ipaddress.IPv4Network(item["address"], strict=True)
         if item.prefixlen < 1:
             raise ValueError("Allowlist prefix length must be 1–32")
         networks.append(item)
-    for agent, rules in cfg["trusted_sources"].items():
+    for agent, rules in sources.items():
         if not re.fullmatch(r"[0-9]{3,8}", agent) or not isinstance(rules, list) or not rules:
             raise ValueError("trusted_sources maps Wazuh agent IDs to rule IDs")
         if not all(isinstance(rule, str) and re.fullmatch(r"[0-9]+", rule) for rule in rules):
@@ -151,9 +152,10 @@ def collect(soc, context, cfg, networks, now):
     upper = min(utc(context["end"]), now)
     if lower >= upper:
         return {}
+    sources = cfg["trusted_sources"]
     scopes = {
         (str(row["agent_id"]), str(row["rule_id"])) for row in context["candidates"]
-        if str(row["rule_id"]) in cfg["trusted_sources"].get(str(row["agent_id"]), [])
+        if not sources or str(row["rule_id"]) in sources.get(str(row["agent_id"]), [])
     }
     groups = defaultdict(dict)
     if not scopes:

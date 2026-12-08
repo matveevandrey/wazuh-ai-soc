@@ -387,6 +387,37 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(result["policy_event_counts"],{"context_only":1,"unmatched":1})
         self.assertIn("cryptopto",result["known_activity"])
 
+    def test_active_response_empty_sources_allows_all_patrol_candidates(self):
+        from types import SimpleNamespace
+
+        module = runpy.run_path(str(INSTALL["TREE"]/"opt/wazuh-ai/active_response.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"active-response.json"
+            cfg = json.loads((INSTALL["TREE"]/"etc/wazuh-ai/active-response.json").read_bytes())
+            cfg["enabled"] = True
+            path.write_text(json.dumps(cfg))
+            self.assertEqual(module["load_config"](path)[0]["trusted_sources"], {})
+            path.write_text(json.dumps(dict(cfg, trusted_sources=[])))
+            with self.assertRaisesRegex(ValueError, "must be an object"):
+                module["load_config"](path)
+
+        now = datetime(2026, 12, 8, 2, tzinfo=timezone.utc)
+        candidates = {"start": (now - timedelta(hours=1)).isoformat(), "end": now.isoformat(),
+                      "candidates": [{"agent_id": agent, "rule_id": "31168"} for agent in ("085", "199")]}
+
+        def documents(client, index, filters):
+            agent = filters[1]["term"]["agent.id"]
+            return {i: {"id": agent + str(i), "timestamp": (now - timedelta(seconds=i)).isoformat(),
+                        "data.srcip": {"085": "8.8.8.8", "199": "1.1.1.1"}[agent]} for i in (1, 2)}
+
+        policy = SimpleNamespace(documents=documents, field=dict.get, profiles=dict, matches=lambda *args: False)
+        soc = SimpleNamespace(ALERT_INDEX="alerts", index_client=contextlib.nullcontext,
+                              time_filter=lambda *args: {}, clean_report=str, CFG={"special_rule_ids": []})
+        with patch.dict(sys.modules, {"known_activity": policy}):
+            self.assertEqual(set(module["collect"](soc, candidates, cfg, [], now)), {"8.8.8.8", "1.1.1.1"})
+            limited = dict(cfg, trusted_sources={"085": ["31168"]})
+            self.assertEqual(set(module["collect"](soc, candidates, limited, [], now)), {"8.8.8.8"})
+
     def test_active_response_expiry_and_deduplication(self):
         module = runpy.run_path(str(INSTALL["TREE"]/"opt/wazuh-ai/active_response.py"))
         cfg, timeouts, networks = module["load_config"](INSTALL["TREE"]/"etc/wazuh-ai/active-response.json")
