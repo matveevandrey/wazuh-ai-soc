@@ -365,7 +365,8 @@ def render_markdown(mode, analysis, cfg=None, now=None):
         title, summary, technical = _patrol_summary(summary, technical, analysis.get('patrol_agents'))
         head = (f'*ZIMGUARD | SOC · {now:%d.%m.%Y %H:%M} МСК*\n\n'
                 f"# {('🔎 ' + title) if title else LABELS[mode]}\n\n"
-                f'**Приоритет:** {priority[0]} {priority[1]} · **Уверенность AI:** {confidence[0]} {confidence[1]}\n\n'
+                f'**Приоритет:** {priority[0]} {priority[1]}\n\n'
+                f'**Уверенность AI:** {confidence[0]} {confidence[1]}\n\n'
                 f'**Компрометация:** {compromise[0]} {compromise[1]}\n\n')
         summary = summary or 'Краткое заключение отсутствует.'
         max_visible = min(max_visible, 1200)

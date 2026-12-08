@@ -3025,6 +3025,20 @@ def stage_patrol_cases(files):
     return files
 
 
+def split_patrol_indicators(text):
+    combined = (
+        "f'**Приоритет:** {priority[0]} {priority[1]} · "
+        "**Уверенность AI:** {confidence[0]} {confidence[1]}\\n\\n'\n"
+        "                f'**Компрометация:**"
+    )
+    separate = (
+        "f'**Приоритет:** {priority[0]} {priority[1]}\\n\\n'\n"
+        "                f'**Уверенность AI:** {confidence[0]} {confidence[1]}\\n\\n'\n"
+        "                f'**Компрометация:**"
+    )
+    return text.replace(combined, separate)
+
+
 def stage_strict_patrol_card(files):
     edits = (
         (APP / "rich_reporting.py", (
@@ -3044,8 +3058,10 @@ def stage_strict_patrol_card(files):
         original = files[path] if path in files else path.read_text(encoding="utf-8")
         text = original
         for before, after in replacements:
-            if after not in text:
+            if after not in text and split_patrol_indicators(after) not in text:
                 text = once(text, before, after)
+        if path.name == "rich_reporting.py":
+            text = split_patrol_indicators(text)
         if text != original:
             if path.suffix == ".py":
                 compile(text, str(path), "exec")
@@ -3221,6 +3237,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "efe9a93be1d80eb56b366fc63a56bfc1bb6aeab6616e99654577f7888896225e",
             "80aaac3177d68233eb07f0198ed012d7b4a27c5ee3eed3ba92dd7c7df169be51",
             "dd2d3378e1de57c4f2f481d03dbbc4176dfaf019db3a98e06344e80f64b56412",
             "6107682bbfbdc0331dbb15bacc4a42d64baa291a839108fdcac78fa5ba52a966",

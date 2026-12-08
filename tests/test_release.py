@@ -939,6 +939,8 @@ class ReleaseTests(unittest.TestCase):
                 for level, scale in (("low","▰▱▱"),("medium","▰▰▱"),("high","▰▰▰"),("undetermined","▱▱▱")):
                     sample["confidence"] = level
                     rendered = rich.render_markdown(mode,sample)
+                    if mode == "patrol":
+                        self.assertIn("🟠 ВЫСОКИЙ\n\n**Уверенность AI:** " + scale, rendered)
                     self.assertIn("# "+("🔎 Повторные ошибки входа" if mode == "patrol" else heading)+"\n",rendered)
                     self.assertIn("🟠 ВЫСОКИЙ",rendered)
                     status = "Охват проверки" if mode == "vulnerability" else "⚪ НЕ УСТАНОВЛЕНА"
