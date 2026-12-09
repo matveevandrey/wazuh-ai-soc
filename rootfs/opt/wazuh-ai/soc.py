@@ -451,109 +451,18 @@ def patrol_candidates(client, start, end):
             "sample": sample
         })
 
-    if not CFG.get("auth_correlation_enabled", False):
-        return candidates
+    if CFG.get("auth_correlation_enabled") is True:
+        from auth_correlation import scan
 
-    # Preliminary authentication correlation.
-    # This is only an agent-level heuristic.
-
-    auth_query = {
-        "bool": {
-            "filter": [
-                time_filter(start, end),
-                {
-                    "terms": {
-                        "rule.groups": [
-                            "authentication_failed",
-                            "authentication_success"
-                        ]
-                    }
-                }
-            ]
-        }
-    }
-
-    auth_sources = [
-        {"agent": {"terms": {"field": "agent.id"}}}
-    ]
-
-    auth_aggs = {
-        "latest_name": {
-            "terms": {
-                "field": "agent.name",
-                "exclude": [""],
-                "size": 1,
-                "order": {"last_seen": "desc"}
-            },
-            "aggs": {"last_seen": {"max": {"field": "timestamp"}}}
-        },
-        "failed": {
-            "filter": {
-                "term": {
-                    "rule.groups": "authentication_failed"
-                }
-            },
-            "aggs": {"latest_failure": {"max": {"field": "timestamp"}}}
-        },
-        "success": {
-            "filter": {
-                "term": {
-                    "rule.groups": "authentication_success"
-                }
-            }
-        },
-        "latest": {
-            "max": {"field": "timestamp"}
-        }
-    }
-
-    for bucket in composite(
-        client,
-        ALERT_INDEX,
-        auth_query,
-        auth_sources,
-        auth_aggs,
-        CFG["max_patrol_buckets"]
-    ):
-
-        agent = str(bucket["key"]["agent"])
-
-        if excluded(agent, "auth_correlation"):
-            continue
-
-        failed = bucket["failed"]["doc_count"]
-        success = bucket["success"]["doc_count"]
-
-        if (
-            failed < CFG["failed_auth_threshold"]
-            or success < 1
-        ):
-            continue
-
-        latest = datetime.fromtimestamp(
-            bucket["latest"]["value"] / 1000,
-            tz=timezone.utc
-        )
-
-        candidates.append({
-            "key": fingerprint(
-                [agent, "auth_correlation"]
-            ),
-            "agent_id": agent,
-            "agent_name": next((n["key"] for n in bucket["latest_name"]["buckets"]), None),
-            "rule_id": "auth_correlation",
-            "level": 0,
-            "count": failed + success,
-            "failed": failed,
-            "success": success,
-            "latest": stamp(latest),
-            "latest_failure": stamp(datetime.fromtimestamp(
-                bucket["failed"]["latest_failure"]["value"] / 1000, tz=timezone.utc
-            )),
-            "reason": "authentication_heuristic"
-        })
+        try:
+            sequences, coverage = scan(sys.modules[__name__], client, start, end)
+            LOG.info("Auth correlation coverage %s", json.dumps(coverage, sort_keys=True))
+            candidates.extend(sequences)
+        except ValueError as error:
+            LOG.warning("Auth correlation unavailable (%s)", type(error).__name__)
 
     return candidates
+
 
 def vulnerability_snapshot(client):
 
@@ -1322,6 +1231,7 @@ def main():
             "check",
             "patrol",
             "scheduled-patrol",
+            "auth-preview",
             "daily",
             "vulnerability",
             "weekly",
@@ -1329,7 +1239,19 @@ def main():
         ]
     )
 
+    parser.add_argument("--hours", type=int, choices=range(1, 25), default=1)
     args = parser.parse_args()
+
+    if args.mode == "auth-preview":
+        from auth_correlation import scan
+
+        end = utcnow() - timedelta(minutes=CFG["indexing_delay_minutes"])
+        start = end - timedelta(hours=args.hours)
+        with index_client() as client:
+            _, coverage = scan(sys.modules[__name__], client, start, end)
+        print(json.dumps({"start": stamp(start), "end": stamp(end), "coverage": coverage},
+                         ensure_ascii=False, indent=2))
+        return
 
     with (STATE / "soc.lock").open("a") as lock:
 

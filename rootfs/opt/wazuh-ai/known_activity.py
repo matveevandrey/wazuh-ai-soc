@@ -477,6 +477,8 @@ class Window:
 
     def evaluate(self,c):
         auth = c["rule_id"]=="auth_correlation"
+        if auth and c.get("auth_sequence"):
+            return c
         filters = [self.soc.time_filter(self.start,self.end),{"term":{"agent.id":c["agent_id"]}}]
         if auth:
             filters.append({"terms":{"rule.groups":["authentication_failed","authentication_success"]}})
@@ -1319,7 +1321,8 @@ AUTH_GROUPS = ("authentication_failed", "authentication_success")
 
 
 def auth_windows(mode, context):
-    rows = [c for c in context.get("candidates", []) if c.get("rule_id") == "auth_correlation"]
+    rows = [c for c in context.get("candidates", [])
+            if c.get("rule_id") == "auth_correlation" and not c.get("auth_sequence")]
     if mode != "patrol" or not rows:
         return {}
     start, end = instant(context["start"]), instant(context["end"])
@@ -1360,7 +1363,8 @@ AUTH_GUIDANCE = 'Для auth_correlation используй get_auth_events: в�
 def stage_auth_evidence(files):
     path = APP/"soc.py"
     text = files[path] if path in files else path.read_text(encoding="utf-8")
-    if '                    "rule.groups": "authentication_failed"\n                }\n            },\n            "aggs": {"latest_failure": {"max": {"field": "timestamp"}}}' not in text:
+    if ('    if CFG.get("auth_correlation_enabled") is True:\n        from auth_correlation import scan' not in text
+            and '                    "rule.groups": "authentication_failed"\n                }\n            },\n            "aggs": {"latest_failure": {"max": {"field": "timestamp"}}}' not in text):
         text = once(text, '                    "rule.groups": "authentication_failed"\n                }\n            }',
                     '                    "rule.groups": "authentication_failed"\n                }\n            },\n            "aggs": {"latest_failure": {"max": {"field": "timestamp"}}}')
         text = once(text, '            "reason": "authentication_heuristic"',
@@ -1388,8 +1392,12 @@ def stage_auth_evidence(files):
         files[path] = text
     path = CONF/"prompts/patrol.txt"
     text = files[path] if path in files else path.read_text(encoding="utf-8")
-    if AUTH_GUIDANCE not in text:
-        files[path] = text.rstrip()+"\n\n"+AUTH_GUIDANCE+"\n"
+    replacement = "" if AUTH_SEQUENCE_GUIDANCE in text else AUTH_SEQUENCE_GUIDANCE
+    updated = text.replace(AUTH_GUIDANCE, replacement)
+    if AUTH_SEQUENCE_GUIDANCE not in updated:
+        updated = updated.rstrip()+"\n\n"+AUTH_SEQUENCE_GUIDANCE+"\n"
+    if updated != text:
+        files[path] = updated
     return files
 
 
@@ -1899,7 +1907,8 @@ class StructuredEvidence:
 def stage_structured_evidence(files):
     path = APP/'soc.py'
     text = files[path] if path in files else path.read_text(encoding="utf-8")
-    if '    if not CFG.get("auth_correlation_enabled", False):' not in text:
+    if ('    if not CFG.get("auth_correlation_enabled", False):' not in text
+            and '    if CFG.get("auth_correlation_enabled") is True:\n        from auth_correlation import scan' not in text):
         text = once(text, '    # Preliminary authentication correlation.',
                     '    if not CFG.get("auth_correlation_enabled", False):\n        return candidates\n\n    # Preliminary authentication correlation.')
         compile(text,str(path),"exec")
@@ -1960,7 +1969,8 @@ def stage_llm(files):
             text = once(text, old, current)
         compile(text,str(soc),"exec")
         files[soc] = text
-    if '"latest_name": {' not in text:
+    if ('"latest_name": {' not in text
+            and '    if CFG.get("auth_correlation_enabled") is True:\n        from auth_correlation import scan' not in text):
         anchor = '    auth_aggs = {'
         text = once(text, anchor, anchor + '''
         "latest_name": {
@@ -3225,6 +3235,219 @@ def stage_fast_response(files):
     return files
 
 
+AUTH_SEQUENCE_SOURCE = r'''"""Correlate indexed SSH and RDP authentication events before analysis."""
+
+import ipaddress
+from collections import Counter, defaultdict, deque
+from datetime import timedelta
+
+from known_activity import documents, field, instant
+
+
+SUCCESS = "authentication_success"
+FAILURE = "authentication_failed"
+SERVICES = ("ssh", "rdp")
+BASE_FIELDS = ("rule.groups", "data.user", "data.win.eventdata.logonType",
+               "data.win.eventdata.targetUserName", "data.win.eventdata.targetDomainName",
+               "data.win.eventdata.ipAddress", "data.win.system.eventRecordID")
+
+
+def settings(config):
+    values = tuple(config.get(key, default) for key, default in (
+        ("auth_correlation_min_failures", 5),
+        ("auth_correlation_failure_minutes", 5),
+        ("auth_correlation_success_minutes", 2),
+    ))
+    if any(type(value) is not int or not low <= value <= high
+           for value, (low, high) in zip(values, ((2, 100), (1, 60), (1, 30)))):
+        raise ValueError("Invalid authentication correlation settings")
+    threshold, failure_minutes, success_minutes = values
+    return threshold, timedelta(minutes=failure_minutes), timedelta(minutes=success_minutes)
+
+
+def useful(value):
+    value = value.strip() if isinstance(value, str) else ""
+    return value if value and value not in {"-", "?", "0", "0x0"} and len(value) <= 256 else None
+
+
+def client_address(value):
+    if not useful(value) or "%" in value:
+        return None
+    try:
+        address = ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+    address = getattr(address, "ipv4_mapped", None) or address
+    if address.is_unspecified or address.is_loopback or address.is_multicast:
+        return None
+    return address.compressed
+
+
+def identity(event, service):
+    if service == "ssh":
+        rule = event.get("rule")
+        groups = rule.get("groups", []) if isinstance(rule, dict) else []
+        if not isinstance(groups, list) or "sshd" not in groups or (SUCCESS in groups) == (FAILURE in groups):
+            return None
+        outcome = "success" if SUCCESS in groups else "failure"
+        users = {value for path in ("data.srcuser", "data.dstuser", "data.user")
+                 if (value := useful(field(event, path)))}
+        user = next(iter(users)) if len(users) == 1 else None
+        source = client_address(field(event, "data.srcip"))
+        record = None
+    else:
+        event_id = field(event, "data.win.system.eventID")
+        if (event_id not in {"4624", "4625"} or field(event, "data.win.eventdata.logonType") != "10"
+                or field(event, "data.win.system.channel") != "Security"):
+            return None
+        outcome = "success" if event_id == "4624" else "failure"
+        name = useful(field(event, "data.win.eventdata.targetUserName"))
+        domain = useful(field(event, "data.win.eventdata.targetDomainName"))
+        user = (domain.casefold(), name.casefold()) if name and domain else None
+        source = client_address(field(event, "data.win.eventdata.ipAddress"))
+        record = useful(field(event, "data.win.system.eventRecordID"))
+    agent = useful(field(event, "agent.id"))
+    event_id = useful(field(event, "id"))
+    timestamp = useful(field(event, "timestamp"))
+    if not user or not source or not agent or agent == "000" or not event_id or not timestamp:
+        return None
+    # EventRecordID is local to the Windows source. Include agent and time in its identity.
+    return (agent, service, user, source), outcome, event_id, instant(timestamp), record
+
+
+def correlate(soc, events, service, start, end, lookback, thresholds):
+    threshold, failure_window, success_window = thresholds
+    groups = defaultdict(list)
+    stats = Counter(received=len(events), usable=0, failures=0, successes=0,
+                    matched=0, invalid=0, duplicate=0, excluded=0)
+    unique = set()
+    for event in events:
+        try:
+            row = identity(event, service)
+        except ValueError:
+            row = None
+        if not row:
+            stats["invalid"] += 1
+            continue
+        key, outcome, event_id, when, record = row
+        agent = key[0]
+        if not lookback <= when < end:
+            raise ValueError("Unexpected event outside authentication query")
+        if soc.excluded(agent, "auth_correlation") or soc.excluded(agent, field(event, "rule.id")):
+            stats["excluded"] += 1
+            continue
+        identity_key = (agent, record, when) if record else (agent, event_id)
+        if identity_key in unique:
+            stats["duplicate"] += 1
+            continue
+        unique.add(identity_key)
+        stats["usable"] += 1
+        stats["failures" if outcome == "failure" else "successes"] += 1
+        groups[key].append((when, outcome, event_id, record, event))
+
+    def evidence(row):
+        when, _, alert, _, event = row
+        return {"timestamp": soc.stamp(when), "alert_id": alert,
+                "rule_id": field(event, "rule.id"),
+                "event_id": field(event, "data.win.system.eventID")}
+
+    candidates = []
+    for key, events in groups.items():
+        failures = deque()
+        agent, _, user, source = key
+        for row in sorted(events, key=lambda item: (item[0], item[1], item[2])):
+            when, outcome, alert, record, event = row
+            if outcome == "failure":
+                while failures and when - failures[0][0] > failure_window:
+                    failures.popleft()
+                failures.append(row)
+                continue
+            if (start <= when and len(failures) >= threshold
+                    and timedelta(0) < when - failures[-1][0] <= success_window):
+                account = "\\".join(user) if isinstance(user, tuple) else user
+                examples = list(failures)
+                if len(examples) > 5:
+                    examples = examples[:1] + examples[-4:]
+                candidates.append({
+                    "key": soc.fingerprint(["auth_correlation", *key, record or alert, soc.stamp(when)]),
+                    "agent_id": agent, "agent_name": field(event, "agent.name"),
+                    "rule_id": "auth_correlation", "level": 0, "count": len(failures) + 1,
+                    "failed": len(failures), "success": 1, "latest": soc.stamp(when),
+                    "reason": "authentication_sequence",
+                    "auth_sequence": {
+                        "service": service, "user": soc.clean_report(account),
+                        "source_ip": source, "first_failure": soc.stamp(failures[0][0]),
+                        "last_failure": soc.stamp(failures[-1][0]),
+                        "failure_examples": [evidence(item) for item in examples],
+                        "success_event": evidence(row),
+                    },
+                })
+            failures.clear()
+    stats["matched"] = len(candidates)
+    return candidates, dict(stats)
+
+
+def filters_for(service):
+    if service == "ssh":
+        return [{"term": {"rule.groups": "sshd"}}, {"terms": {"rule.groups": [SUCCESS, FAILURE]}}]
+    return [{"terms": {"data.win.system.eventID": ["4624", "4625"]}},
+            {"term": {"data.win.eventdata.logonType": "10"}},
+            {"term": {"data.win.system.channel": "Security"}}]
+
+
+def fetch(soc, client, start, end, service):
+    events = []
+    while start < end:
+        upper = min(start + timedelta(minutes=15), end)
+        events.extend(documents(client, soc.ALERT_INDEX, [
+            soc.time_filter(start, upper), *filters_for(service),
+        ], extra_source=BASE_FIELDS).values())
+        start = upper
+    return events
+
+
+def scan(soc, client, start, end):
+    thresholds = settings(soc.CFG)
+    lookback = start - thresholds[1] - thresholds[2]
+    candidates, coverage = [], {}
+    for service in SERVICES:
+        try:
+            events = fetch(soc, client, lookback, end, service)
+            rows, stats = correlate(soc, events, service, start, end, lookback, thresholds)
+        except Exception as error:
+            coverage[service] = {"status": "incomplete", "error_type": type(error).__name__}
+            continue
+        candidates.extend(rows)
+        coverage[service] = {"status": "ok", **stats}
+    return candidates, coverage
+'''
+
+AUTH_SEQUENCE_GUIDANCE = 'Для кандидата auth_correlation используй уже сопоставленную последовательность auth_sequence. Укажи службу, пользователя, IP и времена отказов и успеха. Совпадение этих полей не доказывает общий сеанс, подбор пароля или компрометацию. Не считай другие события того же агента частью серии без совпадения исходных полей. Для SSH и RDP используй переданные идентификаторы событий, чтобы при необходимости запросить контекст. Не смешивай кандидатов разных служб. Сохрани приоритет более опасных находок.'
+
+
+
+def stage_auth_sequences(files):
+    path = APP / "soc.py"
+    source = files[path] if path in files else path.read_text(encoding="utf-8")
+    updated = source
+    detector = '    if CFG.get("auth_correlation_enabled") is True:\n        from auth_correlation import scan\n\n        try:\n            sequences, coverage = scan(sys.modules[__name__], client, start, end)\n            LOG.info("Auth correlation coverage %s", json.dumps(coverage, sort_keys=True))\n            candidates.extend(sequences)\n        except ValueError as error:\n            LOG.warning("Auth correlation unavailable (%s)", type(error).__name__)\n\n    return candidates\n\n'
+    if detector not in updated:
+        updated = once(updated, '    if not CFG.get("auth_correlation_enabled", False):\n        return candidates\n\n    # Preliminary authentication correlation.\n    # This is only an agent-level heuristic.\n\n    auth_query = {\n        "bool": {\n            "filter": [\n                time_filter(start, end),\n                {\n                    "terms": {\n                        "rule.groups": [\n                            "authentication_failed",\n                            "authentication_success"\n                        ]\n                    }\n                }\n            ]\n        }\n    }\n\n    auth_sources = [\n        {"agent": {"terms": {"field": "agent.id"}}}\n    ]\n\n    auth_aggs = {\n        "latest_name": {\n            "terms": {\n                "field": "agent.name",\n                "exclude": [""],\n                "size": 1,\n                "order": {"last_seen": "desc"}\n            },\n            "aggs": {"last_seen": {"max": {"field": "timestamp"}}}\n        },\n        "failed": {\n            "filter": {\n                "term": {\n                    "rule.groups": "authentication_failed"\n                }\n            },\n            "aggs": {"latest_failure": {"max": {"field": "timestamp"}}}\n        },\n        "success": {\n            "filter": {\n                "term": {\n                    "rule.groups": "authentication_success"\n                }\n            }\n        },\n        "latest": {\n            "max": {"field": "timestamp"}\n        }\n    }\n\n    for bucket in composite(\n        client,\n        ALERT_INDEX,\n        auth_query,\n        auth_sources,\n        auth_aggs,\n        CFG["max_patrol_buckets"]\n    ):\n\n        agent = str(bucket["key"]["agent"])\n\n        if excluded(agent, "auth_correlation"):\n            continue\n\n        failed = bucket["failed"]["doc_count"]\n        success = bucket["success"]["doc_count"]\n\n        if (\n            failed < CFG["failed_auth_threshold"]\n            or success < 1\n        ):\n            continue\n\n        latest = datetime.fromtimestamp(\n            bucket["latest"]["value"] / 1000,\n            tz=timezone.utc\n        )\n\n        candidates.append({\n            "key": fingerprint(\n                [agent, "auth_correlation"]\n            ),\n            "agent_id": agent,\n            "agent_name": next((n["key"] for n in bucket["latest_name"]["buckets"]), None),\n            "rule_id": "auth_correlation",\n            "level": 0,\n            "count": failed + success,\n            "failed": failed,\n            "success": success,\n            "latest": stamp(latest),\n            "latest_failure": stamp(datetime.fromtimestamp(\n                bucket["failed"]["latest_failure"]["value"] / 1000, tz=timezone.utc\n            )),\n            "reason": "authentication_heuristic"\n        })\n\n    return candidates\n', detector)
+    preview = '    parser.add_argument("--hours", type=int, choices=range(1, 25), default=1)\n    args = parser.parse_args()\n\n    if args.mode == "auth-preview":\n        from auth_correlation import scan\n\n        end = utcnow() - timedelta(minutes=CFG["indexing_delay_minutes"])\n        start = end - timedelta(hours=args.hours)\n        with index_client() as client:\n            _, coverage = scan(sys.modules[__name__], client, start, end)\n        print(json.dumps({"start": stamp(start), "end": stamp(end), "coverage": coverage},\n                         ensure_ascii=False, indent=2))\n        return\n\n'
+    if preview not in updated:
+        updated = once(updated, '            "scheduled-patrol",\n', '            "scheduled-patrol",\n            "auth-preview",\n')
+        updated = once(updated, '    args = parser.parse_args()\n\n', preview)
+    if updated != source:
+        compile(updated, str(path), "exec")
+        files[path] = updated
+
+    path = APP / "auth_correlation.py"
+    compile(AUTH_SEQUENCE_SOURCE, str(path), "exec")
+    if not path.exists() or path.read_text(encoding="utf-8") != AUTH_SEQUENCE_SOURCE:
+        files[path] = AUTH_SEQUENCE_SOURCE
+    return files
+
+
 def stage_mcp_recovery(files):
     path = APP / "analyst.py"
     original = files[path] if path in files else path.read_text(encoding="utf-8")
@@ -3268,7 +3491,8 @@ def stage_final_limit(files):
     files = stage_syslog_origin(files)
     files = stage_patrol_notifications(stage_active_response(stage_cryptopto_profile(files)))
     files = stage_patrol_other_candidates(stage_vulnerability_priorities(stage_operational_patrol(files)))
-    return stage_mcp_recovery(stage_fast_response(stage_strict_patrol_card(stage_patrol_cases(files))))
+    return stage_auth_sequences(stage_mcp_recovery(stage_fast_response(
+        stage_strict_patrol_card(stage_patrol_cases(files)))))
 
 
 def stage_cryptopto_profile(files):
@@ -3378,7 +3602,7 @@ def check_patrol_import():
                0o400, uid, gid)
         patrol_python("-c",
                       "import os, sys; os.environ['CREDENTIALS_DIRECTORY'] = sys.argv[1]; "
-                      "sys.path.insert(0, sys.argv[2]); import soc, fast_response",
+                      "sys.path.insert(0, sys.argv[2]); import soc, fast_response, auth_correlation",
                       temp, str(APP))
 
 
@@ -3392,6 +3616,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "82de51a99931af3758baa3f7e02217919b5a306489dcf2dcf411b718b9898d4a",
             "bde2d5fe76c604ab30e9d5a3a4355038fde04d95ce21beda4d59f20aea6626fe",
             "84fd42fe56e6eb34f61f8eaa9b26c9700a9f5d4606c05d8327ecc2e9f1debc02",
             "efe9a93be1d80eb56b366fc63a56bfc1bb6aeab6616e99654577f7888896225e",

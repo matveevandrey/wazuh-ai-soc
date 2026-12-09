@@ -250,35 +250,66 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(windows("patrol",ctx)["008"][1],"2026-12-06T13:09:59.999999+00:00")
         self.assertFalse(windows("daily",ctx))
 
-    def test_auth_candidate_name(self):
-        import ast
-        path = INSTALL["TREE"] / "opt/wazuh-ai/soc.py"
-        tree = ast.parse(path.read_bytes())
-        tree.body = [f for f in tree.body if getattr(f,"name",None) == "patrol_candidates"]
-        def composite(client,index,query,sources,aggs,maximum):
-            if "failed" not in aggs:
-                return []
-            self.assertEqual(sources,[{"agent":{"terms":{"field":"agent.id"}}}])
-            self.assertEqual(aggs["latest_name"], {
-                "terms":{"field":"agent.name","exclude":[""],"size":1,"order":{"last_seen":"desc"}},
-                "aggs":{"last_seen":{"max":{"field":"timestamp"}}}
-            })
-            return [dict(key={"agent":aid},failed={"doc_count":12,"latest_failure":{"value":900}},success={"doc_count":3},
-                         latest={"value":1000},latest_name={"buckets":names})
-                    for aid,names in [("008",[{"key":"mail.example"}]),("009",[])]]
-        env = dict(CFG=dict(auth_correlation_enabled=True,special_rule_ids=[],max_patrol_buckets=100,failed_auth_threshold=10),
-                   ALERT_INDEX="alerts",time_filter=lambda *a:{},composite=composite,
-                   excluded=lambda *a:False, datetime=datetime,timezone=timezone,
-                   fingerprint=tuple,stamp=str)
-        exec(compile(tree,str(path),"exec"),env)
-        rows = env["patrol_candidates"](None,None,None)
-        self.assertEqual([(r["agent_id"],r["agent_name"],r["count"]) for r in rows],
-                         [("008","mail.example",15),("009",None,15)])
+    def test_auth_sequence_requires_strict_identity_order_and_complete_source(self):
+        from types import SimpleNamespace
+        module_path = INSTALL["TREE"] / "opt/wazuh-ai/auth_correlation.py"
+        with patch.dict(sys.modules, {"known_activity": SimpleNamespace(
+            documents=None, field=UPGRADE["field"], instant=UPGRADE["instant"]
+        )}):
+            module = runpy.run_path(str(module_path))
+        base = datetime(2026, 12, 9, 8, tzinfo=timezone.utc)
+        soc = SimpleNamespace(CFG={}, fingerprint=tuple, stamp=lambda dt: dt.isoformat(),
+                              clean_report=str, excluded=lambda *args: False)
 
-        del env["CFG"]["auth_correlation_enabled"]
-        with patch.dict(env, composite=lambda client,index,q,sources,aggs,cap:
-                        self.assertNotIn("failed",aggs) or []):
-            self.assertEqual(env["patrol_candidates"](None,None,None), [])
+        def ssh(at, index, succeeded=False, *, user="alice", source="192.0.2.1", agent="008"):
+            return {"id": "alert-" + str(index), "timestamp": (base + timedelta(seconds=at)).isoformat(),
+                    "agent": {"id": agent, "name": "mail.example"},
+                    "data": {"srcip": source, "dstuser": user},
+                    "rule": {"id": "5715" if succeeded else "5716",
+                             "groups": ["sshd", "authentication_" + ("success" if succeeded else "failed")]}}
+
+        failures = [ssh(i * 30, i) for i in range(1, 6)]
+        misleading = [ssh(151, 6, True, user="bob"), ssh(152, 7, True, source="192.0.2.2"),
+                      ssh(153, 8, True, agent="009"), ssh(154, 9, True, source="-")]
+        first = base + timedelta(seconds=140)
+        end = base + timedelta(minutes=10)
+        options = module["settings"](soc.CFG)
+        run = module["correlate"]
+        self.assertEqual(run(soc, failures + misleading, "ssh", first, end, base, options)[0], [])
+        success = ssh(170, 10, True)
+        rows, stats = run(soc, [success, *misleading, *failures, failures[-1], ssh(175, 11, True)],
+                          "ssh", first, end, base, options)
+        self.assertEqual((stats["matched"], stats["invalid"], stats["duplicate"]), (1, 1, 1))
+        self.assertEqual(rows[0]["agent_name"], "mail.example")
+        self.assertEqual(rows[0]["failed"], 5)
+        self.assertEqual(rows[0]["auth_sequence"]["success_event"]["alert_id"], "alert-10")
+        self.assertEqual(run(soc, failures + [ssh(150, 12, True)], "ssh", first, end, base, options)[0], [])
+        self.assertEqual(run(soc, failures + [ssh(280, 13, True)], "ssh", first, end, base, options)[0], [])
+        later = base + timedelta(seconds=160)
+        self.assertEqual(run(soc, failures + [success], "ssh", later, end, base, options)[0][0]["key"],
+                         rows[0]["key"])
+        self.assertEqual(UPGRADE["auth_windows"]("patrol", {"candidates": rows}), {})
+
+        windows = {"id": "a", "timestamp": base.isoformat(), "agent": {"id": "008"},
+                   "data": {"win": {"system": {"eventID": "4625", "channel": "Security"},
+                                    "eventdata": {"logonType": "10", "targetUserName": "Alice",
+                                                  "targetDomainName": "CORP",
+                                                  "ipAddress": "::ffff:192.0.2.1"}}}}
+        self.assertEqual(module["identity"](windows, "rdp")[0],
+                         ("008", "rdp", ("corp", "alice"), "192.0.2.1"))
+        windows["data"]["win"]["eventdata"]["logonType"] = "3"
+        self.assertIsNone(module["identity"](windows, "rdp"))
+
+        def fetch(soc, client, start, end, service):
+            if service == "rdp":
+                raise ValueError("partial")
+            return failures + [success]
+
+        scan = module["scan"]
+        with patch.dict(scan.__globals__, fetch=fetch):
+            kept, coverage = scan(soc, None, first, end)
+        self.assertEqual(kept[0]["key"], rows[0]["key"])
+        self.assertEqual(coverage["rdp"]["status"], "incomplete")
 
     def test_structured_evidence_budget(self):
         from types import SimpleNamespace

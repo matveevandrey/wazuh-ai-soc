@@ -47,5 +47,8 @@
   "telegram_rich_max_chars": 30000,
   "telegram_rich_visible_chars": 5000,
   "auth_correlation_enabled": false,
+  "auth_correlation_min_failures": 5,
+  "auth_correlation_failure_minutes": 5,
+  "auth_correlation_success_minutes": 2,
   "preparation_model": "gpt-6-luna"
 }
