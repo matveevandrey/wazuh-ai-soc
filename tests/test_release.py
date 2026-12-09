@@ -320,7 +320,76 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(out["top_agents"],agg["top_agents"])
         self.assertEqual(usage["preparation"]["fallbacks"],1)
         out,counts = pack("get_wazuh_alerts",{},1000)
-        self.assertEqual(counts["status"],"unreadable_mcp")
+        self.assertEqual(counts["status"],"mcp_invalid_rows")
+
+    def test_large_mcp_truncation_retries_with_same_full_query_and_recovers_whole_rows(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock
+
+        clean = lambda value, **kw: value
+        small = {"id": "1.1", "rule": {"id": "31533"}, "full_log": "sample"}
+        large = dict(small, id="1.2", full_log="x" * 110000)
+        document = {"data": {"affected_items": [small, large], "total_affected_items": 68}}
+        allowed = {"limit": 50, "agent_id": "321", "rule_id": "31533", "compact": False,
+                   "timestamp_start": "2026-12-09T07:44:05+03:00",
+                   "timestamp_end": "2026-12-09T08:28:22+03:00"}
+        cfg = {"max_total_tool_chars": 48000, "max_output_tokens": 4000}
+        logger = Mock()
+        usage = {"tool_errors": 0}
+        cap = 100000
+        footer = (
+            f"\n\n[Truncated: the result exceeded {cap:,} characters. "
+            "Narrow the query (smaller limit, shorter time range, compact=true) for complete data.]"
+        )
+
+        def payload(text):
+            return {"content": [{"type": "text", "text": text}], "isError": False}
+
+        async def direct_wait(awaitable, timeout):
+            self.assertEqual(timeout, 8)
+            return await awaitable
+
+        def pack(tool, reply, retry=None, event_policy=None):
+            store = UPGRADE["StructuredEvidence"](event_policy)
+            task = store.pack(tool, reply, clean, 12000, 48000, cfg, None, usage, logger,
+                              retry=retry, arguments=allowed)
+            with patch.object(asyncio, "wait_for", direct_wait):
+                with self.assertRaises(StopIteration) as done:
+                    task.send(None)
+            result, raw, cleaned, limit, coverage = done.exception.value
+            return json.loads(result), raw, cleaned, limit, coverage
+
+        retry_body = {"data": {"affected_items": [small], "total_affected_items": 68}}
+        reply = payload("Wazuh Alerts:\n" + json.dumps(retry_body))
+        retry = AsyncMock(return_value=SimpleNamespace(model_dump=lambda **kw: reply))
+        for tool, title in (("get_wazuh_alerts", "Wazuh Alerts"), ("search_security_events", "Security Events")):
+            original = payload((title + ":\n" + json.dumps(document, indent=2))[:cap] + footer)
+            self.assertGreater(len(UPGRADE["evidence_json"](original)), cap)
+            result, raw, cleaned, limit, coverage = pack(tool, original, retry)
+            retry.assert_awaited_with(tool, arguments={**allowed, "limit": 10})
+            self.assertEqual(result["events"], [small])
+            self.assertEqual(result["total_matches"], 68)
+            self.assertEqual(coverage["status"], "recovered_mcp")
+            self.assertEqual(raw, len(UPGRADE["evidence_json"](reply)))
+            self.assertIsNotNone(cleaned)
+            self.assertEqual(limit, "none")
+            result, _, _, _, coverage = pack(tool, original)
+            self.assertEqual(result["events"], [small])
+            self.assertIsNone(result["total_matches"])
+            self.assertEqual(coverage["status"], "partial_mcp")
+            filtered, _, _, _, coverage = pack(tool, original, event_policy=SimpleNamespace(filter=lambda rows: []))
+            self.assertEqual(filtered["events"], [])
+            self.assertEqual(coverage["skipped_by_policy"], 1)
+
+        self.assertEqual(usage["tool_errors"], 0)
+        self.assertEqual(usage["mcp_recovery_calls"], 2)
+        retry.reset_mock()
+        invalid = pack("get_wazuh_alerts", payload('Wazuh Alerts:\n{"data":'))[0]
+        self.assertEqual(invalid["status"], "mcp_invalid_json")
+        denied = pack("get_wazuh_alerts", dict(payload("Permission denied"), isError=True), retry)[0]
+        self.assertEqual(denied["status"], "mcp_tool_error")
+        retry.assert_not_called()
 
     def test_zabbix_skip_ai_mcp_replay(self):
         from types import SimpleNamespace

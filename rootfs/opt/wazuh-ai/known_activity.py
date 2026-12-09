@@ -1627,20 +1627,142 @@ ALERT_DETAIL_DEF = dict(AUTH_DETAIL_DEF, name=ALERT_DETAIL,
     description="Read a cleaned event by ref from this investigation. Use an empty path for the full event or a dotted field path.")
 MCP_EVENT_TOOLS = ("get_wazuh_alerts", "search_security_events")
 STRUCTURED_TOOLS = (*MCP_EVENT_TOOLS, "get_alerts_aggregated")
+MCP_TRUNCATION = re.compile(
+    r"\n\n\[Truncated: the result exceeded ([0-9,]+) characters\. "
+    r"Narrow the query \(smaller limit, shorter time range, compact=true\) for complete data\.\]\s*\Z"
+)
+MCP_RETRY_LIMITS = (10, 3, 1)
+MAX_MCP_RECOVERY_CALLS = 4
+
+
+class McpReadError(ValueError):
+    def __init__(self, status, **diagnostic):
+        super().__init__(status)
+        self.status = status
+        self.diagnostic = diagnostic
+
+
+def mcp_text(payload):
+    parts = payload.get("content", [])
+    if (not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict)
+            or parts[0].get("type") != "text" or not isinstance(parts[0].get("text"), str)):
+        raise McpReadError("unreadable_mcp")
+    return parts[0]["text"]
+
+
+def mcp_document_text(text):
+    text = text.strip()
+    for prefix in ("Wazuh Alerts:", "Security Events:", "Aggregated Alerts:"):
+        if text.startswith(prefix):
+            return text[len(prefix):].strip()
+    return text
 
 
 def structured_document(payload):
-    parts = payload.get("content", [])
-    require(len(parts) == 1 and parts[0].get("type") == "text", "Unsupported MCP response envelope")
-    text = parts[0]["text"].strip()
-    for prefix in ("Wazuh Alerts:", "Security Events:", "Aggregated Alerts:"):
-        if text.startswith(prefix):
-            text = text[len(prefix):].strip()
-            break
+    if payload.get("isError"):
+        raise McpReadError("mcp_tool_error")
+    if isinstance(payload.get("structuredContent"), dict):
+        return payload["structuredContent"]
+    raw = mcp_text(payload)
+    if (marker := MCP_TRUNCATION.search(raw)) is not None:
+        raise McpReadError("mcp_truncated", text_chars=len(raw),
+                           server_char_limit=int(marker[1].replace(",", "")))
+    text = mcp_document_text(raw)
     if text.startswith("GCF profile=generic"):
-        from gcf import decode_generic
-        return decode_generic(text)
-    return json.loads(text)
+        try:
+            from gcf import decode_generic
+            return decode_generic(text)
+        except (ValueError, KeyError, TypeError, ImportError) as error:
+            raise McpReadError("mcp_invalid_gcf", text_chars=len(raw)) from error
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as error:
+        raise McpReadError("mcp_invalid_json", text_chars=len(raw), json_error_pos=error.pos) from error
+
+
+def complete_mcp_alerts(payload):
+    """Keep only whole objects from an explicitly truncated upstream JSON array."""
+    raw = mcp_text(payload)
+    marker = MCP_TRUNCATION.search(raw)
+    if marker is None:
+        return []
+    prefix = mcp_document_text(raw[:marker.start()])
+    start = re.match(r'^\{\s*"data"\s*:\s*\{\s*"affected_items"\s*:\s*\[\s*', prefix)
+    if not start:
+        return []
+    rows = []
+    decoder = json.JSONDecoder()
+    position = start.end()
+    whitespace = re.compile(r"\s*")
+    while prefix.startswith("{", position):
+        try:
+            row, end = decoder.raw_decode(prefix, position)
+        except json.JSONDecodeError:
+            break
+        boundary = whitespace.match(prefix, end).end()
+        if prefix[boundary:boundary+1] not in {",", "]"}:
+            break
+        rows.append(row)
+        if prefix[boundary] == "]":
+            break
+        position = whitespace.match(prefix, boundary + 1).end()
+    return rows
+
+
+def structured_rows(tool, doc):
+    if tool in MCP_EVENT_TOOLS:
+        data = doc["data"]
+        groups = {"events": data["affected_items"]}
+        total = data.get("total_affected_items")
+        meta = {"total_matches": total if type(total) is int else None}
+    else:
+        groups = {k: doc[k] for k in ("by_level", "top_rules", "top_agents")}
+        meta = {"total_alerts": doc["total_alerts"], "time_range": doc["time_range"]}
+    if not all(isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
+               for rows in groups.values()):
+        raise McpReadError("mcp_invalid_rows")
+    return groups, meta
+
+
+async def read_structured(tool, payload, usage, retry, arguments):
+    import asyncio
+
+    original = payload
+    attempt = None
+    attempts = []
+    recoverable = {"mcp_truncated", "mcp_invalid_json"}
+    limit = (arguments or {}).get("limit", 50)
+    limits = iter(n for n in MCP_RETRY_LIMITS if type(limit) is int and n < limit)
+    while True:
+        try:
+            groups, meta = structured_rows(tool, structured_document(payload))
+            if attempt is not None:
+                attempts.append({"status": "ok", "request_limit": attempt})
+            return payload, groups, meta, attempts, None
+        except McpReadError as error:
+            status, diagnostic = error.status, error.diagnostic
+        except (ValueError, KeyError, TypeError, AttributeError):
+            status, diagnostic = "mcp_invalid_rows", {}
+        attempts.append(dict(diagnostic, status=status, request_limit=attempt, raw_chars=len(evidence_json(payload))))
+        next_limit = next(limits, None)
+        if (tool not in MCP_EVENT_TOOLS or status not in recoverable or retry is None or next_limit is None
+                or usage.get("mcp_recovery_calls", 0) >= MAX_MCP_RECOVERY_CALLS):
+            break
+        usage["mcp_recovery_calls"] = usage.get("mcp_recovery_calls", 0) + 1
+        attempt = next_limit
+        try:
+            response = await asyncio.wait_for(retry(tool, arguments={**(arguments or {}), "limit": attempt}),
+                                              timeout=8)
+            payload = response.model_dump(mode="json", exclude_none=True)
+        except Exception as error:
+            attempts.append({"status": "mcp_retry_failed", "request_limit": attempt,
+                             "error_type": type(error).__name__})
+            break
+    if tool in MCP_EVENT_TOOLS and attempts[0]["status"] == "mcp_truncated":
+        rows = complete_mcp_alerts(original)
+        if rows:
+            return original, {"events": rows}, {"total_matches": None}, attempts, "partial_mcp"
+    return payload, None, None, attempts, status
 
 
 def alert_card(event, ref):
@@ -1701,38 +1823,34 @@ class StructuredEvidence:
         self.event_policy = event_policy
         self.cache = AuthEvidence()
 
-    async def pack(self, tool, payload, clean, per_call, remaining, cfg, client, usage, logger):
+    async def pack(self, tool, payload, clean, per_call, remaining, cfg, client, usage, logger,
+                   *, retry=None, arguments=None):
         cap = min(per_call, remaining)
+        payload, groups, meta, attempts, transport_status = await read_structured(
+            tool, payload, usage, retry, arguments)
         raw_size = len(evidence_json(payload))
-        cleaned_size = None
-        try:
-            require(not payload.get("isError"), "MCP event request failed")
-            doc = structured_document(payload)
-            if tool in MCP_EVENT_TOOLS:
-                data = doc["data"]
-                groups = {"events":data["affected_items"]}
-                total = data.get("total_affected_items")
-                meta = {"total_matches":total if type(total) is int else None}
-            else:
-                doc = clean(doc, string_limit=None)
-                groups = {k:doc[k] for k in ("by_level","top_rules","top_agents")}
-                meta = {"total_alerts":doc["total_alerts"], "time_range":doc["time_range"]}
-            require(all(isinstance(rows,list) and all(isinstance(row,dict) for row in rows)
-                        for rows in groups.values()), "Invalid MCP rows")
-        except (ValueError, KeyError, TypeError, AttributeError, ImportError):
-            coverage = {"received":None,"sent":0,"status":"unreadable_mcp"}
+        if attempts:
+            logger.info("MCP read tool=%s attempts=%s", tool, evidence_json(attempts))
+        if groups is None:
+            coverage = {"received":None,"sent":0,"status":transport_status}
             message = evidence_json(coverage)
             usage["tool_errors"] += 1
-            return message if len(message)<=cap else "", raw_size, cleaned_size, "unreadable_mcp", coverage
+            return message if len(message)<=cap else "", raw_size, None, transport_status, coverage
 
         counts = {k:len(rows) for k,rows in groups.items()}
         sent = dict.fromkeys(groups,0)
         coverage = {"received":counts, "sent":sent, "format":"full"}
+        if transport_status == "partial_mcp":
+            coverage["status"] = transport_status
+        elif attempts:
+            coverage.update(status="recovered_mcp", request_limit=attempts[-1]["request_limit"])
         if tool in MCP_EVENT_TOOLS:
             original = groups["events"]
             eligible = self.event_policy.filter(original) if self.event_policy else original
             coverage["skipped_by_policy"] = len(original) - len(eligible)
             groups["events"] = clean(eligible, string_limit=None)
+        else:
+            groups, meta = clean(groups, string_limit=None), clean(meta, string_limit=None)
         cleaned_size = len(evidence_json(dict(meta, **groups)))
         result = dict(meta,coverage=coverage,**{k:[] for k in groups})
         for k,rows in groups.items():
@@ -3107,6 +3225,27 @@ def stage_fast_response(files):
     return files
 
 
+def stage_mcp_recovery(files):
+    path = APP / "analyst.py"
+    original = files[path] if path in files else path.read_text(encoding="utf-8")
+    updated = original
+    retry = '                                            retry=session.call_tool, arguments=arguments,\n'
+    if retry not in updated:
+        old = '                                            backend_name, payload, clean, per_call, remaining, cfg, client, usage, LOG\n'
+        updated = once(updated, old, old.rstrip("\n") + ",\n" + retry)
+    instruction = (
+        '                             "При partial_mcp доступны только целые записи из неполного ответа, total_matches может быть неизвестен. "\n'
+        '                             "При recovered_mcp выборка ограничена request_limit. "\n'
+    )
+    if instruction not in updated:
+        anchor = '                             "Для существенной детали карточки используй get_alert_event_detail с ref и path.")'
+        updated = once(updated, anchor, instruction + anchor)
+    if updated != original:
+        compile(updated, str(path), "exec")
+        files[path] = updated
+    return files
+
+
 def stage_final_limit(files):
     analyst = APP/"analyst.py"
     original = analyst.read_text(encoding="utf-8")
@@ -3129,7 +3268,7 @@ def stage_final_limit(files):
     files = stage_syslog_origin(files)
     files = stage_patrol_notifications(stage_active_response(stage_cryptopto_profile(files)))
     files = stage_patrol_other_candidates(stage_vulnerability_priorities(stage_operational_patrol(files)))
-    return stage_fast_response(stage_strict_patrol_card(stage_patrol_cases(files)))
+    return stage_mcp_recovery(stage_fast_response(stage_strict_patrol_card(stage_patrol_cases(files))))
 
 
 def stage_cryptopto_profile(files):
@@ -3253,6 +3392,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "bde2d5fe76c604ab30e9d5a3a4355038fde04d95ce21beda4d59f20aea6626fe",
             "84fd42fe56e6eb34f61f8eaa9b26c9700a9f5d4606c05d8327ecc2e9f1debc02",
             "efe9a93be1d80eb56b366fc63a56bfc1bb6aeab6616e99654577f7888896225e",
             "80aaac3177d68233eb07f0198ed012d7b4a27c5ee3eed3ba92dd7c7df169be51",

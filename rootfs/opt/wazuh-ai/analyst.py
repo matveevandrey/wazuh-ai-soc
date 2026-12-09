@@ -368,6 +368,8 @@ async def analyze(
                              "Агрегаты Wazuh включают их в общий объём.")
             instructions += ("\nВ структурном ответе MCP received — полученные строки, sent — переданные строки. "
                              "total_matches/total_alerts относятся ко всему запросу. Не суммируй разные группировки. "
+                             "При partial_mcp доступны только целые записи из неполного ответа, total_matches может быть неизвестен. "
+                             "При recovered_mcp выборка ограничена request_limit. "
                              "Для существенной детали карточки используй get_alert_event_detail с ref и path.")
             definitions = [
                 {
@@ -556,7 +558,8 @@ async def analyze(
                                             usage["tool_errors"] += 1
                                     elif backend_name in STRUCTURED_TOOLS:
                                         result, raw_chars, cleaned_chars, limit, coverage = await structured_evidence.pack(
-                                            backend_name, payload, clean, per_call, remaining, cfg, client, usage, LOG
+                                            backend_name, payload, clean, per_call, remaining, cfg, client, usage, LOG,
+                                            retry=session.call_tool, arguments=arguments,
                                         )
                                         LOG.info("MCP coverage tool=%s %s", backend_name, json.dumps(coverage))
                                         usage.setdefault("mcp_coverage", []).append(dict(tool=backend_name, **coverage))
