@@ -967,6 +967,8 @@ class ReleaseTests(unittest.TestCase):
                     self.assertIn("🔎 Повторные ошибки входа", front)
                     self.assertIn("17 ошибок входа", front)
                     self.assertNotIn("<table", front)
+                    self.assertIn("НЕ ПОДТВЕРЖДЕНА\n\n<p>&nbsp;</p>", front)
+                    self.assertIn("## Заключение\n\n> ", front)
                     self.assertIn("Хронология", details)
                 elif mode == "vulnerability":
                     self.assertIn("Охват проверки", front)
@@ -979,10 +981,26 @@ class ReleaseTests(unittest.TestCase):
                 self.assertNotIn("Рекомендации", front)
                 self.assertIn("<summary>Показать ещё</summary>", details)
                 self.assertIn("Проверить отображение таблицы", details)
+            daily = rich_preview.demo("daily")
+            daily["summary"] = (
+                "Заключение за сутки.\n\n| Показатель | Значение |\n| --- | ---: |\n"
+                "| Всего | 3 |\nПроблемы для внимания: повторные сбои.\n\n"
+                "**Случаев патруля в суточной сводке:** 1."
+            )
+            front, detail = rich_preview.render_markdown("daily", daily, now=instant).split("<details>")
+            self.assertIn("> Заключение за сутки.\n\n<p>&nbsp;</p>\n\n<table", front)
+            self.assertIn("</table>\n\n<p>&nbsp;</p>\n\nПроблемы для внимания:", front)
+            self.assertIn("повторные сбои.\n\n<p>&nbsp;</p>\n\n**Случаев патруля", front)
+            self.assertEqual(front.count("<p>&nbsp;</p>"), 3)
+            self.assertNotIn("<p>&nbsp;</p>", detail)
             layout = rich_preview.demo("patrol")
             layout["summary"] = "Заключение.\nУзел: сервер (агент 198). Период: 18:13–19:28 МСК.\n- Наблюдение"
             visible = rich_preview.render_markdown("patrol",layout,now=instant).split("<details>")[0]
-            self.assertIn("Заключение.\n\n**Узел:** сервер (агент 198).\n\n**Период:** 18:13–19:28 МСК.", visible)
+            self.assertIn(
+                "## Заключение\n\n> Заключение.\n\n<p>&nbsp;</p>\n\n"
+                "**Узел:** сервер (агент 198).\n\n**Период:** 18:13–19:28 МСК.",
+                visible,
+            )
             self.assertNotIn("Наблюдение", visible)
             layout["patrol_agents"] = {"198": "сервер", "158": "ts1.example.invalid"}
             front = rich_preview.render_markdown("patrol", layout, now=instant).split("<details>")[0]
@@ -1005,7 +1023,8 @@ class ReleaseTests(unittest.TestCase):
             )
             front, details = rich_preview.render_markdown("patrol", sample, now=instant).split("<details>")
             self.assertIn("**Узел:** app.example.invalid (агент id 201)", front)
-            self.assertIn("Зафиксировано шесть ошибок сегментации.", front)
+            self.assertIn("## Заключение\n\n> Зафиксировано шесть ошибок сегментации.", front)
+            self.assertLess(front.index("**Период:**"), front.index("## Заключение"))
             self.assertNotIn("Краткое заключение отсутствует", front)
             self.assertNotIn("app.example.invalid", details)
             self.assertNotIn("*Проверено 18 из 37 событий.*", details)

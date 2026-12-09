@@ -263,6 +263,28 @@ def _conclusion(value):
     return '\n\n'.join(prefix+chunks)
 
 
+def _card_spacing(mode, value):
+    if not value or mode not in {'daily', 'patrol'}:
+        return value
+    blocks = value.split('\n\n')
+    spacer = '<p>&nbsp;</p>'
+    metadata = ('**Узел:**', '**Период:**', '**События:**', '**Источник:**',
+                '**Другие кандидаты:**', '**Кандидаты патруля:**')
+    out = [spacer] if mode == 'patrol' else []
+    for index, block in enumerate(blocks):
+        if index:
+            previous = blocks[index - 1]
+            if mode == 'daily':
+                separate = (block.startswith(('<table ', '**Случаев патруля в суточной сводке:**'))
+                            or previous.startswith('<table '))
+            else:
+                separate = previous.startswith(metadata) != block.startswith(metadata)
+            if separate and previous != '---' and block != '---':
+                out.append(spacer)
+        out.append(block)
+    return '\n\n'.join(out)
+
+
 def _patrol_summary(summary, technical, agents=None):
     visible, extra = [], []
     title = None
@@ -287,7 +309,8 @@ def _patrol_summary(summary, technical, agents=None):
             if len(block.splitlines()) > 1:
                 extra.append('\n'.join(block.splitlines()[1:]))
         elif not is_detail and not has_conclusion and not block.startswith(('#', '|', '-')):
-            visible.append(block.splitlines()[0])
+            line = block.splitlines()[0]
+            visible.extend(('## Заключение', line if line.startswith('> ') else '> ' + line))
             has_conclusion = True
             if len(block.splitlines()) > 1:
                 extra.append('\n'.join(block.splitlines()[1:]))
@@ -383,7 +406,8 @@ def render_markdown(mode, analysis, cfg=None, now=None):
     visible_budget=max_visible
     for _ in range(12):
         visible = _bounded(summary,visible_budget,60)
-        result = head + _styled_sections(visible if mode in {'patrol', 'vulnerability'} else _conclusion(_summary_layout(visible)))
+        body = _styled_sections(visible if mode in {'patrol', 'vulnerability'} else _conclusion(_summary_layout(visible)))
+        result = head + _card_spacing(mode, body)
         if utf16_length(result)<=min(max_total-200,max_visible+utf16_length(head)+1500): break
         visible_budget=max(100,visible_budget*2//3)
     if utf16_length(result)>max_total-200:

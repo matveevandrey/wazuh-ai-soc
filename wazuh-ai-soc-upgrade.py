@@ -3039,6 +3039,21 @@ def split_patrol_indicators(text):
     return text.replace(combined, separate)
 
 
+def add_rich_card_spacing(text):
+    old_render = "        result = head + _styled_sections(visible if mode in {'patrol', 'vulnerability'} else _conclusion(_summary_layout(visible)))\n"
+    new_render = "        body = _styled_sections(visible if mode in {'patrol', 'vulnerability'} else _conclusion(_summary_layout(visible)))\n        result = head + _card_spacing(mode, body)\n"
+    old_quote = "        elif not is_detail and not has_conclusion and not block.startswith(('#', '|', '-')):\n            visible.append(block.splitlines()[0])\n"
+    new_quote = "        elif not is_detail and not has_conclusion and not block.startswith(('#', '|', '-')):\n            line = block.splitlines()[0]\n            visible.extend(('## Заключение', line if line.startswith('> ') else '> ' + line))\n"
+    if old_quote in text:
+        text = once(text, old_quote, new_quote)
+    if old_render in text:
+        text = once(text, old_render, new_render)
+        marker = "def _patrol_summary("
+        if marker in text:
+            text = once(text, marker, "def _card_spacing(mode, value):\n    if not value or mode not in {'daily', 'patrol'}:\n        return value\n    blocks = value.split('\\n\\n')\n    spacer = '<p>&nbsp;</p>'\n    metadata = ('**Узел:**', '**Период:**', '**События:**', '**Источник:**',\n                '**Другие кандидаты:**', '**Кандидаты патруля:**')\n    out = [spacer] if mode == 'patrol' else []\n    for index, block in enumerate(blocks):\n        if index:\n            previous = blocks[index - 1]\n            if mode == 'daily':\n                separate = (block.startswith(('<table ', '**Случаев патруля в суточной сводке:**'))\n                            or previous.startswith('<table '))\n            else:\n                separate = previous.startswith(metadata) != block.startswith(metadata)\n            if separate and previous != '---' and block != '---':\n                out.append(spacer)\n        out.append(block)\n    return '\\n\\n'.join(out)\n\n\n" + marker)
+    return text
+
+
 def stage_strict_patrol_card(files):
     edits = (
         (APP / "rich_reporting.py", (
@@ -3058,10 +3073,11 @@ def stage_strict_patrol_card(files):
         original = files[path] if path in files else path.read_text(encoding="utf-8")
         text = original
         for before, after in replacements:
-            if after not in text and split_patrol_indicators(after) not in text:
+            compatible = split_patrol_indicators(after)
+            if after not in text and compatible not in text and add_rich_card_spacing(compatible) not in text:
                 text = once(text, before, after)
         if path.name == "rich_reporting.py":
-            text = split_patrol_indicators(text)
+            text = add_rich_card_spacing(split_patrol_indicators(text))
         if text != original:
             if path.suffix == ".py":
                 compile(text, str(path), "exec")
@@ -3237,6 +3253,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "84fd42fe56e6eb34f61f8eaa9b26c9700a9f5d4606c05d8327ecc2e9f1debc02",
             "efe9a93be1d80eb56b366fc63a56bfc1bb6aeab6616e99654577f7888896225e",
             "80aaac3177d68233eb07f0198ed012d7b4a27c5ee3eed3ba92dd7c7df169be51",
             "dd2d3378e1de57c4f2f481d03dbbc4176dfaf019db3a98e06344e80f64b56412",
