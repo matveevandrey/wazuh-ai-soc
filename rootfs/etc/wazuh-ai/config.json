@@ -18,7 +18,6 @@
   ],
   "level12_threshold": 3,
   "level10_threshold": 100,
-  "failed_auth_threshold": 10,
   "max_patrol_buckets": 2000,
   "max_vulnerability_buckets": 100000,
   "max_initial_context_chars": 16000,

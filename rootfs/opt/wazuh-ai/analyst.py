@@ -339,26 +339,11 @@ async def analyze(
                 if tool.name in TOOLS[mode]
             }
 
-            from known_activity import AUTH_TOOL, auth_arguments, auth_definition, auth_windows
-            windows = auth_windows(mode, context)
-            auth_only = bool(windows) and all(
-                c.get("rule_id") == "auth_correlation" for c in context["candidates"]
-            )
-            if windows:
-                backend = allowed.get("get_wazuh_alerts")
-                required = {"agent_id", "timestamp_start", "timestamp_end", "rule_groups", "compact", "limit"}
-                if not backend or not required.issubset(backend.inputSchema.get("properties", {})):
-                    LOG.warning("Scoped authentication evidence unavailable: missing MCP filters")
-                    windows = {}
-                    instructions += "\nИнструмент проверки auth_correlation недоступен. Отметь эти группы непроверенными."
-
             if not allowed:
                 raise RuntimeError(
                     "No allowed tools available"
                 )
 
-            from known_activity import AuthEvidence, AUTH_DETAIL, AUTH_DETAIL_DEF
-            evidence = AuthEvidence()
             from known_activity import StructuredEvidence, STRUCTURED_TOOLS, ALERT_DETAIL, ALERT_DETAIL_DEF
             from known_activity import MCP_EVENT_TOOLS
             from known_activity import SYSLOG_REPORT_GUIDANCE
@@ -382,13 +367,9 @@ async def analyze(
                     "strict": False
                 }
                 for tool in allowed.values()
-                if not auth_only
             ]
-            if windows:
-                definitions.append(auth_definition(windows))
-                definitions.append(AUTH_DETAIL_DEF)
 
-            if not auth_only and "get_wazuh_alerts" in allowed:
+            if "get_wazuh_alerts" in allowed:
                 definitions.append(ALERT_DETAIL_DEF)
 
             inputs = [{
@@ -472,12 +453,9 @@ async def analyze(
                         raw_chars = cleaned_chars = None
                         tool_start = time.monotonic()
                         per_call = cfg["max_tool_result_chars"]
-                        scoped = bool(windows) and call.name == AUTH_TOOL
-                        detail = bool(windows) and call.name == AUTH_DETAIL
-                        available = scoped or detail or (not auth_only and call.name in allowed)
-                        alert_detail = call.name == ALERT_DETAIL and not auth_only and "get_wazuh_alerts" in allowed
-                        available = available or alert_detail
-                        backend_name = "get_wazuh_alerts" if scoped else call.name
+                        alert_detail = call.name == ALERT_DETAIL and "get_wazuh_alerts" in allowed
+                        available = alert_detail or call.name in allowed
+                        backend_name = call.name
                         if (
                             not available
                             or remaining <= 0
@@ -511,12 +489,6 @@ async def analyze(
                                         "Invalid arguments"
                                     )
 
-                                if scoped:
-                                    arguments = auth_arguments(arguments, windows)
-                                    LOG.info("Auth evidence agent=%s group=%s start=%s end=%s",
-                                             arguments["agent_id"], arguments["rule_groups"][0],
-                                             arguments["timestamp_start"], arguments["timestamp_end"])
-
                                 for key in ("limit", "size"):
 
                                     if isinstance(
@@ -540,23 +512,15 @@ async def analyze(
 
                                 if alert_detail:
                                     result, raw_chars, cleaned_chars, limit = structured_evidence.cache.detail(arguments, per_call, remaining)
-                                elif detail:
-                                    result, raw_chars, cleaned_chars, limit = evidence.detail(arguments, per_call, remaining)
                                 else:
                                     output = await asyncio.wait_for(
                                         session.call_tool(backend_name, arguments=arguments), timeout=90
                                     )
                                     payload = output.model_dump(mode="json", exclude_none=True)
                                     tool_error = getattr(output, "isError", False)
-                                    if tool_error and (scoped or backend_name not in STRUCTURED_TOOLS):
+                                    if tool_error and backend_name not in STRUCTURED_TOOLS:
                                         usage["tool_errors"] += 1
-                                    if scoped:
-                                        result, raw_chars, cleaned_chars, limit = evidence.receive(
-                                            payload, arguments, clean, per_call, remaining, event_policy
-                                        )
-                                        if limit == "unreadable_mcp" and not getattr(output, "isError", False):
-                                            usage["tool_errors"] += 1
-                                    elif backend_name in STRUCTURED_TOOLS:
+                                    if backend_name in STRUCTURED_TOOLS:
                                         result, raw_chars, cleaned_chars, limit, coverage = await structured_evidence.pack(
                                             backend_name, payload, clean, per_call, remaining, cfg, client, usage, LOG,
                                             retry=session.call_tool, arguments=arguments,
@@ -573,9 +537,6 @@ async def analyze(
                                     "MCP error: " + type(exc).__name__, per_call, remaining
                                 )
 
-                        if scoped or detail:
-                            usage["auth_evidence"] = evidence.summary()
-                            LOG.info("Auth evidence coverage %s", json.dumps(usage["auth_evidence"]))
                         usage["tool_result_chars"] += len(result)
                         LOG.info(
                             "MCP tool=%s duration=%.2fs chars=%d raw_chars=%s "

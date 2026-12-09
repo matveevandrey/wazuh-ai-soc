@@ -476,24 +476,18 @@ class Window:
         return not in_spans(t,spans)
 
     def evaluate(self,c):
-        auth = c["rule_id"]=="auth_correlation"
-        if auth and c.get("auth_sequence"):
+        if c["rule_id"] == "auth_correlation":
             return c
-        filters = [self.soc.time_filter(self.start,self.end),{"term":{"agent.id":c["agent_id"]}}]
-        if auth:
-            filters.append({"terms":{"rule.groups":["authentication_failed","authentication_success"]}})
-        else:
-            filters.extend([{"term":{"rule.id":c["rule_id"]}},
-                {"bool":{"should":[{"range":{"rule.level":{"gte":10}}},
-                        {"terms":{"rule.id":self.soc.CFG["special_rule_ids"]}}],"minimum_should_match":1}}])
+        filters = [self.soc.time_filter(self.start,self.end),{"term":{"agent.id":c["agent_id"]}},
+                   {"term":{"rule.id":c["rule_id"]}},
+                   {"bool":{"should":[{"range":{"rule.level":{"gte":10}}},
+                     {"terms":{"rule.id":self.soc.CFG["special_rule_ids"]}}],"minimum_should_match":1}}]
         needs_signatures = any(
             p.get("enabled", True) and "windows_error_signatures" in p["match"]
             and c["rule_id"] in map(str, p["match"]["rule_ids"]) for p in self.ps
         )
         docs = documents(self.client, self.soc.ALERT_INDEX, filters, c["count"],
                          include_windows_signatures=needs_signatures)
-        if auth:
-            return c  # Correlations retain their existing evidence and deduplication.
         keep = []
         changes = {}
         counts = collections.Counter()
@@ -1317,46 +1311,6 @@ async def get_token(creds):""")
 
 
 AUTH_TOOL = "get_auth_events"
-AUTH_GROUPS = ("authentication_failed", "authentication_success")
-
-
-def auth_windows(mode, context):
-    rows = [c for c in context.get("candidates", [])
-            if c.get("rule_id") == "auth_correlation" and not c.get("auth_sequence")]
-    if mode != "patrol" or not rows:
-        return {}
-    start, end = instant(context["start"]), instant(context["end"])
-    windows = {}
-    for c in rows:
-        anchor = instant(c.get("latest_failure") or c["latest"])
-        if start <= anchor < end:
-            # MCP uses inclusive bounds; the patrol window is half-open.
-            lower = max(start, anchor - timedelta(minutes=2, seconds=30))
-            upper = min(end - timedelta(microseconds=1), anchor + timedelta(minutes=2, seconds=30))
-            windows[c["agent_id"]] = (lower.isoformat(), upper.isoformat())
-    return windows
-
-
-def auth_definition(windows):
-    return {"type":"function", "name":AUTH_TOOL,
-            "description":"Проверить ошибки или успешные входы одного агента около последней ошибки.",
-            "parameters":{"type":"object","additionalProperties":False,"properties":{
-                "agent_id":{"type":"string","enum":list(windows)},
-                "group":{"type":"string","enum":list(AUTH_GROUPS)},
-                "limit":{"type":"integer","minimum":1,"maximum":50}},
-                "required":["agent_id","group","limit"]},"strict":True}
-
-
-def auth_arguments(args, windows):
-    agent, group = args.get("agent_id"), args.get("group")
-    limit = args.get("limit")
-    require(agent in windows and group in AUTH_GROUPS, "Unknown authentication candidate or event group")
-    require(type(limit) is int and 1 <= limit <= 50, "Invalid authentication sample size")
-    lower, upper = windows[agent]
-    return dict(agent_id=agent, timestamp_start=lower, timestamp_end=upper,
-                rule_groups=[group], compact=False, limit=limit)
-
-
 AUTH_GUIDANCE = 'Для auth_correlation используй get_auth_events: выбери конкретного агента, запроси небольшую выборку authentication_failed, затем authentication_success на том же агенте. Инструмент сам ограничивает окно последней ошибкой ±2 мин 30 с и границами патруля. Не используй общие поиски для проверки этой гипотезы. В смешанном патруле сохрани приоритет более опасных кандидатов. Сопоставь порядок «ошибка → успех», целевого пользователя с доменом, источник (IP или рабочую станцию) и идентификатор сеанса, если он применим к обоим событиям. Не путай инициатора с целевой учётной записью, сеансы разных систем и служебные значения вроде 0x0. Назови совпавшие поля и расхождения. Если идентификатор сеанса отсутствует, укажи это и не утверждай общий сеанс. Если выборка неполна, события противоречат друг другу или кандидат не проверен, прямо обозначь ограничение. Не считай отсутствие пары в этом окне доказательством отсутствия атаки.'
 
 
@@ -1373,7 +1327,8 @@ def stage_auth_evidence(files):
         files[path] = text
     path = APP/"analyst.py"
     text = files[path] if path in files else path.read_text(encoding="utf-8")
-    if '            from known_activity import AUTH_TOOL, auth_arguments, auth_definition, auth_windows\n            windows = auth_windows(mode, context)\n            auth_only = bool(windows) and all(\n                c.get("rule_id") == "auth_correlation" for c in context["candidates"]\n            )\n            if windows:\n                backend = allowed.get("get_wazuh_alerts")\n                required = {"agent_id", "timestamp_start", "timestamp_end", "rule_groups", "compact", "limit"}\n                if not backend or not required.issubset(backend.inputSchema.get("properties", {})):\n                    LOG.warning("Scoped authentication evidence unavailable: missing MCP filters")\n                    windows = {}\n                    instructions += "\\nИнструмент проверки auth_correlation недоступен. Отметь эти группы непроверенными."\n\n            if not allowed:' not in text:
+    if ('                for tool in allowed.values()\n            ]\n\n            if "get_wazuh_alerts" in allowed:' not in text
+            and '            from known_activity import AUTH_TOOL, auth_arguments, auth_definition, auth_windows\n            windows = auth_windows(mode, context)\n            auth_only = bool(windows) and all(\n                c.get("rule_id") == "auth_correlation" for c in context["candidates"]\n            )\n            if windows:\n                backend = allowed.get("get_wazuh_alerts")\n                required = {"agent_id", "timestamp_start", "timestamp_end", "rule_groups", "compact", "limit"}\n                if not backend or not required.issubset(backend.inputSchema.get("properties", {})):\n                    LOG.warning("Scoped authentication evidence unavailable: missing MCP filters")\n                    windows = {}\n                    instructions += "\\nИнструмент проверки auth_correlation недоступен. Отметь эти группы непроверенными."\n\n            if not allowed:' not in text):
         text = once(text, '            if not allowed:',
                     '            from known_activity import AUTH_TOOL, auth_arguments, auth_definition, auth_windows\n            windows = auth_windows(mode, context)\n            auth_only = bool(windows) and all(\n                c.get("rule_id") == "auth_correlation" for c in context["candidates"]\n            )\n            if windows:\n                backend = allowed.get("get_wazuh_alerts")\n                required = {"agent_id", "timestamp_start", "timestamp_end", "rule_groups", "compact", "limit"}\n                if not backend or not required.issubset(backend.inputSchema.get("properties", {})):\n                    LOG.warning("Scoped authentication evidence unavailable: missing MCP filters")\n                    windows = {}\n                    instructions += "\\nИнструмент проверки auth_correlation недоступен. Отметь эти группы непроверенными."\n\n            if not allowed:')
         text = once(text, '                for tool in allowed.values()\n            ]',
@@ -1401,178 +1356,14 @@ def stage_auth_evidence(files):
     return files
 
 
-AUTH_DETAIL = "get_auth_event_detail"
-AUTH_DETAIL_DEF = {"name": AUTH_DETAIL, "type": "function", "strict": True,
-    "description": "Очищенные детали по ref из пары. path: пустая строка для события или путь поля, например data.win.eventdata.",
-    "parameters": {"type": "object", "additionalProperties": False, "properties": {
-        "ref": {"type": "string"}, "path": {"type": "string"}}, "required": ["ref", "path"]}}
-
-
 def evidence_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
-def auth_batch(payload):
-    """Read the entire MCP page before field selection or size limits."""
-    if payload.get("isError"):
-        raise ValueError("MCP reported an error")
-    parts = payload.get("content", [])
-    batches = []
-    for part in parts:
-        text = part["text"].strip()
-        if text.startswith("Wazuh Alerts:"):
-            text = text.partition(":")[2].strip()
-        if text.startswith("GCF profile=generic"):
-            try:
-                from gcf import decode_generic
-            except ImportError as exc:
-                raise ValueError("GCF decoder unavailable") from exc
-            data = decode_generic(text)["data"]
-        else:
-            data = json.loads(text)["data"]
-        items = data["affected_items"]
-        require(isinstance(items, list), "Invalid MCP alert list")
-        total = data.get("total_affected_items")
-        batches.append((items, total if type(total) is int else None))
-    require(bool(batches), "Missing MCP alert list")
-    return batches
-
-
-def auth_value(event, *paths):
-    for path in paths:
-        value = field(event, path)
-        if value and value.strip().casefold() not in ("", "-", "unknown", "n/a", "null", "[redacted]") and "[REDACTED]" not in value:
-            return value.strip()
-    return None
-
-
-def auth_row(event, ref):
-    win = "data.win.eventdata."
-    return {k: v for k, v in {
-        "ref": ref, "time": field(event,"timestamp"), "agent_id": field(event,"agent.id"),
-        "rule_id": field(event,"rule.id"), "event_id": field(event,"data.win.system.eventID"),
-        "computer": auth_value(event,"data.win.system.computer"),
-        "user": auth_value(event,win+"targetUserName","data.dstuser","data.user"),
-        "domain": auth_value(event,win+"targetDomainName"),
-        "ip": auth_value(event,win+"ipAddress","data.srcip"),
-        "workstation": auth_value(event,win+"workstationName"),
-        "session": auth_value(event,win+"targetLogonId")
-    }.items() if v is not None}
-
-
-def auth_evidence_match(failure, success):
-    # Compare like fields; placeholder sessions and different hosts cannot prove a session.
-    def key(row, name):
-        return row.get(name, "").casefold()
-    if bool(failure.get("computer")) != bool(success.get("computer")):
-        return []
-    same_user = failure.get("user") == success.get("user")
-    if failure.get("computer") and success.get("computer"):
-        same_user = key(failure,"user") == key(success,"user")
-    if not failure.get("user") or not same_user:
-        return []
-    if key(failure,"domain") != key(success,"domain"):
-        return []
-    matched = ["user"]
-    for name in ("ip", "workstation", "computer"):
-        left, right = key(failure,name), key(success,name)
-        if name == "ip" and (left in ("0.0.0.0","::") or right in ("0.0.0.0","::")):
-            continue
-        if left and right:
-            if left != right:
-                return []
-            if name != "computer":
-                matched.append(name)
-    if len(matched) == 1:
-        return []
-    left, right = key(failure,"session"), key(success,"session")
-    if all(v and not re.fullmatch(r"(?:0x)?0+", v) for v in (left,right)):
-        if left != right:
-            return []
-        if key(failure,"computer") and key(failure,"computer") == key(success,"computer"):
-            matched.append("session")
-    return matched
-
-
-class AuthEvidence:
+class EventDetails:
     def __init__(self):
         self.events = {}
-        self.rows = {}
         self.sent = set()
-        self.received = self.parsed = self.failed = self.details = 0
-
-    def summary(self):
-        return dict(received=self.received, parsed=self.parsed, unique_in_scope=len(self.rows),
-                    sent_unique=len(self.sent), detail_results=self.details, unreadable_responses=self.failed)
-
-    def receive(self, payload, query, clean, per_call, remaining, event_policy=None):
-        raw = len(evidence_json(payload))
-        try:
-            batches = auth_batch(payload)
-        except (ValueError, KeyError, TypeError, AttributeError):
-            self.failed += 1
-            msg = "Unreadable or incomplete MCP alert page; coverage unknown. Retry with a smaller sample."
-            return (msg if len(msg) <= min(per_call, remaining) else "", raw, None, "unreadable_mcp")
-        aid, group = query["agent_id"], query["rule_groups"][0]
-        lo, hi = instant(query["timestamp_start"]), instant(query["timestamp_end"])
-        received = parsed = 0
-        for items, total in batches:
-            received += len(items)
-            valid = [item for item in items if isinstance(item, dict)]
-            parsed += len(valid)
-            for original in event_policy.filter(valid) if event_policy else valid:
-                event = clean(original, string_limit=None)
-                groups = event.get("rule", {}).get("groups", []) if isinstance(event.get("rule"), dict) else []
-                if not isinstance(groups, list) or set(AUTH_GROUPS).intersection(g for g in groups if isinstance(g,str)) != {group}:
-                    continue
-                if field(event,"agent.id") != aid:
-                    continue
-                try:
-                    ts = instant(event["timestamp"])
-                except (KeyError, ValueError, TypeError, AttributeError):
-                    continue
-                if not lo <= ts <= hi:
-                    continue
-                ref = sha(evidence_json(event).encode())[:20]
-                self.events[ref] = event
-                self.rows[ref] = (group,ts,auth_row(event,ref))
-        self.received += received
-        self.parsed += parsed
-        scoped = [v for v in self.rows.values() if v[2]["agent_id"] == aid]
-        pairs = []
-        for outcome, at, success in scoped:
-            if outcome != AUTH_GROUPS[1]:
-                continue
-            choices = []
-            for side, before, failure in scoped:
-                if side == AUTH_GROUPS[0] and before < at:
-                    matched = auth_evidence_match(failure, success)
-                    if matched:
-                        choices.append(("session" in matched, before, failure["ref"], failure, matched))
-            if choices:
-                strong, _, _, failure, matched = max(choices, key=lambda x:x[:3])
-                pairs.append((strong, at, {"failure":failure,"success":success,"matched":matched}))
-        result = {"agent_id":aid,"received_this_call":received,"parsed_this_call":parsed,
-                  "matching_totals_reported_by_mcp":[total for _,total in batches],
-                  "unique_in_scope_agent":len(scoped),"candidate_pairs":len(pairs),
-                  "events_sent":0,"pairs":[]}
-        ordered = sorted(pairs, key=lambda x:(x[0],x[1]), reverse=True)
-        cap = min(per_call,remaining)
-        included = set()
-        limited = False
-        for _, _, pair in ordered:
-            ids = included | {pair["failure"]["ref"],pair["success"]["ref"]}
-            trial = dict(result,events_sent=len(ids),pairs=result["pairs"]+[pair])
-            if len(evidence_json(trial)) <= cap:
-                result, included = trial, ids
-            else:
-                limited = True
-        text = evidence_json(result)
-        if len(text) > cap:
-            text = ""
-            limited = True
-        self.sent.update(included)
-        return text, raw, len(evidence_json(clean(payload,string_limit=None))), self.limit(limited,per_call,remaining)
 
     @staticmethod
     def limit(limited,per_call,remaining):
@@ -1591,7 +1382,6 @@ class AuthEvidence:
         text = evidence_json({"ref":ref,"path":path,"value":value})
         cap = min(per_call,remaining)
         if len(text) <= cap:
-            self.details += 1
             return text, None, len(text), "none"
         msg = "Detail exceeds available budget. Request a narrower field path."
         return (msg if len(msg)<=cap else ""), None, len(text), self.limit(True,per_call,remaining)
@@ -1603,7 +1393,8 @@ AUTH_PAIR_GUIDANCE = 'SOC локально разбирает обе выбор�
 def stage_auth_pairs(files):
     path = APP/'analyst.py'
     text = files[path] if path in files else path.read_text(encoding="utf-8")
-    if '            from known_activity import AuthEvidence, AUTH_DETAIL, AUTH_DETAIL_DEF' not in text:
+    if ('                for tool in allowed.values()\n            ]\n\n            if "get_wazuh_alerts" in allowed:' not in text
+            and '            from known_activity import AuthEvidence, AUTH_DETAIL, AUTH_DETAIL_DEF' not in text):
         text = once(text, '            definitions = [',
                     '            from known_activity import AuthEvidence, AUTH_DETAIL, AUTH_DETAIL_DEF\n            evidence = AuthEvidence()\n            definitions = [')
         text = once(text, '                definitions.append(auth_definition(windows))',
@@ -1618,21 +1409,26 @@ def stage_auth_pairs(files):
         files[path] = text
     path = APP/'soc.py'
     text = files[path] if path in files else path.read_text(encoding="utf-8")
-    if '    coverage = usage.get("auth_evidence")' not in text:
+    if ('    if CFG.get("auth_correlation_enabled") is True:\n        from auth_correlation import scan' not in text
+            and '    coverage = usage.get("auth_evidence")' not in text):
         text = once(text, '    if cards:\n        analysis["technical_report"]',
                     '    coverage = usage.get("auth_evidence")\n    if coverage:\n        analysis["technical_report"] += (\n            "\\n\\n## Охват проверки аутентификации\\n\\n"\n            f"Получено записей MCP: {coverage[\'received\']} (включая повторы). "\n            f"Разобрано: {coverage[\'parsed\']}. Уникальных событий в проверенном окне: {coverage[\'unique_in_scope\']}. "\n            f"Передано модели уникальных событий в парах: {coverage[\'sent_unique\']}. "\n            f"Ответов с деталями: {coverage[\'detail_results\']}. "\n            f"Ответов с неизвестным охватом: {coverage[\'unreadable_responses\']}."\n        )\n    if cards:\n        analysis["technical_report"]')
         compile(text,str(path),"exec")
         files[path] = text
     path = CONF/"prompts/patrol.txt"
     text = files[path] if path in files else path.read_text(encoding="utf-8")
-    if AUTH_PAIR_GUIDANCE not in text:
-        files[path] = text.rstrip()+"\n\n"+AUTH_PAIR_GUIDANCE+"\n"
+    if AUTH_PAIR_GUIDANCE in text:
+        files[path] = text.replace("\n\n"+AUTH_PAIR_GUIDANCE, "")
     return files
 
 
 ALERT_DETAIL = "get_alert_event_detail"
-ALERT_DETAIL_DEF = dict(AUTH_DETAIL_DEF, name=ALERT_DETAIL,
-    description="Read a cleaned event by ref from this investigation. Use an empty path for the full event or a dotted field path.")
+ALERT_DETAIL_DEF = {
+    "name": ALERT_DETAIL, "type": "function", "strict": True,
+    "description": "Read a cleaned event by ref from this investigation. Use an empty path for the full event or a dotted field path.",
+    "parameters": {"type": "object", "additionalProperties": False, "properties": {
+        "ref": {"type": "string"}, "path": {"type": "string"}}, "required": ["ref", "path"]},
+}
 MCP_EVENT_TOOLS = ("get_wazuh_alerts", "search_security_events")
 STRUCTURED_TOOLS = (*MCP_EVENT_TOOLS, "get_alerts_aggregated")
 MCP_TRUNCATION = re.compile(
@@ -1829,7 +1625,7 @@ async def prepare_order(client, cfg, usage, candidates, logger):
 class StructuredEvidence:
     def __init__(self, event_policy=None):
         self.event_policy = event_policy
-        self.cache = AuthEvidence()
+        self.cache = EventDetails()
 
     async def pack(self, tool, payload, clean, per_call, remaining, cfg, client, usage, logger,
                    *, retry=None, arguments=None):
@@ -1901,7 +1697,7 @@ class StructuredEvidence:
         text = evidence_json(result)
         if len(text)>cap:
             text = ""
-        return text, raw_size, cleaned_size, AuthEvidence.limit(True,per_call,remaining), coverage
+        return text, raw_size, cleaned_size, EventDetails.limit(True,per_call,remaining), coverage
 
 
 def stage_structured_evidence(files):
@@ -3448,6 +3244,39 @@ def stage_auth_sequences(files):
     return files
 
 
+def stage_auth_cleanup(files):
+    path = APP / "analyst.py"
+    source = files[path] if path in files else path.read_text(encoding="utf-8")
+    if "from known_activity import AUTH_TOOL" in source:
+        for old, new in (
+            ('                if tool.name in TOOLS[mode]\n            }\n\n            from known_activity import AUTH_TOOL, auth_arguments, auth_definition, auth_windows\n            windows = auth_windows(mode, context)\n            auth_only = bool(windows) and all(\n                c.get("rule_id") == "auth_correlation" for c in context["candidates"]\n            )\n            if windows:\n                backend = allowed.get("get_wazuh_alerts")\n                required = {"agent_id", "timestamp_start", "timestamp_end", "rule_groups", "compact", "limit"}\n                if not backend or not required.issubset(backend.inputSchema.get("properties", {})):\n                    LOG.warning("Scoped authentication evidence unavailable: missing MCP filters")\n                    windows = {}\n                    instructions += "\\nИнструмент проверки auth_correlation недоступен. Отметь эти группы непроверенными."\n\n            if not allowed:\n                raise RuntimeError(\n                    "No allowed tools available"\n                )\n\n            from known_activity import AuthEvidence, AUTH_DETAIL, AUTH_DETAIL_DEF\n            evidence = AuthEvidence()\n            from known_activity import StructuredEvidence, STRUCTURED_TOOLS, ALERT_DETAIL, ALERT_DETAIL_DEF\n            from known_activity import MCP_EVENT_TOOLS\n            from known_activity import SYSLOG_REPORT_GUIDANCE\n', '                if tool.name in TOOLS[mode]\n            }\n\n            if not allowed:\n                raise RuntimeError(\n                    "No allowed tools available"\n                )\n\n            from known_activity import StructuredEvidence, STRUCTURED_TOOLS, ALERT_DETAIL, ALERT_DETAIL_DEF\n            from known_activity import MCP_EVENT_TOOLS\n            from known_activity import SYSLOG_REPORT_GUIDANCE\n'),
+            ('                    "strict": False\n                }\n                for tool in allowed.values()\n                if not auth_only\n            ]\n            if windows:\n                definitions.append(auth_definition(windows))\n                definitions.append(AUTH_DETAIL_DEF)\n\n            if not auth_only and "get_wazuh_alerts" in allowed:\n                definitions.append(ALERT_DETAIL_DEF)\n\n            inputs = [{\n', '                    "strict": False\n                }\n                for tool in allowed.values()\n            ]\n\n            if "get_wazuh_alerts" in allowed:\n                definitions.append(ALERT_DETAIL_DEF)\n\n            inputs = [{\n'),
+            ('                        raw_chars = cleaned_chars = None\n                        tool_start = time.monotonic()\n                        per_call = cfg["max_tool_result_chars"]\n                        scoped = bool(windows) and call.name == AUTH_TOOL\n                        detail = bool(windows) and call.name == AUTH_DETAIL\n                        available = scoped or detail or (not auth_only and call.name in allowed)\n                        alert_detail = call.name == ALERT_DETAIL and not auth_only and "get_wazuh_alerts" in allowed\n                        available = available or alert_detail\n                        backend_name = "get_wazuh_alerts" if scoped else call.name\n                        if (\n                            not available\n                            or remaining <= 0\n', '                        raw_chars = cleaned_chars = None\n                        tool_start = time.monotonic()\n                        per_call = cfg["max_tool_result_chars"]\n                        alert_detail = call.name == ALERT_DETAIL and "get_wazuh_alerts" in allowed\n                        available = alert_detail or call.name in allowed\n                        backend_name = call.name\n                        if (\n                            not available\n                            or remaining <= 0\n'),
+            ('                                        "Invalid arguments"\n                                    )\n\n                                if scoped:\n                                    arguments = auth_arguments(arguments, windows)\n                                    LOG.info("Auth evidence agent=%s group=%s start=%s end=%s",\n                                             arguments["agent_id"], arguments["rule_groups"][0],\n                                             arguments["timestamp_start"], arguments["timestamp_end"])\n\n                                for key in ("limit", "size"):\n\n                                    if isinstance(\n', '                                        "Invalid arguments"\n                                    )\n\n                                for key in ("limit", "size"):\n\n                                    if isinstance(\n'),
+            ('\n                                if alert_detail:\n                                    result, raw_chars, cleaned_chars, limit = structured_evidence.cache.detail(arguments, per_call, remaining)\n                                elif detail:\n                                    result, raw_chars, cleaned_chars, limit = evidence.detail(arguments, per_call, remaining)\n                                else:\n                                    output = await asyncio.wait_for(\n                                        session.call_tool(backend_name, arguments=arguments), timeout=90\n                                    )\n                                    payload = output.model_dump(mode="json", exclude_none=True)\n                                    tool_error = getattr(output, "isError", False)\n                                    if tool_error and (scoped or backend_name not in STRUCTURED_TOOLS):\n                                        usage["tool_errors"] += 1\n                                    if scoped:\n                                        result, raw_chars, cleaned_chars, limit = evidence.receive(\n                                            payload, arguments, clean, per_call, remaining, event_policy\n                                        )\n                                        if limit == "unreadable_mcp" and not getattr(output, "isError", False):\n                                            usage["tool_errors"] += 1\n                                    elif backend_name in STRUCTURED_TOOLS:\n                                        result, raw_chars, cleaned_chars, limit, coverage = await structured_evidence.pack(\n                                            backend_name, payload, clean, per_call, remaining, cfg, client, usage, LOG,\n                                            retry=session.call_tool, arguments=arguments,\n', '\n                                if alert_detail:\n                                    result, raw_chars, cleaned_chars, limit = structured_evidence.cache.detail(arguments, per_call, remaining)\n                                else:\n                                    output = await asyncio.wait_for(\n                                        session.call_tool(backend_name, arguments=arguments), timeout=90\n                                    )\n                                    payload = output.model_dump(mode="json", exclude_none=True)\n                                    tool_error = getattr(output, "isError", False)\n                                    if tool_error and backend_name not in STRUCTURED_TOOLS:\n                                        usage["tool_errors"] += 1\n                                    if backend_name in STRUCTURED_TOOLS:\n                                        result, raw_chars, cleaned_chars, limit, coverage = await structured_evidence.pack(\n                                            backend_name, payload, clean, per_call, remaining, cfg, client, usage, LOG,\n                                            retry=session.call_tool, arguments=arguments,\n'),
+            ('                                    "MCP error: " + type(exc).__name__, per_call, remaining\n                                )\n\n                        if scoped or detail:\n                            usage["auth_evidence"] = evidence.summary()\n                            LOG.info("Auth evidence coverage %s", json.dumps(usage["auth_evidence"]))\n                        usage["tool_result_chars"] += len(result)\n                        LOG.info(\n                            "MCP tool=%s duration=%.2fs chars=%d raw_chars=%s "\n', '                                    "MCP error: " + type(exc).__name__, per_call, remaining\n                                )\n\n                        usage["tool_result_chars"] += len(result)\n                        LOG.info(\n                            "MCP tool=%s duration=%.2fs chars=%d raw_chars=%s "\n'),
+        ):
+            source = once(source, old, new)
+        compile(source, str(path), "exec")
+        files[path] = source
+
+    path = APP / "soc.py"
+    source = files[path] if path in files else path.read_text(encoding="utf-8")
+    obsolete_report = '    coverage = usage.get("auth_evidence")\n    if coverage:\n        analysis["technical_report"] += (\n            "\\n\\n## Охват проверки аутентификации\\n\\n"\n            f"Получено записей MCP: {coverage[\'received\']} (включая повторы). "\n            f"Разобрано: {coverage[\'parsed\']}. Уникальных событий в проверенном окне: {coverage[\'unique_in_scope\']}. "\n            f"Передано модели уникальных событий в парах: {coverage[\'sent_unique\']}. "\n            f"Ответов с деталями: {coverage[\'detail_results\']}. "\n            f"Ответов с неизвестным охватом: {coverage[\'unreadable_responses\']}."\n        )\n'
+    if obsolete_report in source:
+        source = once(source, obsolete_report, "")
+        compile(source, str(path), "exec")
+        files[path] = source
+
+    path = CONF / "config.json"
+    source = files[path] if path in files else path.read_text(encoding="utf-8")
+    config = json.loads(source)
+    if "failed_auth_threshold" in config:
+        del config["failed_auth_threshold"]
+        files[path] = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
+    return files
+
+
 def stage_mcp_recovery(files):
     path = APP / "analyst.py"
     original = files[path] if path in files else path.read_text(encoding="utf-8")
@@ -3491,8 +3320,8 @@ def stage_final_limit(files):
     files = stage_syslog_origin(files)
     files = stage_patrol_notifications(stage_active_response(stage_cryptopto_profile(files)))
     files = stage_patrol_other_candidates(stage_vulnerability_priorities(stage_operational_patrol(files)))
-    return stage_auth_sequences(stage_mcp_recovery(stage_fast_response(
-        stage_strict_patrol_card(stage_patrol_cases(files)))))
+    return stage_auth_cleanup(stage_auth_sequences(stage_mcp_recovery(stage_fast_response(
+        stage_strict_patrol_card(stage_patrol_cases(files))))))
 
 
 def stage_cryptopto_profile(files):
@@ -3616,6 +3445,7 @@ def stage_windows():
     current = RUNTIME.read_text(encoding="utf-8")
     if current != runtime:
         require(sha(current.encode()) in {
+            "241e89d4874925fcaf31c0ab44581e0d341230efa0946a2d28d28b3b3153eeb2",
             "82de51a99931af3758baa3f7e02217919b5a306489dcf2dcf411b718b9898d4a",
             "bde2d5fe76c604ab30e9d5a3a4355038fde04d95ce21beda4d59f20aea6626fe",
             "84fd42fe56e6eb34f61f8eaa9b26c9700a9f5d4606c05d8327ecc2e9f1debc02",
