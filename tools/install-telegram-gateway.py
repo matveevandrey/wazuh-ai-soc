@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""Install the Telegram command receiver inside the existing Wazuh MCP gateway."""
+
+import asyncio
+import base64
+import contextlib
+from functools import partial
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+
+LOG = logging.getLogger("wazuh-mcp-gateway.telegram")
+BOT_ID = 9290469866
+UNIT = "wazuh-mcp-gateway.service"
+GATEWAY = Path("/opt/wazuh-mcp-gateway/gateway.py")
+SECRET = Path("/etc/wazuh-mcp/telegram-commands.json")
+DROPIN = Path("/etc/systemd/system") / (UNIT + ".d") / "65-telegram-commands.conf"
+OLD_LISTENER = Path("/root/wazuh-ai-telegram-listener/listen.py")
+HOOK = (
+    "\n\n# Telegram commands on the existing MCP gateway lifecycle.\n"
+    "from telegram_commands import install_lifespan\n"
+    "install_lifespan(app, UPSTREAM, internal_token)\n"
+)
+
+
+def command(message, chat_id, username):
+    if message.get("chat", {}).get("id") != chat_id:
+        return None
+    sender = message.get("from", {})
+    if sender.get("is_bot") or not sender.get("id"):
+        return None
+    match = re.fullmatch(r"/(ping|help|status)@([A-Za-z0-9_]+)\s*", message.get("text", ""))
+    if match and match[2].casefold() == username.casefold():
+        return match[1]
+    return None
+
+
+def access_mode(token, annotations):
+    if not annotations:
+        return "функций нет"
+    if {True, False} <= annotations:
+        return "чтение и запись"
+    if None not in annotations:
+        return "только чтение" if True in annotations else "запись"
+    # A cached write scope may have been narrowed or its tools hidden by the server.
+    raw = token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
+    scopes = set(claims.get("scope", "").split())
+    if False not in annotations and "wazuh:write" not in scopes and ("wazuh:read" in scopes or not scopes):
+        return "только чтение"
+    if False in annotations:
+        return "запись доступна, чтение не определено"
+    if True in annotations:
+        return "чтение доступно, запись не определена"
+    return "часть функций без отметки чтения или записи"
+
+
+async def list_mcp(upstream, token_provider):
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+
+    token = await token_provider()
+    async with streamablehttp_client(upstream.rstrip("/") + "/mcp",
+                                     headers={"Authorization": "Bearer " + token},
+                                     timeout=8) as streams:
+        async with ClientSession(streams[0], streams[1]) as session:
+            await session.initialize()
+            names, annotations, seen_cursors = set(), set(), set()
+            cursor = None
+            while True:
+                page = await session.list_tools(cursor=cursor) if cursor else await session.list_tools()
+                for tool in page.tools:
+                    if re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", tool.name):
+                        names.add(tool.name)
+                        annotations.add(getattr(getattr(tool, "annotations", None), "readOnlyHint", None))
+                cursor = getattr(page, "nextCursor", None)
+                if not cursor:
+                    return access_mode(token, annotations), sorted(names)
+                if cursor in seen_cursors or len(seen_cursors) >= 20:
+                    raise ValueError("Invalid MCP pagination")
+                seen_cursors.add(cursor)
+
+
+def status_messages(mode, names):
+    title = f"SOC AI · Wazuh MCP доступен\nРежим доступа: {mode}\nДоступных функций: {len(names)}"
+    messages = [title]
+    for name in names:
+        line = "\n• " + name
+        if len(messages[-1]) + len(line) > 3500:
+            messages.append("Wazuh MCP · продолжение списка")
+        messages[-1] += line
+    return messages
+
+
+class TelegramError(Exception):
+    def __init__(self, code, retry_after=0):
+        self.code = code
+        self.retry_after = retry_after
+
+
+async def telegram(client, token, method, data=None, timeout=12):
+    try:
+        response = await client.post(f"https://api.telegram.org/bot{token}/{method}",
+                                     json=data or {}, timeout=timeout)
+        body = response.json()
+    except Exception as error:
+        raise TelegramError(type(error).__name__) from None
+    if not isinstance(body, dict):
+        raise TelegramError(response.status_code)
+    if response.status_code != 200 or body.get("ok") is not True:
+        delay = body.get("parameters", {}).get("retry_after", 0)
+        raise TelegramError(response.status_code, delay if type(delay) is int else 0)
+    return body["result"]
+
+
+async def handle(update, call, chat_id, username, mcp_status):
+    message = update.get("message", {})
+    cmd = command(message, chat_id, username)
+    if cmd is None:
+        return
+    if cmd == "ping":
+        replies = ["SOC AI на связи."]
+    elif cmd == "help":
+        replies = [f"/ping@{username} — связь с ботом\n/status@{username} — права и функции Wazuh MCP"]
+    else:
+        try:
+            mode, names = await asyncio.wait_for(mcp_status(), timeout=12)
+            replies = status_messages(mode, names)
+        except Exception as error:
+            LOG.warning("MCP status check failed (%s)", type(error).__name__)
+            replies = ["SOC AI на связи. Проверка Wazuh MCP не завершилась."]
+    for reply in replies:
+        await call("sendMessage", {"chat_id": chat_id, "text": reply,
+                                   "reply_parameters": {"message_id": message["message_id"],
+                                                        "allow_sending_without_reply": True}})
+
+
+async def receive(upstream, token_provider):
+    import httpx
+
+    try:
+        directory = Path(os.environ["CREDENTIALS_DIRECTORY"])
+        config = json.loads((directory / "telegram-commands.json").read_bytes())
+        token, chat_id = config["token"], config["chat_id"]
+        if not re.fullmatch(rf"{BOT_ID}:[A-Za-z0-9_-]+", token) or type(chat_id) is not int or chat_id >= 0:
+            raise ValueError("Invalid Telegram credential")
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        LOG.error("Telegram commands configuration unavailable (%s)", type(error).__name__)
+        return
+
+    offset = 0
+    username = None
+    ready = False
+    async with httpx.AsyncClient(trust_env=False) as client:
+        call = partial(telegram, client, token)
+        while True:
+            try:
+                if username is None:
+                    bot = await call("getMe")
+                    if bot.get("id") != BOT_ID or not bot.get("username"):
+                        LOG.error("Telegram commands bot identity mismatch")
+                        return
+                    if (await call("getWebhookInfo")).get("url"):
+                        LOG.error("Telegram commands unavailable: webhook configured")
+                        return
+                    username = bot["username"]
+                updates = await call("getUpdates", {
+                    "offset": offset, "timeout": 25 if ready else 0, "allowed_updates": ["message"],
+                }, timeout=35)
+                if not ready:
+                    LOG.info("Telegram commands ready: @%s", username)
+                    ready = True
+            except TelegramError as error:
+                if error.code == 401:
+                    LOG.error("Telegram commands authorization failed")
+                    return
+                LOG.warning("Telegram command polling failed (%s)", error.code)
+                await asyncio.sleep(max(5, error.retry_after))
+                continue
+            for update in updates:
+                offset = max(offset, update["update_id"] + 1)
+                try:
+                    await handle(update, call, chat_id, username, partial(list_mcp, upstream, token_provider))
+                except TelegramError as error:
+                    LOG.warning("Telegram command reply failed (%s)", error.code)
+
+
+def install_lifespan(app, upstream, token_provider):
+    original = app.router.lifespan_context
+
+    @contextlib.asynccontextmanager
+    async def lifespan(application):
+        async with original(application) as state:
+            task = asyncio.create_task(receive(upstream, token_provider))
+            try:
+                yield state
+            finally:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception as error:
+                    LOG.warning("Telegram command receiver stopped (%s)", type(error).__name__)
+
+    app.router.lifespan_context = lifespan
+
+
+def run(*arguments):
+    return subprocess.check_output(arguments, text=True)
+
+
+def atomic(path, content, mode, owner=0, group=0):
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            os.fchown(stream.fileno(), owner, group)
+            os.fchmod(stream.fileno(), mode)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def previous_listener():
+    if not OLD_LISTENER.is_file():
+        return None
+    for process in Path("/proc").iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            args = (process / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+            if (process.stat().st_uid == 0 and args[1:] == [b"-u", os.fsencode(OLD_LISTENER)]
+                    and Path(os.fsdecode(args[0])).name == "python3"):
+                return int(process.name)
+        except OSError:
+            continue
+    return None
+
+
+def ready():
+    invocation = run("systemctl", "show", UNIT, "-p", "InvocationID", "--value").strip()
+    if not re.fullmatch(r"[0-9a-f]{32}", invocation):
+        raise ValueError("Gateway invocation unavailable")
+    for _ in range(20):
+        journal = run("journalctl", "--no-pager", "-o", "cat", "_SYSTEMD_INVOCATION_ID=" + invocation)
+        if "Telegram commands ready: @" in journal:
+            return
+        if "webhook configured" in journal or "authorization failed" in journal:
+            break
+        time.sleep(1)
+    raise ValueError("Telegram polling did not start. Stop any other poller and retry.")
+
+
+def deploy():
+    import signal
+
+    conf = Path("/etc/wazuh-ai/config.json")
+    config = json.loads(conf.read_bytes())
+    creds = json.loads((conf.parent / config.get("credentials_file", "credentials.json")).read_bytes())
+    token = creds.get("telegram_token", "")
+    chat_id = str(config.get("telegram_chat", creds.get("telegram_chat")))
+    if not re.fullmatch(rf"{BOT_ID}:[A-Za-z0-9_-]+", token) or not re.fullmatch(r"-[1-9][0-9]*", chat_id):
+        raise ValueError("Configure the SOC AI bot and group first")
+    source = GATEWAY.read_text(encoding="utf-8")
+    if not all(anchor in source for anchor in ("app = Starlette(", "lifespan=lifespan", "async def internal_token()")):
+        raise ValueError("Unrecognized Wazuh MCP gateway")
+    if HOOK not in source:
+        if "telegram_commands" in source:
+            raise ValueError("Conflicting Telegram gateway hook")
+        source = source.rstrip() + HOOK
+    compile(source, str(GATEWAY), "exec")
+    runtime = Path(__file__).read_bytes()
+    compile(runtime, "telegram_commands.py", "exec")
+    files = {
+        SECRET: (json.dumps({"token": token, "chat_id": int(chat_id)}) + "\n", 0o600),
+        DROPIN: ("[Service]\nLoadCredential=telegram-commands.json:" + str(SECRET) + "\n", 0o644),
+        GATEWAY.parent / "telegram_commands.py": (runtime, 0o644),
+        GATEWAY: (source, 0o644),
+    }
+    run("systemctl", "is-active", "--quiet", UNIT)
+    for path in files:
+        if (path.resolve() != path or (path.exists() and not path.is_file())
+                or (path == SECRET and path.exists() and path.stat().st_uid != 0)):
+            raise ValueError(f"Unexpected installation path: {path}")
+    changes = {}
+    for path, (content, mode) in files.items():
+        content = content.encode() if isinstance(content, str) else content
+        if not path.exists() or path.read_bytes() != content or (
+            path == SECRET and stat.S_IMODE(path.stat().st_mode) != mode
+        ):
+            changes[path] = (content, mode)
+    if not changes:
+        ready()
+        print("Telegram commands already running in MCP gateway")
+        return
+
+    backup = Path(tempfile.mkdtemp(prefix="wazuh-mcp-telegram-", dir="/root"))
+    print(f"Backup: {backup}", flush=True)
+    old = previous_listener()
+    stopped = False
+    restart_started = False
+
+    def restore(path, copy, s):
+        if copy is None:
+            path.unlink(missing_ok=True)
+        else:
+            atomic(path, copy.read_bytes(), stat.S_IMODE(s.st_mode), s.st_uid, s.st_gid)
+
+    def reload_previous():
+        run("systemctl", "daemon-reload")
+        try:
+            if restart_started:
+                run("systemctl", "restart", UNIT)
+        finally:
+            if stopped and previous_listener() is None:
+                with OLD_LISTENER.with_name("listener.log").open("ab") as log:
+                    subprocess.Popen(["python3", "-u", str(OLD_LISTENER)], stdin=subprocess.DEVNULL,
+                                     stdout=log, stderr=log, start_new_session=True)
+
+    with contextlib.ExitStack() as undo:
+        undo.callback(reload_previous)
+        for path, (data, mode) in changes.items():
+            path.parent.mkdir(mode=0o755, exist_ok=True)
+            info = path.stat() if path.exists() else None
+            copy = backup / path.name if info else None
+            if copy:
+                copy.write_bytes(path.read_bytes())
+            undo.callback(restore, path, copy, info)
+            atomic(path, data, mode, info.st_uid if info else 0, info.st_gid if info else 0)
+        run("systemd-analyze", "verify", UNIT)
+        run("systemctl", "daemon-reload")
+        if old is not None and previous_listener() == old:
+            os.kill(old, signal.SIGTERM)
+            stopped = True
+            for _ in range(10):
+                if previous_listener() != old:
+                    break
+                time.sleep(0.2)
+            else:
+                raise ValueError("Previous Telegram poller did not stop")
+        restart_started = True
+        run("systemctl", "restart", UNIT)
+        ready()
+        run("systemctl", "is-active", "--quiet", UNIT)
+        undo.pop_all()
+    print("Telegram commands ready in the existing MCP gateway")
+
+
+if __name__ == "__main__":
+    import fcntl
+
+    os.umask(0o077)
+    try:
+        if os.geteuid() != 0:
+            raise ValueError("Run as root")
+        with Path("/run/wazuh-ai-blocklist-install.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            deploy()
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        sys.exit(f"ERROR: {error}")

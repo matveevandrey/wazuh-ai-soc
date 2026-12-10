@@ -709,6 +709,67 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("Запись доступна MikroTik для загрузки.", sent[0][1]["text"])
             self.assertEqual(logs[-1][-1], 42)
 
+    def test_telegram_gateway_lists_actual_tools_and_isolates_commands(self):
+        import asyncio
+        import base64
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        module = runpy.run_path(str(REPO / "tools/install-telegram-gateway.py"))
+        username = "ZIMAISOCBot"
+        chat = -123
+        source = {"chat": {"id": chat}, "from": {"id": 5}, "message_id": 91}
+        message = dict(source, text="/status@ZIMAISOCBot")
+        command = module["command"]
+        self.assertEqual(command(message, chat, username), "status")
+        self.assertIsNone(command(dict(message, chat={"id": -124}), chat, username))
+        self.assertIsNone(command(dict(message, text="/status@OtherBot"), chat, username))
+        self.assertIsNone(command(dict(message, from_={"id": 5}, **{"from": {"id": 5, "is_bot": True}}),
+                                  chat, username))
+
+        def finish(task):
+            with self.assertRaises(StopIteration) as done:
+                task.send(None)
+            return done.exception.value
+
+        def name(value, read):
+            return SimpleNamespace(name=value, annotations=SimpleNamespace(readOnlyHint=read))
+
+        session = AsyncMock()
+        session.__aenter__.return_value = session
+        session.list_tools.side_effect = [
+            SimpleNamespace(tools=[name("get_wazuh_agents", True)], nextCursor="next"),
+            SimpleNamespace(tools=[name("get_wazuh_alerts", True)], nextCursor=None),
+        ]
+        transport = AsyncMock()
+        transport.__aenter__.return_value = ("reader", "writer")
+        encoded = base64.urlsafe_b64encode(b'{"scope":"wazuh:read"}').decode().rstrip("=")
+        token = f"x.{encoded}.x"
+        modules = {
+            "mcp": SimpleNamespace(ClientSession=lambda *a: session),
+            "mcp.client.streamable_http": SimpleNamespace(streamablehttp_client=lambda *a, **k: transport),
+        }
+        with patch.dict(sys.modules, modules):
+            status = finish(module["list_mcp"]("http://127.0.0.1:3000", AsyncMock(return_value=token)))
+        self.assertEqual(status, ("только чтение", ["get_wazuh_agents", "get_wazuh_alerts"]))
+        session.list_tools.assert_awaited_with(cursor="next")
+        self.assertEqual(module["access_mode"](token, {False, True}), "чтение и запись")
+
+        async def direct_wait(awaitable, timeout):
+            return await awaitable
+
+        send = AsyncMock()
+        with patch.object(asyncio, "wait_for", direct_wait):
+            finish(module["handle"]({"message": message}, send, chat, username, AsyncMock(return_value=status)))
+        method, payload = send.await_args.args
+        self.assertEqual(method, "sendMessage")
+        self.assertIn("Режим доступа: только чтение", payload["text"])
+        self.assertIn("get_wazuh_alerts", payload["text"])
+        self.assertEqual(payload["reply_parameters"]["message_id"], 91)
+        finish(module["handle"]({"message": dict(source, text="/ping@ZIMAISOCBot")},
+                                send, chat, username, AsyncMock()))
+        self.assertEqual(send.await_args.args[1]["text"], "SOC AI на связи.")
+
     def test_gateway_blocklist_without_credentials_and_invalid_state(self):
         import ast
         from types import SimpleNamespace

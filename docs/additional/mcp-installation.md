@@ -21,6 +21,19 @@ systemctl show wazuh-ai-patrol.service -p User -p Group -p SupplementaryGroups
 
 При подключении должны быть доступны `get_wazuh_alerts`, `get_wazuh_agents` и `get_wazuh_vulnerability_summary`. Команда `wazuh-ai-soc check` также обращается к OpenAI. Для отдельной проверки MCP используйте перечисление инструментов в вашем MCP-клиенте. [Код подключения](../../rootfs/opt/wazuh-ai/analyst.py)
 
+## Команды Telegram для SOC
+
+`tools/install-telegram-gateway.py` добавляет приём адресованных команд в
+существующий `wazuh-mcp-gateway.service`. Установщик использует настроенную группу
+SOC и передаёт шлюзу отдельный закрытый файл только с токеном Telegram и ID группы.
+Старая фоновая копия `/root/wazuh-ai-telegram-listener/listen.py`, если она
+запущена известной командой, останавливается при переключении.
+
+`/ping@<бот>` проверяет связь. `/status@<бот>` открывает сессию с Wazuh MCP
+учётной записью шлюза и возвращает режим доступа и весь доступный каталог
+`tools/list`. Команды из других чатов и сообщения других ботов пропускаются.
+Чтение каталога не запускает перечисленные инструменты.
+
 ## Новый узел с Docker Compose (v5.1.1)
 
 Для нового узла ниже приведён вариант Docker Compose той же версии. Выше описана фактически применённая установка через venv и systemd.
