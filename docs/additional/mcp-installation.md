@@ -56,8 +56,12 @@ LLM получает текст обращения и цитату при отв
 (по умолчанию `true`). Чтобы применить изменение параметра к диалогу, повторите
 запуск установщика. Если Telegram отклонит rich-сообщение из-за формата
 или неподдерживаемого метода, шлюз отправит читаемый текст.
-Промпт диалога находится в `answer_dialog` в установленном
-`/opt/wazuh-mcp-gateway/telegram_commands.py`.
+Промпт диалога находится в `/etc/wazuh-ai/prompts/telegram-dialog.txt`.
+При скачивании установщика отдельно положите рядом с ним
+[`telegram-dialog.txt`](../../rootfs/etc/wazuh-ai/prompts/telegram-dialog.txt).
+Существующую редакцию промпта установщик сохраняет. Шлюз получает копию этого
+файла через systemd LoadCredential. Чтобы применить правки промпта, выполните
+`systemctl restart wazuh-mcp-gateway.service`.
 
 ## Новый узел с Docker Compose (v5.1.1)
 

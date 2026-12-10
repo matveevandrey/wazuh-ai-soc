@@ -913,15 +913,37 @@ class ReleaseTests(unittest.TestCase):
         with patch.dict(sys.modules, modules), patch.object(asyncio, "wait_for", direct_wait):
             with self.assertRaises(StopIteration) as done:
                 module["answer_dialog"]("http://127.0.0.1:3000", AsyncMock(return_value="token"),
-                    {"openai_api_key": "test", "model": "test"}, "Покажи агент 008", "").send(None)
+                    {"openai_api_key": "test", "model": "test", "instructions": "Локальный промпт"},
+                    "Покажи агент 008", "").send(None)
         self.assertEqual(done.exception.value, "Узел | ОС | IP")
         session.call_tool.assert_awaited_once_with(allowed, {"agent_id": "008"})
         arguments = client.responses.create.await_args.kwargs
         self.assertEqual([item["name"] for item in arguments["tools"]], [allowed])
         self.assertFalse(arguments["store"])
+        self.assertEqual(arguments["instructions"], "Локальный промпт")
         outputs = [item["output"] for item in arguments["input"] if isinstance(item, dict)
                    and item.get("type") == "function_call_output"]
         self.assertEqual(outputs, ["Функция недоступна в диалоге.", '{"count": 1}'])
+
+    def test_telegram_dialog_installs_prompt_and_preserves_local_edits(self):
+        installer = REPO / "tools/install-telegram-gateway.py"
+        module = runpy.run_path(str(installer))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target = root / "installed" / "telegram-dialog.txt"
+            target.parent.mkdir()
+            source = root / "telegram-dialog.txt"
+            payload = module["prompt_to_install"](target, installer)
+            self.assertIn("GitHub Markdown", module["decode_prompt"](payload))
+            source.write_text("Шаблон из скачанного файла", encoding="utf-8")
+            standalone = root / installer.name
+            self.assertEqual(module["prompt_to_install"](target, standalone), source.read_bytes())
+            target.write_text("Локальная редакция промпта", encoding="utf-8")
+            self.assertIsNone(module["prompt_to_install"](target, standalone))
+            self.assertEqual(target.read_text(encoding="utf-8"), "Локальная редакция промпта")
+            target.write_text(" \n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "is empty"):
+                module["prompt_to_install"](target, standalone)
 
     def test_gateway_blocklist_without_credentials_and_invalid_state(self):
         import ast
