@@ -770,6 +770,91 @@ class ReleaseTests(unittest.TestCase):
                                 send, chat, username, AsyncMock()))
         self.assertEqual(send.await_args.args[1]["text"], "SOC AI на связи.")
 
+    def test_telegram_dialog_checks_address_and_authorization(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        module = runpy.run_path(str(REPO / "tools/install-telegram-gateway.py"))
+        chat, username = -123, "ZIMAISOCBot"
+        question = "Покажи хосты с критическими уязвимостями, их ОС и IP"
+        message = {"chat": {"id": chat}, "from": {"id": 5}, "message_id": 91,
+                   "text": f"@{username} {question}"}
+        addressed = module["addressed_question"]
+        self.assertEqual(addressed(message, chat, username), (question, ""))
+        self.assertIsNone(addressed(dict(message, text=question), chat, username))
+        self.assertIsNone(addressed(dict(message, text=f"@{username}other {question}"), chat, username))
+        self.assertIsNone(addressed(dict(message, chat={"id": -124}), chat, username))
+        self.assertIsNone(addressed(dict(message, sender_chat={"id": chat}), chat, username))
+        reply = dict(message, text="А только Debian?", reply_to_message={
+            "from": {"id": module["BOT_ID"]}, "text": "Результат по всем ОС",
+        })
+        self.assertEqual(addressed(reply, chat, username), ("А только Debian?", "Результат по всем ОС"))
+
+        async def direct_wait(awaitable, timeout):
+            return await awaitable
+
+        call = AsyncMock(return_value=[{"user": {"id": 5}}])
+        dialog = AsyncMock(return_value="Узел | ОС | IP")
+        status = AsyncMock()
+        with patch.object(asyncio, "wait_for", direct_wait):
+            for users in ((7,), (5,), ()):
+                with self.assertRaises(StopIteration):
+                    module["handle"]({"message": message}, call, chat, username,
+                                     status, dialog, users).send(None)
+        self.assertEqual(dialog.await_count, 2)
+        dialog.assert_awaited_with(question, "")
+        status.assert_not_awaited()
+        self.assertEqual([entry.args[0] for entry in call.await_args_list],
+                         ["sendMessage", "getChatAdministrators", "sendMessage"])
+
+    def test_telegram_dialog_calls_only_listed_read_tools(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        module = runpy.run_path(str(REPO / "tools/install-telegram-gateway.py"))
+        allowed = "get_wazuh_agents"
+        tool = SimpleNamespace(name=allowed, description="Agents", inputSchema={"type": "object"})
+        blocked = SimpleNamespace(name="block_ip", description="Change", inputSchema={"type": "object"})
+        marked_write = SimpleNamespace(name="get_wazuh_statistics",
+                                       annotations=SimpleNamespace(readOnlyHint=False))
+        session = AsyncMock()
+        session.__aenter__.return_value = session
+        session.list_tools.return_value = SimpleNamespace(tools=[tool, blocked, marked_write], nextCursor=None)
+        session.call_tool.return_value = SimpleNamespace(isError=False, structuredContent={"count": 1})
+        transport = AsyncMock()
+        transport.__aenter__.return_value = ("reader", "writer")
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.responses.create.side_effect = [
+            SimpleNamespace(output=[SimpleNamespace(type="function_call", name="block_ip",
+                                                   call_id="denied", arguments="{}")]),
+            SimpleNamespace(output=[SimpleNamespace(type="function_call", name=allowed,
+                                                   call_id="allowed", arguments='{"agent_id":"008"}')]),
+            SimpleNamespace(output=[], status="completed", output_text="Узел | ОС | IP"),
+        ]
+        modules = {
+            "openai": SimpleNamespace(AsyncOpenAI=lambda **kwargs: client),
+            "mcp": SimpleNamespace(ClientSession=lambda *a: session),
+            "mcp.client.streamable_http": SimpleNamespace(streamablehttp_client=lambda *a, **k: transport),
+        }
+
+        async def direct_wait(awaitable, timeout):
+            return await awaitable
+
+        with patch.dict(sys.modules, modules), patch.object(asyncio, "wait_for", direct_wait):
+            with self.assertRaises(StopIteration) as done:
+                module["answer_dialog"]("http://127.0.0.1:3000", AsyncMock(return_value="token"),
+                    {"openai_api_key": "test", "model": "test"}, "Покажи агент 008", "").send(None)
+        self.assertEqual(done.exception.value, "Узел | ОС | IP")
+        session.call_tool.assert_awaited_once_with(allowed, {"agent_id": "008"})
+        arguments = client.responses.create.await_args.kwargs
+        self.assertEqual([item["name"] for item in arguments["tools"]], [allowed])
+        self.assertFalse(arguments["store"])
+        outputs = [item["output"] for item in arguments["input"] if isinstance(item, dict)
+                   and item.get("type") == "function_call_output"]
+        self.assertEqual(outputs, ["Функция недоступна в диалоге.", '{"count": 1}'])
+
     def test_gateway_blocklist_without_credentials_and_invalid_state(self):
         import ast
         from types import SimpleNamespace
