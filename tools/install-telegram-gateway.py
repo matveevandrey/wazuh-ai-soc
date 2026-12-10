@@ -19,6 +19,7 @@ import time
 
 LOG = logging.getLogger("wazuh-mcp-gateway.telegram")
 BOT_ID = 9290469866
+RICH_FALLBACK_CODES = {400, 404, 405, 415, 422}
 READ_TOOLS = {
     "get_wazuh_agents", "check_agent_health", "get_wazuh_running_agents",
     "get_alerts_aggregated", "get_wazuh_alert_summary", "get_wazuh_rules_summary",
@@ -55,6 +56,30 @@ def command(message, chat_id, username):
     return None
 
 
+def rich_text_content(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "".join(rich_text_content(part) for part in value)
+    if isinstance(value, dict):
+        return rich_text_content(value.get("text", value.get("alternative_text")))
+    return ""
+
+
+def rich_block_lines(blocks):
+    for block in blocks:
+        if block.get("type") == "table":
+            for row in block.get("cells", []):
+                yield " | ".join(rich_text_content(cell.get("text")) for cell in row)
+        else:
+            value = rich_text_content(block.get("text"))
+            if value:
+                yield value
+            yield from rich_block_lines(block.get("blocks", []))
+            for item in block.get("items", []):
+                yield from rich_block_lines(item.get("blocks", []))
+
+
 def addressed_question(message, chat_id, username):
     if sender_id(message, chat_id) is None:
         return None
@@ -70,7 +95,11 @@ def addressed_question(message, chat_id, username):
         text = text[mention.end():].lstrip(" ,:\n")
     if not text:
         return None
-    context = quoted.get("text", "") if is_bot_reply else ""
+    context = ""
+    if is_bot_reply:
+        context = quoted.get("text") or "\n".join(
+            rich_block_lines((quoted.get("rich_message") or {}).get("blocks", []))
+        )
     return text, context[:2800]
 
 
@@ -169,7 +198,10 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
         "укажи охват, пропуски и причины. Для списка уникальных хостов с критическими "
         "уязвимостями используй группировку по агенту, затем дополни данными инвентаризации, "
         "сверяя ID агента и не дублируя хосты. Отсутствующие имя, ОС и IP помечай явно. "
-        "В таблицах используй текстовые столбцы с разделителем |. Уложись в 3000 символов."
+        "Заголовки начинай с ##. Таблицы оформляй в GitHub Markdown: строки начинаются "
+        "и заканчиваются символом |, сразу после заголовков идёт строка | --- | --- | "
+        "с тем же числом столбцов, далее данные, одна запись на строку. "
+        "Не помещай таблицу в блок кода. Уложись в 3000 символов."
     )
     inputs = [{"role": "user", "content": json.dumps(
         {"question": question, "quoted_bot_message": context}, ensure_ascii=False
@@ -256,9 +288,78 @@ def reply_chunks(reply):
         yield remaining
 
 
-async def handle(update, call, chat_id, username, mcp_status, dialog=None, allowed_users=()):
+def table_cells(line):
+    if not line.startswith("|") or not line.endswith("|"):
+        return []
+    return [cell.strip().replace(r"\|", "|") for cell in re.split(r"(?<!\\)\|", line[1:-1])]
+
+
+def dialog_blocks(reply):
+    """Translate a small Markdown subset to native Telegram blocks."""
+    lines = [line.strip() for line in reply.splitlines()]
+    blocks = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if not line:
+            continue
+        headers = table_cells(line)
+        if 2 <= len(headers) <= 20 and index + 1 < len(lines):
+            separator = table_cells(lines[index])
+            if (len(separator) == len(headers)
+                    and all(re.fullmatch(r":?-{3,}:?", cell) for cell in separator)
+                    and len(table_cells(lines[index + 1])) == len(headers)):
+                align = ["center" if cell.startswith(":") and cell.endswith(":")
+                         else "right" if cell.endswith(":") else "left" for cell in separator]
+                cells = [[{"text": cell, "is_header": True, "align": position, "valign": "top"}
+                          for cell, position in zip(headers, align)]]
+                index += 1
+                while index < len(lines):
+                    row = table_cells(lines[index])
+                    if len(row) != len(headers):
+                        break
+                    cells.append([{"text": cell or "—", "align": position, "valign": "top"}
+                                  for cell, position in zip(row, align)])
+                    index += 1
+                blocks.append({"type": "table", "cells": cells, "is_bordered": True,
+                               "is_striped": True, "is_compact": True})
+                continue
+        heading = re.fullmatch(r"(#{1,6})\s+(.+)", line)
+        if heading:
+            blocks.append({"type": "heading", "size": len(heading[1]), "text": heading[2]})
+        else:
+            blocks.append({"type": "paragraph", "text": line})
+    return blocks
+
+
+async def send_dialog_reply(call, payload, reply, rich_enabled):
+    blocks = dialog_blocks(reply)
+    if rich_enabled and blocks:
+        try:
+            sent = await call("sendRichMessage", {
+                **payload, "rich_message": {"blocks": blocks, "skip_entity_detection": True},
+            })
+        except TelegramError as error:
+            if error.code not in RICH_FALLBACK_CODES:
+                raise
+            LOG.warning("Telegram dialog rich rejected code=%s; sending text", error.code)
+        else:
+            LOG.info("Telegram dialog delivered format=rich message_id=%s", sent.get("message_id"))
+            return
+    readable = "\n".join(rich_block_lines(blocks))
+    for part in reply_chunks(readable or reply):
+        await call("sendMessage", {**payload, "text": part, "link_preview_options": {"is_disabled": True}})
+    LOG.info("Telegram dialog delivered format=text")
+
+
+async def handle(update, call, chat_id, username, mcp_status, dialog=None, allowed_users=(), rich_enabled=True):
     message = update.get("message", {})
+    if "message_id" not in message:
+        return
     cmd = command(message, chat_id, username)
+    payload = {"chat_id": chat_id, "reply_parameters": {"message_id": message["message_id"],
+                                                      "allow_sending_without_reply": True}}
     if cmd is None:
         question = addressed_question(message, chat_id, username) if dialog else None
         if question is None:
@@ -277,10 +378,12 @@ async def handle(update, call, chat_id, username, mcp_status, dialog=None, allow
         else:
             try:
                 reply = await asyncio.wait_for(dialog(*question), timeout=100)
-                replies = reply_chunks(reply)
             except Exception as error:
                 LOG.warning("Telegram dialog failed (%s)", type(error).__name__)
                 replies = ["SOC AI не смог завершить запрос. Повторите его или сузьте выборку."]
+            else:
+                await send_dialog_reply(call, payload, reply, rich_enabled)
+                return
     elif cmd == "ping":
         replies = ["SOC AI на связи."]
     elif cmd == "help":
@@ -295,9 +398,7 @@ async def handle(update, call, chat_id, username, mcp_status, dialog=None, allow
             LOG.warning("MCP status check failed (%s)", type(error).__name__)
             replies = ["SOC AI на связи. Проверка Wazuh MCP не завершилась."]
     for reply in replies:
-        await call("sendMessage", {"chat_id": chat_id, "text": reply,
-                                   "reply_parameters": {"message_id": message["message_id"],
-                                                        "allow_sending_without_reply": True}})
+        await call("sendMessage", {**payload, "text": reply})
 
 
 async def receive(upstream, token_provider):
@@ -312,6 +413,7 @@ async def receive(upstream, token_provider):
         settings = config.get("dialog")
         dialog = partial(answer_dialog, upstream, token_provider, settings) if settings else None
         allowed_users = frozenset(settings.get("allowed_users", [])) if settings else frozenset()
+        rich_enabled = settings.get("rich_enabled", True) if settings else True
     except (OSError, KeyError, TypeError, ValueError) as error:
         LOG.error("Telegram commands configuration unavailable (%s)", type(error).__name__)
         return
@@ -351,7 +453,8 @@ async def receive(upstream, token_provider):
                 offset = max(offset, update["update_id"] + 1)
                 try:
                     await handle(update, call, chat_id, username,
-                                 partial(list_mcp, upstream, token_provider), dialog, allowed_users)
+                                 partial(list_mcp, upstream, token_provider), dialog, allowed_users,
+                                 rich_enabled)
                 except TelegramError as error:
                     LOG.warning("Telegram command reply failed (%s)", error.code)
 
@@ -453,7 +556,7 @@ def deploy():
         raise ValueError("Configure the SOC OpenAI model and credentials first")
     dialog_settings = {"openai_api_key": openai_key, "model": model,
                        "reasoning_effort": config.get("reasoning_effort"),
-                       "allowed_users": allowed_users}
+                       "allowed_users": allowed_users, "rich_enabled": config.get("telegram_rich_enabled", True)}
     source = GATEWAY.read_text(encoding="utf-8")
     if not all(anchor in source for anchor in ("app = Starlette(", "lifespan=lifespan", "async def internal_token()")):
         raise ValueError("Unrecognized Wazuh MCP gateway")

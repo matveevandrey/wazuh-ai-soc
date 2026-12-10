@@ -793,7 +793,12 @@ class ReleaseTests(unittest.TestCase):
         async def direct_wait(awaitable, timeout):
             return await awaitable
 
-        call = AsyncMock(return_value=[{"user": {"id": 5}}])
+        async def telegram_call(method, payload):
+            if method == "getChatAdministrators":
+                return [{"user": {"id": 5}}]
+            return {"message_id": 92}
+
+        call = AsyncMock(side_effect=telegram_call)
         dialog = AsyncMock(return_value="Узел | ОС | IP")
         status = AsyncMock()
         with patch.object(asyncio, "wait_for", direct_wait):
@@ -805,7 +810,70 @@ class ReleaseTests(unittest.TestCase):
         dialog.assert_awaited_with(question, "")
         status.assert_not_awaited()
         self.assertEqual([entry.args[0] for entry in call.await_args_list],
-                         ["sendMessage", "getChatAdministrators", "sendMessage"])
+                         ["sendRichMessage", "getChatAdministrators", "sendRichMessage"])
+
+    def test_telegram_dialog_renders_table_and_recovers_context(self):
+        from unittest.mock import AsyncMock
+
+        module = runpy.run_path(str(REPO / "tools/install-telegram-gateway.py"))
+        send_reply = module["send_dialog_reply"]
+        error = module["TelegramError"]
+        body = (
+            "## Уязвимые хосты\n\n| Имя | ОС | IP |\n| --- | :---: | ---: |\n"
+            "| web01 | Debian \\| Linux | 10.0.0.1 |\n"
+            + "\n".join(f"| web{index:02} | Debian GNU/Linux 12 | 10.0.0.{index} |" for index in range(2, 95))
+            + "\n\nПроверено:<b>94</b>"
+        )
+        self.assertGreater(len(body), 4096)
+        payload = {"chat_id": -123, "reply_parameters": {"message_id": 91}}
+        call = AsyncMock(return_value={"message_id": 92})
+        with self.assertRaises(StopIteration):
+            send_reply(call, payload, body, True).send(None)
+        call.assert_awaited_once()
+        method, sent = call.await_args.args
+        self.assertEqual(method, "sendRichMessage")
+        self.assertEqual(sent["reply_parameters"], payload["reply_parameters"])
+        self.assertTrue(sent["rich_message"]["skip_entity_detection"])
+        header, table, note = sent["rich_message"]["blocks"]
+        self.assertEqual(header["type"], "heading")
+        self.assertEqual(table["type"], "table")
+        self.assertTrue(table["is_compact"])
+        self.assertEqual(len(table["cells"]), 95)
+        self.assertTrue(table["cells"][0][0]["is_header"])
+        self.assertEqual(table["cells"][1][1]["text"], "Debian | Linux")
+        self.assertEqual(table["cells"][-1][-1]["text"], "10.0.0.94")
+        self.assertEqual(note["text"], "Проверено:<b>94</b>")
+        self.assertEqual(module["dialog_blocks"]("| a | b |\n| --- | --- |\n| too many | cells | here |")[0]["type"],
+                         "paragraph")
+        reply = {
+            "chat": {"id": -123}, "from": {"id": 5}, "text": "А только Debian?",
+            "reply_to_message": {"from": {"id": module["BOT_ID"]}, "rich_message": {
+                "blocks": [{"type": "heading", "text": ["Хосты ", {"type": "bold", "text": "Wazuh"}]},
+                           {**table, "cells": table["cells"][:2]}],
+            }},
+        }
+        self.assertEqual(module["addressed_question"](reply, -123, "ZIMAISOCBot"), (
+            "А только Debian?", "Хосты Wazuh\nИмя | ОС | IP\nweb01 | Debian | Linux | 10.0.0.1",
+        ))
+
+        call = AsyncMock(side_effect=[error(400)] + [{}] * 5)
+        with self.assertRaises(StopIteration):
+            send_reply(call, payload, body, True).send(None)
+        chunks = [entry.args[1]["text"] for entry in call.await_args_list[1:]]
+        self.assertIn("web94 | Debian GNU/Linux 12 | 10.0.0.94", "\n".join(chunks))
+        self.assertTrue(all(len(chunk) <= 1800 for chunk in chunks))
+        self.assertNotIn("| --- |", "\n".join(chunks))
+        self.assertTrue(all(entry.args[0] == "sendMessage" for entry in call.await_args_list[1:]))
+
+        call = AsyncMock(side_effect=error("ReadTimeout"))
+        with self.assertRaises(error):
+            send_reply(call, payload, body, True).send(None)
+        call.assert_awaited_once()
+
+        call = AsyncMock()
+        with self.assertRaises(StopIteration):
+            send_reply(call, payload, "Ответ", False).send(None)
+        self.assertEqual(call.await_args.args[0], "sendMessage")
 
     def test_telegram_dialog_calls_only_listed_read_tools(self):
         import asyncio
