@@ -5,6 +5,7 @@ import asyncio
 import base64
 import contextlib
 from functools import partial
+from hashlib import sha256
 import json
 import logging
 import os
@@ -21,11 +22,32 @@ LOG = logging.getLogger("wazuh-mcp-gateway.telegram")
 BOT_ID = 9290469866
 RICH_FALLBACK_CODES = {400, 404, 405, 415, 422}
 READ_TOOLS = {
-    "get_wazuh_agents", "check_agent_health", "get_wazuh_running_agents",
+    # Events and trends
+    "get_wazuh_alerts", "search_security_events", "analyze_alert_patterns",
     "get_alerts_aggregated", "get_wazuh_alert_summary", "get_wazuh_rules_summary",
+    "get_top_security_threats", "analyze_security_threat",
+    # Endpoint inventory and vulnerabilities
+    "get_wazuh_agents", "check_agent_health", "get_wazuh_running_agents",
+    "get_agent_processes", "get_agent_ports",
     "get_wazuh_vulnerabilities", "get_wazuh_critical_vulnerabilities",
-    "get_wazuh_vulnerability_summary", "get_wazuh_statistics",
+    "get_wazuh_vulnerability_summary",
+    # Manager health and security posture
+    "get_wazuh_statistics", "get_wazuh_weekly_stats", "get_wazuh_cluster_health",
+    "get_wazuh_cluster_nodes", "get_wazuh_log_collector_stats", "get_wazuh_remoted_stats",
+    "validate_wazuh_connection", "get_sca_policy_checks", "get_iso27001_dashboard",
+    "get_iso27001_alerts", "get_iso27001_control_detail", "get_iso27001_gap_analysis",
 }
+SECRET_FIELDS = re.compile(r"password|passwd|secret|token|api.?key|authorization|private.?key|credential|cookie", re.I)
+RAW_FIELDS = {"fulllog", "rawlog", "rawevent", "previousoutput", "commandline", "argv"}
+SECRET_TEXT = re.compile(
+    r"(?i)bearer\s+[^\s,;\"']+|sk-[A-Za-z0-9_-]{16,}|"
+    r"(?:wazuh_|mcp_)[A-Za-z0-9_-]{20,}|\b[0-9]{6,}:[A-Za-z0-9_-]{25,}|"
+    r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|"
+    r"-----BEGIN [^-]+PRIVATE KEY-----[\s\S]*?-----END [^-]+PRIVATE KEY-----|"
+    r"\b(?:password|passwd|secret|token|api[_-]?key|authorization|cookie)\s*[:=]\s*"
+    r'(?:"[^"]*"|\x27[^\x27]*\x27|[^\s,;]+)'
+)
+PREVIOUS_DEFAULT_PROMPT = "c9e0b1d93d63d77b0daa046dc21022deafbe3b0773314dca13b65a387c5b9263"
 UNIT = "wazuh-mcp-gateway.service"
 GATEWAY = Path("/opt/wazuh-mcp-gateway/gateway.py")
 SECRET = Path("/etc/wazuh-mcp/telegram-commands.json")
@@ -158,15 +180,58 @@ def read_hint(tool):
     return getattr(getattr(tool, "annotations", None), "readOnlyHint", None)
 
 
+def dialog_tools(entries):
+    return {name: tool for name, tool in entries.items()
+            if name in READ_TOOLS and read_hint(tool) is not False
+            and getattr(getattr(tool, "annotations", None), "destructiveHint", None) is not True
+            and getattr(getattr(tool, "annotations", None), "openWorldHint", None) is not True}
+
+
 async def list_mcp(upstream, token_provider):
     async with open_mcp(upstream, token_provider) as (session, token):
         entries = await catalog(session)
-        return access_mode(token, {read_hint(tool) for tool in entries.values()}), sorted(entries)
+        mode = access_mode(token, {read_hint(tool) for tool in entries.values()})
+        return mode, sorted(entries), sorted(dialog_tools(entries))
+
+
+def clean_evidence(value):
+    if isinstance(value, dict):
+        return {key: clean_evidence(item) for key, item in value.items()
+                if not SECRET_FIELDS.search(key)
+                and re.sub(r"[^a-z]", "", key.lower()) not in RAW_FIELDS}
+    if isinstance(value, list):
+        return [clean_evidence(item) for item in value]
+    if isinstance(value, str):
+        if value.lstrip().startswith(("{", "[")):
+            try:
+                return clean_evidence(json.loads(value))
+            except json.JSONDecodeError:
+                pass
+        return SECRET_TEXT.sub("[REDACTED]", value)
+    return value
+
+
+def decode_evidence(text):
+    text = text.strip().lstrip("\ufeff")
+    if re.search(r"\n\n\[Truncated: the result exceeded [0-9,]+ characters\.", text):
+        raise ValueError("MCP truncated the result")
+    if not text.startswith(("{", "[")):
+        label, newline, body = text.partition("\n")
+        if newline and label.rstrip().endswith(":"):
+            text = body.strip()
+    if text.startswith("GCF profile=generic"):
+        from gcf import decode_generic
+        return decode_generic(text)
+    return json.loads(text)
 
 
 async def read_result(session, permitted, item, remaining):
     if item.name not in permitted:
         return "Функция недоступна в диалоге."
+    started = time.monotonic()
+    received = 0
+    sent = 0
+    status = "error"
     try:
         arguments = json.loads(item.arguments)
         if not isinstance(arguments, dict):
@@ -174,19 +239,30 @@ async def read_result(session, permitted, item, remaining):
         result = await asyncio.wait_for(session.call_tool(item.name, arguments), timeout=12)
         if result.isError:
             return "MCP вернул ошибку. Уточни параметры или сообщи об ограничении."
-        structured = getattr(result, "structuredContent", None)
-        if structured is not None:
-            output = json.dumps(structured, ensure_ascii=False)
+        evidence = getattr(result, "structuredContent", None)
+        if evidence is not None:
+            received = len(json.dumps(evidence, ensure_ascii=False))
         else:
-            output = "\n".join(part.text for part in result.content if part.type == "text")
-        if not output:
-            return "MCP не вернул читаемых данных."
+            text = "\n".join(part.text for part in result.content if part.type == "text")
+            received = len(text)
+            try:
+                evidence = decode_evidence(text)
+            except (ValueError, KeyError, TypeError, ImportError):
+                status = "unreadable"
+                return "MCP не вернул полный структурированный ответ. Сузь запрос и попробуй снова."
+        output = json.dumps(clean_evidence(evidence), ensure_ascii=False)
         if len(output) > remaining:
+            status = "limit"
             return "Ответ превышает доступный объём. Сузь запрос или разбей его на меньшие выборки."
+        status = "ok"
+        sent = len(output)
         return output
     except Exception as error:
         LOG.warning("Telegram MCP read failed tool=%s type=%s", item.name, type(error).__name__)
         return "Запрос к MCP не завершился."
+    finally:
+        LOG.info("Telegram MCP tool=%s outcome=%s received_chars=%d sent_chars=%d duration=%.2fs",
+                 item.name, status, received, sent, time.monotonic() - started)
 
 
 async def answer_dialog(upstream, token_provider, settings, question, context):
@@ -202,8 +278,7 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
     remaining = 120000
     async with open_mcp(upstream, token_provider) as (session, _):
         entries = await catalog(session)
-        permitted = {name: tool for name, tool in entries.items()
-                     if name in READ_TOOLS and read_hint(tool) is not False}
+        permitted = dialog_tools(entries)
         definitions = [
             {"type": "function", "name": name, "description": tool.description or "",
              "parameters": tool.inputSchema, "strict": False}
@@ -234,14 +309,16 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
     return "SOC AI не успел подготовить полный ответ. Попробуйте уточнить запрос."
 
 
-def status_messages(mode, names):
-    title = f"SOC AI · Wazuh MCP доступен\nРежим доступа: {mode}\nДоступных функций: {len(names)}"
+def status_messages(mode, names, dialog_names):
+    title = (f"SOC AI · Wazuh MCP доступен\nРежим доступа: {mode}\n"
+             f"Доступно шлюзу: {len(names)}\nДоступно модели для чтения: {len(dialog_names)}")
     messages = [title]
-    for name in names:
-        line = "\n• " + name
-        if len(messages[-1]) + len(line) > 3500:
-            messages.append("Wazuh MCP · продолжение списка")
-        messages[-1] += line
+    for label, tools in (("Функции диалога", dialog_names),
+                         ("Только в каталоге шлюза", sorted(set(names) - set(dialog_names)))):
+        for line in ["\n\n" + label] + ["\n• " + name for name in tools]:
+            if len(messages[-1]) + len(line) > 3500:
+                messages.append("Wazuh MCP · продолжение списка")
+            messages[-1] += line
     return messages
 
 
@@ -382,8 +459,8 @@ async def handle(update, call, chat_id, username, mcp_status, dialog=None, allow
             replies.append(f"Для вопроса напишите @{username} и текст или ответьте на сообщение бота.")
     else:
         try:
-            mode, names = await asyncio.wait_for(mcp_status(), timeout=12)
-            replies = status_messages(mode, names)
+            mode, names, dialog_names = await asyncio.wait_for(mcp_status(), timeout=12)
+            replies = status_messages(mode, names, dialog_names if dialog else [])
         except Exception as error:
             LOG.warning("MCP status check failed (%s)", type(error).__name__)
             replies = ["SOC AI на связи. Проверка Wazuh MCP не завершилась."]
@@ -501,8 +578,11 @@ def prompt_to_install(target, installer):
     if target.resolve() != target or (target.exists() and not target.is_file()):
         raise ValueError(f"Unexpected installation path: {target}")
     if target.is_file():
-        decode_prompt(target.read_bytes())
-        return None
+        current = target.read_bytes()
+        decode_prompt(current)
+        normalized = current.replace(b"\r\n", b"\n")
+        if sha256(normalized).hexdigest() != PREVIOUS_DEFAULT_PROMPT:
+            return None
     source = installer.with_name(target.name)
     if not source.is_file():
         source = installer.parent.parent / "rootfs/etc/wazuh-ai/prompts" / target.name

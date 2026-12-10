@@ -739,7 +739,7 @@ class ReleaseTests(unittest.TestCase):
         session.__aenter__.return_value = session
         session.list_tools.side_effect = [
             SimpleNamespace(tools=[name("get_wazuh_agents", True)], nextCursor="next"),
-            SimpleNamespace(tools=[name("get_wazuh_alerts", True)], nextCursor=None),
+            SimpleNamespace(tools=[name("get_wazuh_alerts", True), name("block_ip", False)], nextCursor=None),
         ]
         transport = AsyncMock()
         transport.__aenter__.return_value = ("reader", "writer")
@@ -751,7 +751,8 @@ class ReleaseTests(unittest.TestCase):
         }
         with patch.dict(sys.modules, modules):
             status = finish(module["list_mcp"]("http://127.0.0.1:3000", AsyncMock(return_value=token)))
-        self.assertEqual(status, ("только чтение", ["get_wazuh_agents", "get_wazuh_alerts"]))
+        self.assertEqual(status, ("чтение и запись", ["block_ip", "get_wazuh_agents", "get_wazuh_alerts"],
+                                  ["get_wazuh_agents", "get_wazuh_alerts"]))
         session.list_tools.assert_awaited_with(cursor="next")
         self.assertEqual(module["access_mode"](token, {False, True}), "чтение и запись")
 
@@ -760,10 +761,13 @@ class ReleaseTests(unittest.TestCase):
 
         send = AsyncMock()
         with patch.object(asyncio, "wait_for", direct_wait):
-            finish(module["handle"]({"message": message}, send, chat, username, AsyncMock(return_value=status)))
+            finish(module["handle"]({"message": message}, send, chat, username, AsyncMock(return_value=status),
+                                    AsyncMock()))
         method, payload = send.await_args.args
         self.assertEqual(method, "sendMessage")
-        self.assertIn("Режим доступа: только чтение", payload["text"])
+        self.assertIn("Режим доступа: чтение и запись", payload["text"])
+        self.assertIn("Доступно модели для чтения: 2", payload["text"])
+        self.assertIn("Только в каталоге шлюза\n• block_ip", payload["text"])
         self.assertIn("get_wazuh_alerts", payload["text"])
         self.assertEqual(payload["reply_parameters"]["message_id"], 91)
         finish(module["handle"]({"message": dict(source, text="/ping@ZIMAISOCBot")},
@@ -926,6 +930,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(outputs, ["Функция недоступна в диалоге.", '{"count": 1}'])
 
     def test_telegram_dialog_installs_prompt_and_preserves_local_edits(self):
+        import hashlib
+
         installer = REPO / "tools/install-telegram-gateway.py"
         module = runpy.run_path(str(installer))
         with tempfile.TemporaryDirectory() as tmp:
@@ -938,12 +944,46 @@ class ReleaseTests(unittest.TestCase):
             source.write_text("Шаблон из скачанного файла", encoding="utf-8")
             standalone = root / installer.name
             self.assertEqual(module["prompt_to_install"](target, standalone), source.read_bytes())
+            previous = b"previous default\n"
+            target.write_bytes(previous)
+            with patch.dict(module["prompt_to_install"].__globals__,
+                            {"PREVIOUS_DEFAULT_PROMPT": hashlib.sha256(previous).hexdigest()}):
+                self.assertEqual(module["prompt_to_install"](target, standalone), source.read_bytes())
             target.write_text("Локальная редакция промпта", encoding="utf-8")
             self.assertIsNone(module["prompt_to_install"](target, standalone))
             self.assertEqual(target.read_text(encoding="utf-8"), "Локальная редакция промпта")
             target.write_text(" \n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "is empty"):
                 module["prompt_to_install"](target, standalone)
+
+    def test_telegram_dialog_sends_whole_sanitized_evidence(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        module = runpy.run_path(str(REPO / "tools/install-telegram-gateway.py"))
+        raw = 'Wazuh Alerts:\n{"data":{"total_affected_items":1,"affected_items":[{"id":"123",' \
+              '"full_log":"discard me","password":"discard me","message":"token=discard-me next"}]}}'
+        session = AsyncMock()
+        item = SimpleNamespace(name="get_wazuh_alerts", arguments='{"agent_id":"008"}')
+
+        async def direct_wait(awaitable, timeout):
+            return await awaitable
+
+        def finish(text, limit):
+            session.call_tool.return_value = SimpleNamespace(isError=False, content=[
+                SimpleNamespace(type="text", text=text),
+            ])
+            with self.assertRaises(StopIteration) as done:
+                module["read_result"](session, {item.name}, item, limit).send(None)
+            return done.exception.value
+
+        with patch.object(asyncio, "wait_for", direct_wait):
+            result = json.loads(finish(raw, 1000))
+            self.assertEqual(result["data"]["total_affected_items"], 1)
+            self.assertEqual(result["data"]["affected_items"], [{"id": "123", "message": "[REDACTED] next"}])
+            self.assertIn("превышает", finish(raw, 5))
+            self.assertIn("не вернул полный", finish(raw[:-25], 1000))
 
     def test_gateway_blocklist_without_credentials_and_invalid_state(self):
         import ast
