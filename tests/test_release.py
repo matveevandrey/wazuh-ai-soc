@@ -879,6 +879,40 @@ class ReleaseTests(unittest.TestCase):
             send_reply(call, payload, "Ответ", False).send(None)
         self.assertEqual(call.await_args.args[0], "sendMessage")
 
+    def test_telegram_dialog_formats_emphasis_code_and_lists(self):
+        module = runpy.run_path(str(REPO / "tools/install-telegram-gateway.py"))
+        message = (
+            "## Сводка\n"
+            "На `mail.example.test` найден **801 алерт** правила `31533`.\n"
+            "- `192.0.2.10` — 16 алертов.\n"
+            "- `192.0.2.11` — *4 алерта*.\n"
+            "\n## Рекомендуемые действия\n"
+            "1. Проверьте период.\n"
+            "2. Уточните узел.\n"
+            "**Ограничение:** в выборке `event_id` и поле rule_id."
+        )
+        blocks = module["dialog_blocks"](message)
+        self.assertEqual([block["type"] for block in blocks],
+                         ["heading", "paragraph", "list", "heading", "list", "paragraph"])
+        self.assertEqual(blocks[1]["text"], [
+            "На ", {"type": "code", "text": "mail.example.test"}, " найден ",
+            {"type": "bold", "text": "801 алерт"}, " правила ", {"type": "code", "text": "31533"}, ".",
+        ])
+        self.assertEqual(blocks[2]["items"][1]["blocks"][0]["text"][-2],
+                         {"type": "italic", "text": "4 алерта"})
+        self.assertEqual([(item["type"], item["value"]) for item in blocks[4]["items"]],
+                         [("1", 1), ("1", 2)])
+        self.assertEqual(blocks[-1]["text"][0], {"type": "bold", "text": "Ограничение:"})
+        plain = "\n".join(module["rich_block_lines"](blocks))
+        self.assertIn("• 192.0.2.10 — 16 алертов.\n• 192.0.2.11 — 4 алерта.", plain)
+        self.assertIn("1. Проверьте период.\n2. Уточните узел.", plain)
+        self.assertTrue(plain.endswith("Ограничение: в выборке event_id и поле rule_id."))
+        self.assertEqual(module["inline_rich_text"](r"\*обычный текст"), ["*", "обычный текст"])
+        self.assertEqual(module["inline_rich_text"]("field_with_underscores"), "field_with_underscores")
+        table = module["dialog_blocks"]("| **Узел** | Правило |\n| --- | --- |\n| `web1` | `31533` |")[0]
+        self.assertEqual(table["cells"][0][0]["text"], {"type": "bold", "text": "Узел"})
+        self.assertEqual(table["cells"][1][1]["text"], {"type": "code", "text": "31533"})
+
     def test_telegram_dialog_calls_only_listed_read_tools(self):
         import asyncio
         from types import SimpleNamespace

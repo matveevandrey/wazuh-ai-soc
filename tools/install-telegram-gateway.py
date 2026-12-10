@@ -48,6 +48,15 @@ SECRET_TEXT = re.compile(
     r'(?:"[^"]*"|\x27[^\x27]*\x27|[^\s,;]+)'
 )
 PREVIOUS_DEFAULT_PROMPT = "c9e0b1d93d63d77b0daa046dc21022deafbe3b0773314dca13b65a387c5b9263"
+LIST_ITEM = re.compile(r"(?:([1-9][0-9]{0,8})[.)]|[-+*•])\s+(\S.*)")
+INLINE_MARKUP = re.compile(
+    r"\\(?P<escaped>[\\`*_])"
+    r"|(?<!`)(?P<ticks>`+)(?P<code>[^`]+)(?P=ticks)(?!`)"
+    r"|\*\*(?P<bold_star>\S(?:.*?\S)?)\*\*(?!\*)"
+    r"|(?<!\w)__(?P<bold_underscore>\S(?:.*?\S)?)__(?!\w)"
+    r"|(?<!\*)\*(?!\*)(?P<italic_star>[^*\s](?:[^*]*?[^*\s])?)\*(?!\*)"
+    r"|(?<!\w)_(?!_)(?P<italic_underscore>[^_\s](?:[^_]*?[^_\s])?)_(?!\w)"
+)
 UNIT = "wazuh-mcp-gateway.service"
 GATEWAY = Path("/opt/wazuh-mcp-gateway/gateway.py")
 SECRET = Path("/etc/wazuh-mcp/telegram-commands.json")
@@ -100,7 +109,12 @@ def rich_block_lines(blocks):
                 yield value
             yield from rich_block_lines(block.get("blocks", []))
             for item in block.get("items", []):
-                yield from rich_block_lines(item.get("blocks", []))
+                lines = iter(rich_block_lines(item.get("blocks", [])))
+                first = next(lines, "")
+                if first:
+                    label = item.get("label") or (f"{item['value']}." if "value" in item else "•")
+                    yield f"{label} {first}"
+                yield from lines
 
 
 def addressed_question(message, chat_id, username):
@@ -361,6 +375,31 @@ def table_cells(line):
     return [cell.strip().replace(r"\|", "|") for cell in re.split(r"(?<!\\)\|", line[1:-1])]
 
 
+def inline_rich_text(text, depth=0):
+    if depth >= 3:
+        return text
+    parts = []
+    start = 0
+    for match in INLINE_MARKUP.finditer(text):
+        if match.start() > start:
+            parts.append(text[start:match.start()])
+        if match["escaped"]:
+            parts.append(match["escaped"])
+        elif match["code"]:
+            parts.append({"type": "code", "text": match["code"]})
+        else:
+            bold = match["bold_star"] or match["bold_underscore"]
+            emphasis = bold or match["italic_star"] or match["italic_underscore"]
+            parts.append({"type": "bold" if bold else "italic",
+                          "text": inline_rich_text(emphasis, depth + 1)})
+        start = match.end()
+    if not parts:
+        return text
+    if start < len(text):
+        parts.append(text[start:])
+    return parts[0] if len(parts) == 1 else parts
+
+
 def dialog_blocks(reply):
     """Translate a small Markdown subset to native Telegram blocks."""
     lines = [line.strip() for line in reply.splitlines()]
@@ -379,24 +418,40 @@ def dialog_blocks(reply):
                     and len(table_cells(lines[index + 1])) == len(headers)):
                 align = ["center" if cell.startswith(":") and cell.endswith(":")
                          else "right" if cell.endswith(":") else "left" for cell in separator]
-                cells = [[{"text": cell, "is_header": True, "align": position, "valign": "top"}
+                cells = [[{"text": inline_rich_text(cell), "is_header": True, "align": position, "valign": "top"}
                           for cell, position in zip(headers, align)]]
                 index += 1
                 while index < len(lines):
                     row = table_cells(lines[index])
                     if len(row) != len(headers):
                         break
-                    cells.append([{"text": cell or "—", "align": position, "valign": "top"}
+                    cells.append([{"text": inline_rich_text(cell or "—"), "align": position, "valign": "top"}
                                   for cell, position in zip(row, align)])
                     index += 1
                 blocks.append({"type": "table", "cells": cells, "is_bordered": True,
                                "is_striped": True, "is_compact": True})
                 continue
+        marker = LIST_ITEM.fullmatch(line)
+        if marker:
+            ordered = marker[1] is not None
+            items = []
+            while marker and (marker[1] is not None) == ordered:
+                item = {"blocks": [{"type": "paragraph", "text": inline_rich_text(marker[2])}]}
+                if ordered:
+                    item.update(type="1", value=int(marker[1]))
+                items.append(item)
+                if index == len(lines):
+                    break
+                marker = LIST_ITEM.fullmatch(lines[index])
+                if marker and (marker[1] is not None) == ordered:
+                    index += 1
+            blocks.append({"type": "list", "items": items})
+            continue
         heading = re.fullmatch(r"(#{1,6})\s+(.+)", line)
         if heading:
-            blocks.append({"type": "heading", "size": len(heading[1]), "text": heading[2]})
+            blocks.append({"type": "heading", "size": len(heading[1]), "text": inline_rich_text(heading[2])})
         else:
-            blocks.append({"type": "paragraph", "text": line})
+            blocks.append({"type": "paragraph", "text": inline_rich_text(line)})
     return blocks
 
 
