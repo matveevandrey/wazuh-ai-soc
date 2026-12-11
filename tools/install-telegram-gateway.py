@@ -685,9 +685,9 @@ def deploy():
 
     conf = Path("/etc/wazuh-ai/config.json")
     config = json.loads(conf.read_bytes())
-    creds = json.loads((conf.parent / config.get("credentials_file", "credentials.json")).read_bytes())
+    creds = json.loads((conf.parent / config["credentials_file"]).read_bytes())
     token = creds.get("telegram_token", "")
-    chat_id = str(config.get("telegram_chat", creds.get("telegram_chat")))
+    chat_id = str(config["telegram_chat"])
     if not re.fullmatch(rf"{BOT_ID}:[A-Za-z0-9_-]+", token) or not re.fullmatch(r"-[1-9][0-9]*", chat_id):
         raise ValueError("Configure the SOC AI bot and group first")
     if SECRET.resolve() != SECRET or (SECRET.exists() and
@@ -700,10 +700,8 @@ def deploy():
         if raw_users and not re.fullmatch(r"[1-9][0-9]*(?:\s*,\s*[1-9][0-9]*)*", raw_users):
             raise ValueError("SOC_TELEGRAM_ALLOWED_USER_IDS must contain comma-separated Telegram user IDs")
         allowed_users = sorted({int(value) for value in raw_users.split(",")}) if raw_users else []
-    model = config.get("model", creds.get("model"))
+    model = config.get("model")
     openai_key = creds.get("openai_api_key")
-    if "credentials_file" not in config and "openai_key_file" in config:
-        openai_key = json.loads((conf.parent / config["openai_key_file"]).read_bytes()).get("openai_api_key")
     if not isinstance(model, str) or not model.strip() or not isinstance(openai_key, str) or not openai_key.strip():
         raise ValueError("Configure the SOC OpenAI model and credentials first")
     dialog_settings = {"openai_api_key": openai_key, "model": model,

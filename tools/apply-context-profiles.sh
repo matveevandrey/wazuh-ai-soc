@@ -12,7 +12,7 @@ esac
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 python=/opt/wazuh-mcp/venv/bin/python
 cli=/opt/wazuh-scripts/wazuh-ai-soc
-[[ $("$cli" version) == "Wazuh AI SOC 1.4.0" ]] || { echo "Expected SOC 1.4.0" >&2; exit 1; }
+test -r /opt/wazuh-ai/VERSION
 
 "$python" -B - "$repo/rootfs/etc/wazuh-ai/known-activity" "$selection" <<'PY'
 import fcntl

@@ -4,11 +4,6 @@ set -euo pipefail
 
 DATA="/mnt/data/wazuh-ai"
 
-if [[ "${1:-}" == version ]]; then
-    printf '%s\n' 'Wazuh AI SOC 1.4.0'
-    exit 0
-fi
-
 case "${1:-status}" in
 
     policies)
@@ -44,7 +39,7 @@ case "${1:-status}" in
             --all --no-pager
         ;;
 
-    check|patrol|daily|vulnerability|weekly|maintenance)
+    check|patrol|daily|vulnerability|weekly|maintenance|vulnerability-feeds)
         MODE="$1"
 
         echo "Starting SOC mode: $MODE"
@@ -61,7 +56,7 @@ case "${1:-status}" in
         MODE="${2:-patrol}"
 
         case "$MODE" in
-            check|patrol|daily|vulnerability|weekly|maintenance)
+            check|patrol|daily|vulnerability|weekly|maintenance|vulnerability-feeds)
                 journalctl \
                     -u "wazuh-ai-$MODE.service" \
                     -n 100 --no-pager
@@ -107,7 +102,7 @@ case "${1:-status}" in
         ;;
 
     disable)
-        for MODE in patrol daily vulnerability weekly maintenance; do
+        for MODE in patrol daily vulnerability weekly maintenance vulnerability-feeds; do
             systemctl disable --now \
                 "wazuh-ai-$MODE.timer"
         done
@@ -117,7 +112,7 @@ case "${1:-status}" in
         ;;
 
     enable)
-        for MODE in patrol daily vulnerability weekly maintenance; do
+        for MODE in patrol daily vulnerability weekly maintenance vulnerability-feeds; do
             systemctl enable --now \
                 "wazuh-ai-$MODE.timer"
         done
@@ -139,7 +134,7 @@ case "${1:-status}" in
         ;;
 
     version)
-        awk -F '"' '/^VERSION = / {print "Wazuh AI SOC " $2; exit}' /opt/wazuh-ai/soc.py
+        printf 'Wazuh AI SOC %s\n' "$(cat /opt/wazuh-ai/VERSION)"
         ;;
 
     *)

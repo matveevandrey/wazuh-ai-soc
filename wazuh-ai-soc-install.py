@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Install SOC 1.4.0 from this checkout on a Linux host with Wazuh and MCP."""
+"""Install the current SOC checkout on a prepared Linux host with Wazuh and MCP."""
 import argparse
 import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -19,7 +20,7 @@ DATA = Path("/mnt/data/wazuh-ai")
 UNITS = Path("/etc/systemd/system")
 PYTHON = "/opt/wazuh-mcp/venv/bin/python"
 TIMED = ("patrol", "daily", "weekly", "vulnerability", "maintenance")
-MODES = (*TIMED, "check")
+MODES = (*TIMED, "check", "vulnerability-feeds")
 CREDENTIALS = ("indexer_user", "indexer_password", "mcp_api_key", "openai_api_key", "telegram_token")
 CONNECTION_SETTINGS = ("indexer_url", "mcp_url", "mcp_auth_url", "telegram_chat")
 
@@ -28,8 +29,9 @@ def payload():
     files = [APP / (n + ".py") for n in
              ("soc", "analyst", "reporting", "rich_reporting", "rich_preview", "telegram_format",
               "known_activity", "active_response", "respond_event", "fast_response", "auth_correlation",
-              "patrol_notifications")]
-    files.extend([CLI, CONF / "config.json", CONF / "CONFIG.md", CONF / "policies.json", CONF / "active-response.json"])
+              "patrol_notifications", "vulnerability_feeds")]
+    files.extend([CLI, CONF / "config.json", CONF / "CONFIG.md", CONF / "policies.json", CONF / "active-response.json",
+                  CONF / "vulnerability-feeds.json", CONF / "feed-ca/bdu.pem"])
     files.extend(CONF / "prompts" / (n + ".txt") for n in
                  ("system", *TIMED[:4], "briefing-nps", "briefing-groups", "active-response",
                   "fast-response", "patrol-active-response"))
@@ -37,10 +39,12 @@ def payload():
                  ("activesync.json", "zabbix-dashboard-refresh.json", "zabbix-jsrpc.json", "cryptopto.json",
                   "README.md", "examples.json.example", "template.json.example"))
     files.extend(UNITS / ("wazuh-ai-" + n + ".service") for n in MODES)
-    files.extend(UNITS / ("wazuh-ai-" + n + ".timer") for n in TIMED)
+    files.extend(UNITS / ("wazuh-ai-" + n + ".timer") for n in (*TIMED, "vulnerability-feeds"))
     result = {p: (TREE / p.relative_to("/")).read_bytes() for p in files}
-    if result[APP / "known_activity.py"] != (REPO / "wazuh-ai-soc-upgrade.py").read_bytes():
-        raise ValueError("Policy runtime differs from the standalone upgrade script")
+    version = (REPO / "VERSION").read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", version):
+        raise ValueError("Invalid project VERSION")
+    result[APP / "VERSION"] = (version + "\n").encode("ascii")
     for path, data in result.items():
         if path.suffix == ".py":
             compile(data, str(path), "exec")
@@ -66,9 +70,6 @@ def load_credentials(path):
 def configure(files, credentials, config_path):
     path = CONF / "config.json"
     cfg = json.loads(files[path])
-    for key in (*CONNECTION_SETTINGS, "model"):
-        if key in credentials:
-            cfg[key] = credentials[key]
     if config_path:
         overrides = json.loads(config_path.read_bytes())
         if not isinstance(overrides, dict) or set(overrides) - cfg.keys():
@@ -87,7 +88,7 @@ def configure(files, credentials, config_path):
 def preflight(files):
     for path in (APP, CONF, DATA, CLI, BIN, *files):
         if path.is_symlink() or path.exists():
-            raise ValueError(f"Existing SOC path: {path}. For 1.3.2 use wazuh-ai-soc-upgrade.py")
+            raise ValueError(f"Existing SOC path: {path}. Use a clean target for installation.")
         if path.parent.resolve() != path.parent:
             raise ValueError(f"Unexpected symlink in {path.parent}")
     if not DATA.parent.is_dir():
@@ -101,7 +102,13 @@ def preflight(files):
                     "from openai import AsyncOpenAI; from mcp.client.streamable_http import streamablehttp_client; "
                     "import httpx; from zoneinfo import ZoneInfo; ZoneInfo('Europe/Moscow')"], check=True)
     subprocess.run(["bash", "-n"], input=files[CLI], check=True)
-    subprocess.run([PYTHON, "-B", str(REPO / "wazuh-ai-soc-upgrade.py"), "self-test"], check=True)
+    subprocess.run(["/usr/bin/python3", "-B", str(TREE / APP.relative_to("/") / "vulnerability_feeds.py"),
+                    "validate", "--config", str(TREE / CONF.relative_to("/") / "vulnerability-feeds.json")],
+                   check=True)
+    subprocess.run(["/usr/bin/python3", "-B", "-c",
+                    "import ssl,sys; ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cafile=sys.argv[1])",
+                    str(TREE / CONF.relative_to("/") / "feed-ca/bdu.pem")], check=True)
+    subprocess.run([PYTHON, "-B", str(TREE / APP.relative_to("/") / "known_activity.py"), "self-test"], check=True)
 
 
 def deploy(files, creds, uid, gid, undo):
@@ -117,7 +124,7 @@ def deploy(files, creds, uid, gid, undo):
     directory(BIN.parent, 0o755, 0, 0)
     directory(APP, 0o755, 0, 0)
     directory(CONF, 0o750, 0, gid)
-    for path in (CONF / "prompts", CONF / "known-activity"):
+    for path in (CONF / "prompts", CONF / "known-activity", CONF / "feed-ca"):
         directory(path, 0o750, 0, gid)
     for path in (DATA, DATA / "state", DATA / "reports",
                  *(DATA / "reports" / m for m in TIMED[:4])):
@@ -182,10 +189,12 @@ def main():
                             "-p", "WorkingDirectory=" + str(APP),
                             "-p", "LoadCredential=credentials.json:" + str(CONF / "credentials.json"),
                             PYTHON, "-B", "-c", "import soc, known_activity; known_activity.profiles(); "
-                            "assert soc.VERSION == '1.4.0'; assert soc.STATE.is_dir()"], check=True)
+                            f"assert soc.VERSION == {files[APP / 'VERSION'].decode().strip()!r}; "
+                            "assert soc.STATE.is_dir()"], check=True)
             subprocess.run([str(BIN), "version"], check=True)
             undo.pop_all()
-    print("SOC 1.4.0 installed. Enable the supplied schedules with: wazuh-ai-soc enable")
+    version = files[APP / "VERSION"].decode().strip()
+    print(f"SOC {version} installed. Enable the supplied schedules with: wazuh-ai-soc enable")
 
 
 if __name__ == "__main__":

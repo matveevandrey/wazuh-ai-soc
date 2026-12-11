@@ -226,6 +226,7 @@ __marimo__/
 credentials.json
 .env
 *.pem
+!/rootfs/etc/wazuh-ai/feed-ca/bdu.pem
 *.key
 id_rsa*
 *.tar.gz

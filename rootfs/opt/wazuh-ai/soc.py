@@ -26,7 +26,7 @@ from reporting import (
 
 from known_activity import live_plan, daily_windows, windows_report, windows_briefings
 
-VERSION = "1.4.0"
+VERSION = Path(__file__).with_name("VERSION").read_text(encoding="ascii").strip()
 CONF = Path("/etc/wazuh-ai")
 
 CFG = json.loads(

@@ -1,4 +1,4 @@
-"""Offline packaging checks. Set WAZUH_SOC_SOURCE_132 to exercise a real source archive."""
+"""Offline clean-install and runtime checks."""
 import ast
 import contextlib
 from datetime import datetime, timedelta, timezone
@@ -9,15 +9,13 @@ import runpy
 import sqlite3
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[1]
 INSTALL = runpy.run_path(str(REPO / "wazuh-ai-soc-install.py"))
-UPGRADE = runpy.run_path(str(REPO / "wazuh-ai-soc-upgrade.py"))
-SNAPSHOT = os.environ.get("WAZUH_SOC_SOURCE_132")
+POLICIES = runpy.run_path(str(INSTALL["TREE"] / "opt/wazuh-ai/known_activity.py"))
 
 
 class ReleaseTests(unittest.TestCase):
@@ -110,44 +108,6 @@ class ReleaseTests(unittest.TestCase):
                     self.assertIn(value, details)
                 self.assertLessEqual(len(rich.encode("utf-16-le")) // 2, 8000)
 
-    def test_investigation_upgrade_preserves_config_and_applies_runtime_patches(self):
-        stage = UPGRADE["stage_investigation_coverage"]
-        runtime = INSTALL["TREE"] / "opt/wazuh-ai"
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            app, conf = root / "app", root / "conf"
-            app.mkdir()
-            (conf / "prompts").mkdir(parents=True)
-            cfg = conf / "config.json"
-            cfg.write_text('{"max_tool_calls": 9}', encoding="utf-8")
-            prompt = conf / "prompts/patrol.txt"
-            prompt.write_text("Локальный промпт\n", encoding="utf-8")
-            for name, changes in UPGRADE["INVESTIGATION_PATCHES"].items():
-                baseline = (runtime / name).read_text(encoding="utf-8")
-                for old, new, *_ in reversed(changes):
-                    self.assertEqual(baseline.count(new), 1)
-                    baseline = baseline.replace(new, old, 1)
-                (app / name).write_text(baseline, encoding="utf-8")
-            with patch.dict(stage.__globals__, {"APP": app, "CONF": conf}):
-                result = stage({})
-                self.assertEqual(json.loads(result[cfg]), {"max_tool_calls": 9, "max_mcp_page_size": 50})
-                self.assertTrue(result[prompt].startswith("Локальный промпт\n\n"))
-                for name in UPGRADE["INVESTIGATION_PATCHES"]:
-                    self.assertEqual(result[app / name], (runtime / name).read_text(encoding="utf-8"))
-                for path, content in result.items():
-                    path.write_text(content, encoding="utf-8")
-                cfg.write_text('{"max_tool_calls":9,"max_mcp_page_size":75}', encoding="utf-8")
-                self.assertEqual(stage({}), {})
-                for name, changes in UPGRADE["INVESTIGATION_PATCHES"].items():
-                    path = app / name
-                    prior = path.read_text(encoding="utf-8")
-                    for _, new, *previous in changes:
-                        if previous:
-                            prior = prior.replace(new, previous[0], 1)
-                    path.write_text(prior, encoding="utf-8")
-                for path, content in stage({}).items():
-                    self.assertEqual(content, (runtime / path.name).read_text(encoding="utf-8"))
-
     def test_patrol_notification_threshold_keeps_protected_reports(self):
         module = runpy.run_path(str(INSTALL["TREE"]/"opt/wazuh-ai/patrol_notifications.py"))
         threshold = module["delivery_threshold"]
@@ -237,48 +197,6 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("оценка не завершена", digest["technical_report"])
             self.assertNotIn("ts2.example", digest["technical_report"])
 
-    def test_llm_settings_and_migration(self):
-        stage = UPGRADE["stage_llm"]
-        resolve = UPGRADE["runtime_settings"]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            path = root/"credentials.json"
-            legacy = dict.fromkeys(INSTALL["CREDENTIALS"], "test-secret")
-            legacy.update(model="legacy",indexer_url="https://indexer",mcp_url="http://mcp",
-                          mcp_auth_url="http://auth",telegram_chat=-123)
-            path.write_text(json.dumps(legacy))
-            conf = root/"config.json"
-            for name in ("soc.py","analyst.py"):
-                (root/name).write_bytes((INSTALL["TREE"]/"opt/wazuh-ai"/name).read_bytes())
-            with patch.dict(stage.__globals__,CONF=root,APP=root):
-                conf.write_text('{"openai_key_file":"credentials.json","max_output_tokens":8000}')
-                updates = stage({})
-                self.assertEqual(set(updates), {conf})
-                settings = json.loads(updates[conf])
-                self.assertEqual(settings["credentials_file"], "credentials.json")
-                self.assertEqual(settings["telegram_chat"], -123)
-                self.assertNotIn("openai_key_file",settings)
-                self.assertNotIn("test-secret",updates[conf])
-                conf.write_text(updates[conf])
-                self.assertFalse(stage({}))
-                self.assertEqual(resolve(settings,root),legacy)
-                alt = root/"second.json"
-                alt.write_text('{"openai_api_key":"second-key"}')
-                conf.write_text(json.dumps(dict(openai_key_file="second.json")))
-                split = json.loads(stage({})[conf])
-                self.assertNotIn("credentials_file",split)
-                self.assertEqual(resolve(split,root),dict(legacy,openai_api_key="second-key"))
-                settings.update(credentials_file=str(alt),openai_key_file="missing",model="new")
-                with self.assertRaises(ValueError):
-                    resolve(settings,root)
-                new = dict.fromkeys(INSTALL["CREDENTIALS"], "another-secret")
-                alt.write_text(json.dumps(new))
-                path.unlink()
-                self.assertEqual(resolve(settings,root),dict(legacy,**dict(new,model="new")))
-                settings["reasoning_effort"] = "invalid"
-                with self.assertRaises(ValueError):
-                    resolve(settings,root)
-
     def test_mcp_response_sizes_redaction_and_limits(self):
         from unittest.mock import MagicMock
         folder = INSTALL["TREE"] / "opt/wazuh-ai"
@@ -315,7 +233,7 @@ class ReleaseTests(unittest.TestCase):
         from types import SimpleNamespace
         module_path = INSTALL["TREE"] / "opt/wazuh-ai/auth_correlation.py"
         with patch.dict(sys.modules, {"known_activity": SimpleNamespace(
-            documents=None, field=UPGRADE["field"], instant=UPGRADE["instant"]
+            documents=None, field=POLICIES["field"], instant=POLICIES["instant"]
         )}):
             module = runpy.run_path(str(module_path))
         base = datetime(2026, 12, 9, 8, tzinfo=timezone.utc)
@@ -374,7 +292,7 @@ class ReleaseTests(unittest.TestCase):
     def test_structured_evidence_budget(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, Mock
-        store = UPGRADE["StructuredEvidence"]()
+        store = POLICIES["StructuredEvidence"]()
         cfg = {"max_total_tool_chars":48000,"max_output_tokens":4000,"preparation_model":"gpt-6-luna"}
         usage = {"tool_errors":0}
         prep = AsyncMock(return_value=SimpleNamespace(status="completed",output_text='["events:2"]',usage=None))
@@ -442,7 +360,7 @@ class ReleaseTests(unittest.TestCase):
             return await awaitable
 
         def pack(tool, reply, retry=None, event_policy=None):
-            store = UPGRADE["StructuredEvidence"](event_policy)
+            store = POLICIES["StructuredEvidence"](event_policy)
             task = store.pack(tool, reply, clean, 12000, 48000, cfg, None, usage, logger,
                               retry=retry, arguments=allowed)
             with patch.object(asyncio, "wait_for", direct_wait):
@@ -456,13 +374,13 @@ class ReleaseTests(unittest.TestCase):
         retry = AsyncMock(return_value=SimpleNamespace(model_dump=lambda **kw: reply))
         for tool, title in (("get_wazuh_alerts", "Wazuh Alerts"), ("search_security_events", "Security Events")):
             original = payload((title + ":\n" + json.dumps(document, indent=2))[:cap] + footer)
-            self.assertGreater(len(UPGRADE["evidence_json"](original)), cap)
+            self.assertGreater(len(POLICIES["evidence_json"](original)), cap)
             result, raw, cleaned, limit, coverage = pack(tool, original, retry)
             retry.assert_awaited_with(tool, arguments={**allowed, "limit": 10})
             self.assertEqual(result["events"], [small])
             self.assertEqual(result["total_matches"], 68)
             self.assertEqual(coverage["status"], "recovered_mcp")
-            self.assertEqual(raw, len(UPGRADE["evidence_json"](reply)))
+            self.assertEqual(raw, len(POLICIES["evidence_json"](reply)))
             self.assertIsNotNone(cleaned)
             self.assertEqual(limit, "none")
             result, _, _, _, coverage = pack(tool, original)
@@ -489,7 +407,7 @@ class ReleaseTests(unittest.TestCase):
         path = INSTALL["TREE"] / "etc/wazuh-ai/known-activity/zabbix-dashboard-refresh.json"
         profile = dict(json.loads(path.read_bytes()), action="skip_ai")
         soc = SimpleNamespace(CFG={"special_rule_ids":["40112"]}, LOG=Mock(), index_client=Mock())
-        policy_cls = UPGRADE["McpEventPolicy"]
+        policy_cls = POLICIES["McpEventPolicy"]
         with patch.dict(policy_cls.__init__.__globals__, profiles=lambda: {profile["id"]:profile}):
             policy = policy_cls(soc)
 
@@ -505,7 +423,7 @@ class ReleaseTests(unittest.TestCase):
             alert("07:58:19.496","/zabbix/zabbix.php?action=notifications.get")
         ]
         for tool, label in (("get_wazuh_alerts","Wazuh Alerts"),("search_security_events","Security Events")):
-            store = UPGRADE["StructuredEvidence"](policy)
+            store = POLICIES["StructuredEvidence"](policy)
             payload = {"content":[{"type":"text","text":label+":\n"+json.dumps({
                 "data":{"affected_items":rows,"total_affected_items":261}})}]}
             task = store.pack(tool,payload,lambda data,**kw:data,12000,48000,{},None,{"tool_errors":0},Mock())
@@ -527,7 +445,7 @@ class ReleaseTests(unittest.TestCase):
         policy.profiles = [limited]
         snapshot = dict(a=dict(rows[1],id="a"),b=dict(rows[2],id="b"))
         soc.index_client.side_effect = lambda: contextlib.nullcontext(Mock())
-        with patch.dict(UPGRADE["Window"].rate.__globals__, documents=lambda *a,**kw:snapshot):
+        with patch.dict(POLICIES["Window"].rate.__globals__, documents=lambda *a,**kw:snapshot):
             soc.time_filter = lambda *a: {}
             soc.ALERT_INDEX = "alerts"
             self.assertEqual(policy.filter(list(snapshot.values())),list(snapshot.values()))
@@ -538,8 +456,8 @@ class ReleaseTests(unittest.TestCase):
     def test_cryptopto_exact_windows_pairs(self):
         from types import SimpleNamespace
         profile_path = INSTALL["TREE"] / "etc/wazuh-ai/known-activity/cryptopto.json"
-        profile = UPGRADE["validate"](json.loads(profile_path.read_bytes()))
-        self.assertEqual(profile, UPGRADE["CRYPTOPTO"])
+        profile = POLICIES["validate"](json.loads(profile_path.read_bytes()))
+        self.assertEqual(profile, POLICIES["CRYPTOPTO"])
         self.assertEqual(profile["action"], "context_only")
         self.assertNotIn("agent_names", profile["match"])
 
@@ -552,7 +470,7 @@ class ReleaseTests(unittest.TestCase):
             return {"timestamp":"2026-12-07T10:00:00Z", "agent":{"id":aid},
                     "rule":{"id":rule,"level":level}, "data":{"win":data}}
 
-        matches = UPGRADE["matches"]
+        matches = POLICIES["matches"]
         good = [
             event("Failure _CryptAcquireContextA 0x80090017"),
             event("Failure cryptgetprovparam 0X80090022", aid="237"),
@@ -576,10 +494,10 @@ class ReleaseTests(unittest.TestCase):
         for bad in ([], [{"operation":"CryptGetProvParam"}],
                     [{"operation":"CryptGetProvParam","code":"80090022"}]):
             with self.assertRaises(ValueError):
-                UPGRADE["validate"](dict(profile, match=dict(profile["match"], windows_error_signatures=bad)))
+                POLICIES["validate"](dict(profile, match=dict(profile["match"], windows_error_signatures=bad)))
 
-        window_type = UPGRADE["Window"]
-        instant = UPGRADE["instant"]
+        window_type = POLICIES["Window"]
+        instant = POLICIES["instant"]
         soc = SimpleNamespace(CFG={"special_rule_ids":[]}, ALERT_INDEX="alerts", time_filter=lambda *a:{})
         window = window_type(soc,None,instant("2026-12-07T09:59:00Z"),instant("2026-12-07T10:01:00Z"),
                              {"cryptopto":profile},{})
@@ -850,8 +768,8 @@ class ReleaseTests(unittest.TestCase):
         active = runpy.run_path(str(app / "active_response.py"))
         with patch.dict(sys.modules, {"active_response": SimpleNamespace(**active),
                                       "known_activity": SimpleNamespace(
-                                          field=UPGRADE["field"], profiles=lambda: {},
-                                          matches=UPGRADE["matches"])}):
+                                          field=POLICIES["field"], profiles=lambda: {},
+                                          matches=POLICIES["matches"])}):
             runtime = runpy.run_path(str(app / "respond_event.py"))
             respond = runtime["respond"]
             config = {"enabled": True, "trusted_sources": {"008": ["31168"]}}
@@ -1336,31 +1254,44 @@ class ReleaseTests(unittest.TestCase):
             event("036-sw-05029","10.36.200.25","100006",42),
             event("052-gw-01128","10.52.211.1","100006",50),
         ]
-        window_class = UPGRADE["Window"]
+        window_class = POLICIES["Window"]
         env = window_class.evaluate.__globals__
         soc = SimpleNamespace(CFG={"special_rule_ids":[]}, ALERT_INDEX="alerts", time_filter=lambda *a:{})
-        window = window_class(soc,None,UPGRADE["instant"]("2026-12-07T08:26:00Z"),
-                             UPGRADE["instant"]("2026-12-07T08:27:00Z"),{}, {})
+        window = window_class(soc,None,POLICIES["instant"]("2026-12-07T08:26:00Z"),
+                             POLICIES["instant"]("2026-12-07T08:27:00Z"),{}, {})
         with patch.dict(env, documents=lambda *a,**kw:dict(enumerate(events))):
             group = window.evaluate({"agent_id":"000","rule_id":"100006","count":4})
         self.assertEqual(group["count"],4)
         counts = {row["hostname"]:row["count"] for row in group["syslog_breakdown"]["sources"]}
         self.assertEqual(counts, {"071-sw-05148":2, "036-sw-05029":1, "052-gw-01128":1})
-        card = UPGRADE["alert_card"](events[0],"test")
+        card = POLICIES["alert_card"](events[0],"test")
         self.assertEqual(card["syslog_source"],{"hostname":"071-sw-05148","sender_ip":"10.71.90.20"})
         self.assertEqual(card["data.srcip"],"172.29.254.1")
-        self.assertIsNone(UPGRADE["syslog_origin"](dict(events[0], location="/var/log/messages")))
-        self.assertIsNone(UPGRADE["syslog_origin"](dict(events[0], agent={"id":"237"})))
-        self.assertIsNone(UPGRADE["syslog_origin"](events[0] | {"predecoder": {}})["hostname"])
+        self.assertIsNone(POLICIES["syslog_origin"](dict(events[0], location="/var/log/messages")))
+        self.assertIsNone(POLICIES["syslog_origin"](dict(events[0], agent={"id":"237"})))
+        self.assertIsNone(POLICIES["syslog_origin"](events[0] | {"predecoder": {}})["hostname"])
+
+    def test_clean_install_packages_current_version_and_feeds(self):
+        app, conf, units = (INSTALL[name] for name in ("APP", "CONF", "UNITS"))
+        files = INSTALL["payload"]()
+        version = ((REPO / "VERSION").read_text(encoding="ascii").strip() + "\n").encode("ascii")
+        self.assertEqual(files[app / "VERSION"], version)
+        self.assertNotIn("version", json.loads(files[conf / "config.json"]))
+        self.assertIn(b'cat /opt/wazuh-ai/VERSION', files[INSTALL["CLI"]])
+        self.assertIn(app / "vulnerability_feeds.py", files)
+        self.assertIn(conf / "feed-ca/bdu.pem", files)
+        self.assertIn(units / "wazuh-ai-vulnerability-feeds.timer", files)
+        self.assertNotIn(b"windows-install", files[app / "known_activity.py"])
+        self.assertFalse((REPO / "wazuh-ai-soc-upgrade.py").exists())
 
     def test_install_settings(self):
         files = INSTALL["payload"]()
         cfgpath = INSTALL["CONF"]/"config.json"
         creds = dict.fromkeys(INSTALL["CREDENTIALS"],"test-secret")
-        creds.update(telegram_chat=-123, mcp_url="http://custom")
+        creds.update(telegram_chat=-123, mcp_url="http://ignored")
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp)/"settings.json"
-            config.write_text('{"telegram_chat":-321}')
+            config.write_text('{"telegram_chat":-321,"mcp_url":"http://custom"}')
             with patch.dict(INSTALL["configure"].__globals__, DATA=Path("/mnt/data/wazuh-ai").as_posix()):
                 result = INSTALL["configure"](files,creds,config)
         self.assertEqual(set(json.loads(result)),set(INSTALL["CREDENTIALS"]))
@@ -1370,7 +1301,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_windows_cards_and_daily_bounds(self):
         from types import SimpleNamespace
-        card = UPGRADE["windows_card"]
+        card = POLICIES["windows_card"]
         event = {"rule":{"id":"60104"}, "agent":{"id":"143"}, "data":{"win":{
             "system":{"channel":"Security","eventID":"6273","computer":"nps.example"},
             "eventdata":{"reasonCode":"16","clientName":"router","networkPolicyName":"staff",
@@ -1391,11 +1322,11 @@ class ReleaseTests(unittest.TestCase):
         soc = SimpleNamespace(POLICY={"excluded_agent_ids":["000"],"excluded_rule_ids":[],
                               "excluded_agent_rule_pairs":[]}, ALERT_INDEX="alerts",search=search,
                               time_filter=lambda a,b:{"range":{}})
-        daily = UPGRADE["daily_windows"]
+        daily = POLICIES["daily_windows"]
         with patch.dict(daily.__globals__, profiles=lambda:{"test":{"action":"skip_ai","match":{"rule_ids":["31533"]}}}):
             result = daily(soc,None,None,None)
-        self.assertIn("95",UPGRADE["windows_report"]({"windows_events":result}))
-        briefs = UPGRADE["windows_briefings"]
+        self.assertIn("95",POLICIES["windows_report"]({"windows_events":result}))
+        briefs = POLICIES["windows_briefings"]
         with tempfile.TemporaryDirectory() as tmp, patch.dict(briefs.__globals__, CONF=Path(tmp)):
             path = Path(tmp)/"prompts"
             path.mkdir()
@@ -1413,16 +1344,8 @@ class ReleaseTests(unittest.TestCase):
             group = card(event)
             self.assertEqual(group["SID участника"], "S-1-123")
             self.assertNotIn("Участник",group)
-            self.assertIn(group["Событие"], UPGRADE["windows_report"](
+            self.assertIn(group["Событие"], POLICIES["windows_report"](
                 {"candidates":[{"sample":{"windows_event":group}}]}))
-
-    def test_validation_runs_with_patrol_identity(self):
-        prefix = ["runuser", "-u", "wazuh-ai", "-g", "wazuh-ai", "-G", "wazuh-mcp-runtime",
-                  "--", "/opt/wazuh-mcp/venv/bin/python", "-B"]
-        for args in (("-c", "pass"), ("/opt/wazuh-ai/known_activity.py", "policies", "validate")):
-            with patch.object(subprocess, "run") as run:
-                UPGRADE["patrol_python"](*args)
-                run.assert_called_once_with([*prefix, *args], check=True)
 
     def test_clean_install_layout_and_rollback(self):
         files = INSTALL["payload"]()
@@ -1448,59 +1371,12 @@ class ReleaseTests(unittest.TestCase):
                 deploy(planned, b'{}', uid, gid, undo)
                 self.assertEqual({p:p.read_bytes() for p in planned}, planned)
                 self.assertTrue((paths["DATA"] / "state/soc.lock").exists())
-                self.assertEqual(set(UPGRADE["profiles"](paths["CONF"] / "known-activity")),
+                self.assertEqual(set(POLICIES["profiles"](paths["CONF"] / "known-activity")),
                                  {"sogo-activesync", "zabbix-dashboard-refresh", "zabbix-jsrpc", "cryptopto"})
                 self.assertTrue(paths["BIN"].exists())
             self.assertFalse(any(p.exists() for p in planned))
             self.assertFalse(paths["DATA"].exists())
             self.assertFalse(paths["BIN"].exists())
-
-    @unittest.skipUnless(SNAPSHOT, "supply the source archive via WAZUH_SOC_SOURCE_132")
-    def test_upgrade_from_server_snapshot(self):
-        stage = UPGRADE["stage"]
-        files = INSTALL["payload"]()
-        with tempfile.TemporaryDirectory() as tmp, tarfile.open(SNAPSHOT) as archive:
-            root = Path(tmp)
-            for path in files:
-                name = path.relative_to("/").as_posix()
-                if name in archive.getnames():
-                    dest = root / name
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(archive.extractfile(name).read())
-            conf = root / "etc/wazuh-ai"
-            app = root / "opt/wazuh-ai"
-            cli = root / "opt/wazuh-scripts/wazuh-ai-soc"
-            cfg = json.loads(files[INSTALL["CONF"] / "config.json"])
-            cfg.update(version="1.3.2", patrol_interval_minutes=19, telegram_enabled=False)
-            cfg.pop("final_max_output_tokens")
-            (conf / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-            before = {p:p.read_bytes() for p in root.rglob("*") if p.is_file()}
-            paths = dict(CONF=conf, APP=app, CLI=cli, RUNTIME=app / "known_activity.py",
-                         PROFILES=conf / "known-activity")
-            real_run = subprocess.run
-            def check_shell(args, **kw):
-                self.assertEqual(args, ["bash", "-n"])
-                return real_run([os.environ.get("BASH_FOR_TESTS", "bash"), "-n"], **kw)
-            with patch.dict(stage.__globals__, paths), patch.object(subprocess, "run", check_shell):
-                changes = stage()
-            self.assertEqual(before, {p:p.read_bytes() for p in root.rglob("*") if p.is_file()})
-            for path, data in changes.items():
-                if path == conf / "config.json":
-                    self.assertEqual(json.loads(data), dict(cfg, version="1.4.0", final_max_output_tokens=16000))
-                else:
-                    if path == conf / "prompts/system.txt":
-                        import re
-                        data = re.sub(r'mail\.[a-z0-9.-]+ \(', 'mail.example.invalid (', data)
-                    self.assertEqual(data.encode(), files[Path("/") / path.relative_to(root)])
-            for p, data in before.items():
-                if p not in changes:
-                    # The stock prompt uses a reserved example domain in a fresh install.
-                    if p == conf / "prompts/system.txt":
-                        import re
-                        data = re.sub(rb'mail\.[a-z0-9.-]+ \(', b'mail.example.invalid (', data)
-                    self.assertEqual(data, files[Path("/") / p.relative_to(root)])
-            self.assertIn("preview-format|test-format)", changes[cli])
-            self.assertIn(app / "rich_reporting.py", changes)
 
     def test_card_indicators_rich_and_html(self):
         from unittest.mock import Mock
