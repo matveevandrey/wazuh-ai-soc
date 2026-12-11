@@ -30,14 +30,15 @@ class ReleaseTests(unittest.TestCase):
                  "active_response": {"status": "report_confidence"}}
         card = {"technical_report": "Доказательства."}
         module["add_patrol_observations"](card, usage, [{"agent_id": "033", "rule_id": "31151"}])
-        self.assertIn("Найдено: 355 · получено MCP: 20 · передано AI: 15", card["investigation_coverage"])
+        self.assertEqual(card["investigation_coverage"], "15 из 355.")
+        self.assertIn("| 355 | 20 → 15 |", card["technical_report"])
         self.assertIn("max_tool_result_chars", card["technical_report"])
         self.assertNotIn("4951", card["technical_report"])
         self.assertNotIn("034", card["technical_report"])
         self.assertIn("уверенности общего отчёта", card["response_observation"])
         report = {"technical_report": "Доказательства."}
         module["add_patrol_observations"](report, usage)
-        self.assertIn("событий: 2", report["investigation_coverage"])
+        self.assertIn("По 2 запросам", report["investigation_coverage"])
         self.assertIn("| Алерты (ID 034, Rule 31151) | — |", report["technical_report"])
         self.assertIn("max_tool_calls", report["technical_report"])
         published = {"status": "evaluated", "decisions": [{**row, "status": "published"}]}
@@ -48,9 +49,22 @@ class ReleaseTests(unittest.TestCase):
             rich = runpy.run_path(str(runtime / "rich_reporting.py"))
         rendered = rich["render_markdown"]("patrol", {**card, "structured": True, "summary": "Вывод."})
         visible, details = rendered.split("<details>", 1)
-        self.assertIn("Найдено: 355", visible)
+        self.assertIn("**Выборка для AI:** 15 из 355.", visible)
+        self.assertNotIn("20 → 15", visible)
         self.assertIn("Этап пропущен по уверенности", visible)
         self.assertIn("max_tool_result_chars", details)
+        for found, sent, expected in (
+            (1, 1, "1 из 1."),
+            (100, 0, "0 из 100."),
+            (0, 0, "Совпадений нет."),
+            (None, 5, "5 · общий объём не установлен."),
+            (None, 0, "Выборка недоступна."),
+        ):
+            updated = {"technical_report": ""}
+            module["add_patrol_observations"](updated, {
+                "mcp_coverage": [{**row, "total_matches": found, "sent": {"events": sent}}],
+            })
+            self.assertEqual(updated["investigation_coverage"], expected)
 
     def test_investigation_upgrade_preserves_config_and_applies_runtime_patches(self):
         stage = UPGRADE["stage_investigation_coverage"]
@@ -66,7 +80,7 @@ class ReleaseTests(unittest.TestCase):
             prompt.write_text("Локальный промпт\n", encoding="utf-8")
             for name, changes in UPGRADE["INVESTIGATION_PATCHES"].items():
                 baseline = (runtime / name).read_text(encoding="utf-8")
-                for old, new in reversed(changes):
+                for old, new, *_ in reversed(changes):
                     self.assertEqual(baseline.count(new), 1)
                     baseline = baseline.replace(new, old, 1)
                 (app / name).write_text(baseline, encoding="utf-8")
@@ -80,6 +94,15 @@ class ReleaseTests(unittest.TestCase):
                     path.write_text(content, encoding="utf-8")
                 cfg.write_text('{"max_tool_calls":9,"max_mcp_page_size":75}', encoding="utf-8")
                 self.assertEqual(stage({}), {})
+                for name, changes in UPGRADE["INVESTIGATION_PATCHES"].items():
+                    path = app / name
+                    prior = path.read_text(encoding="utf-8")
+                    for _, new, *previous in changes:
+                        if previous:
+                            prior = prior.replace(new, previous[0], 1)
+                    path.write_text(prior, encoding="utf-8")
+                for path, content in stage({}).items():
+                    self.assertEqual(content, (runtime / path.name).read_text(encoding="utf-8"))
 
     def test_patrol_notification_threshold_keeps_protected_reports(self):
         module = runpy.run_path(str(INSTALL["TREE"]/"opt/wazuh-ai/patrol_notifications.py"))

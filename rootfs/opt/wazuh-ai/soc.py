@@ -675,7 +675,7 @@ def save_report(mode, analysis, context, usage):
         + "Приоритет: " + analysis["priority"] + "\n"
         + "Уверенность AI: " + analysis["confidence"] + "\n"
         + "Статус компрометации: " + analysis["compromise_status"] + "\n\n"
-        + (("Охват исходных событий: " + analysis["investigation_coverage"] + "\n\n"
+        + (("Выборка для AI: " + analysis["investigation_coverage"] + "\n\n"
             "Активная реакция: " + analysis["response_observation"] + "\n\n") if mode == "patrol" else "")
         + "## Краткое заключение\n\n"
         + analysis["summary"] + "\n\n"

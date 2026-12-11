@@ -359,7 +359,7 @@ def _vulnerability_summary(summary, technical):
 
 def patrol_observation_text(analysis):
     lines = []
-    for field, label in (('investigation_coverage', 'Охват исходных событий'),
+    for field, label in (('investigation_coverage', 'Выборка для AI'),
                          ('response_observation', 'Активная реакция')):
         value = clean_markdown(analysis.get(field))
         if value:

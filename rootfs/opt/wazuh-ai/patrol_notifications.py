@@ -56,13 +56,19 @@ def add_patrol_observations(analysis, usage, candidates=None):
     queries = [row for row in usage.get("mcp_coverage", [])
                if row.get("tool") in EVENT_QUERIES and (scopes is None or alert_scope(row) in scopes)]
     if len(queries) == 1:
-        found, received, sent = query_counts(queries[0])
-        coverage = f"Найдено: {found} · получено MCP: {received} · передано AI: {sent}."
+        found, _, sent = query_counts(queries[0])
+        if found == sent == "0":
+            coverage = "Совпадений нет."
+        elif found != "—" and sent != "—" and int(sent) <= int(found):
+            coverage = f"{sent} из {found}."
+        elif sent not in {"0", "—"}:
+            coverage = f"{sent} · общий объём не установлен."
+        else:
+            coverage = "Выборка недоступна."
     elif queries:
-        coverage = f"Запросов исходных событий: {len(queries)}. Охват по запросам в подробностях."
+        coverage = f"По {len(queries)} запросам · см. «Показать ещё»."
     else:
-        coverage = ("Отдельная выборка по этому случаю не подтверждена." if scopes is not None
-                    else "Выборка исходных событий недоступна.")
+        coverage = "Отдельной выборки нет." if scopes is not None else "Выборка недоступна."
     analysis["investigation_coverage"] = coverage
     analysis["response_observation"] = response_observation(usage.get("active_response", {}), scopes)
     details = []
