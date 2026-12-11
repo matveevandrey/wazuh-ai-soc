@@ -635,9 +635,10 @@ def save_report(mode, analysis, context, usage):
             agents[agent] = clean_report(str(name)) if name else agents.get(agent)
         if len(agents) > 1:
             analysis["patrol_agents"] = agents
-    from patrol_notifications import DEFERRED, append_patrol_digest, delivery_threshold, prepare_cases
+    from patrol_notifications import DEFERRED, add_patrol_observations, append_patrol_digest, delivery_threshold, prepare_cases
     raw_cases = analysis.pop("patrol_cases", None)
     if mode == "patrol":
+        add_patrol_observations(analysis, usage)
         cases = prepare_cases(CFG, analysis, raw_cases, context, usage, clean_report)
         if cases:
             analysis["telegram_cases"] = cases
@@ -674,6 +675,8 @@ def save_report(mode, analysis, context, usage):
         + "Приоритет: " + analysis["priority"] + "\n"
         + "Уверенность AI: " + analysis["confidence"] + "\n"
         + "Статус компрометации: " + analysis["compromise_status"] + "\n\n"
+        + (("Охват исходных событий: " + analysis["investigation_coverage"] + "\n\n"
+            "Активная реакция: " + analysis["response_observation"] + "\n\n") if mode == "patrol" else "")
         + "## Краткое заключение\n\n"
         + analysis["summary"] + "\n\n"
         + "## Полный технический отчёт\n\n"

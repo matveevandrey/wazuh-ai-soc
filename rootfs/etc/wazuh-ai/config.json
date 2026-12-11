@@ -24,6 +24,7 @@
   "max_tool_result_chars": 12000,
   "max_total_tool_chars": 48000,
   "max_tool_calls": 6,
+  "max_mcp_page_size": 50,
   "max_ai_rounds": 5,
   "max_output_tokens": 4000,
   "final_max_output_tokens": 16000,

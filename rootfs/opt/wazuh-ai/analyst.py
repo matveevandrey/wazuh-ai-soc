@@ -451,6 +451,9 @@ async def analyze(
                         )
 
                         raw_chars = cleaned_chars = None
+                        arguments = {}
+                        request_capped = False
+                        coverage = None
                         tool_start = time.monotonic()
                         per_call = cfg["max_tool_result_chars"]
                         alert_detail = call.name == ALERT_DETAIL and "get_wazuh_alerts" in allowed
@@ -489,6 +492,9 @@ async def analyze(
                                         "Invalid arguments"
                                     )
 
+                                page_limit = cfg.get("max_mcp_page_size", 50)
+                                if type(page_limit) is not int or page_limit < 1:
+                                    raise ValueError("Invalid max_mcp_page_size")
                                 for key in ("limit", "size"):
 
                                     if isinstance(
@@ -496,13 +502,8 @@ async def analyze(
                                         int
                                     ):
 
-                                        arguments[key] = max(
-                                            1,
-                                            min(
-                                                arguments[key],
-                                                50
-                                            )
-                                        )
+                                        request_capped |= arguments[key] > page_limit
+                                        arguments[key] = max(1, min(arguments[key], page_limit))
 
                                 needs_source_fields = arguments.get("agent_id") in (None, "000")
                                 needs_policy_fields = event_policy is not None and event_policy.active
@@ -525,8 +526,6 @@ async def analyze(
                                             backend_name, payload, clean, per_call, remaining, cfg, client, usage, LOG,
                                             retry=session.call_tool, arguments=arguments,
                                         )
-                                        LOG.info("MCP coverage tool=%s %s", backend_name, json.dumps(coverage))
-                                        usage.setdefault("mcp_coverage", []).append(dict(tool=backend_name, **coverage))
                                     else:
                                         result, raw_chars, cleaned_chars, limit = prepare_tool_result(
                                             payload, per_call, remaining
@@ -537,6 +536,19 @@ async def analyze(
                                     "MCP error: " + type(exc).__name__, per_call, remaining
                                 )
 
+                        if backend_name in STRUCTURED_TOOLS:
+                            entry = dict(coverage or {}, tool=backend_name, limit=limit)
+                            if not isinstance(entry.get("sent"), dict) or not result:
+                                entry["sent"] = 0
+                            if request_capped:
+                                entry["page_cap"] = page_limit
+                            if isinstance(arguments, dict):
+                                for key in ("agent_id", "rule_id"):
+                                    value = str(arguments.get(key, ""))
+                                    if re.fullmatch(r"[0-9]{1,12}", value):
+                                        entry[key] = value
+                            LOG.info("MCP coverage tool=%s %s", backend_name, json.dumps(entry))
+                            usage.setdefault("mcp_coverage", []).append(entry)
                         usage["tool_result_chars"] += len(result)
                         LOG.info(
                             "MCP tool=%s duration=%.2fs chars=%d raw_chars=%s "
@@ -558,7 +570,13 @@ async def analyze(
                         or usage["tool_result_chars"]
                         >= cfg["max_total_tool_chars"]
                     ):
+                        usage["mcp_stop_reason"] = (
+                            "max_tool_calls" if usage["tool_calls"] >= cfg["max_tool_calls"]
+                            else "max_total_tool_chars"
+                        )
                         break
+                else:
+                    usage["mcp_stop_reason"] = "max_ai_rounds"
 
                 response = (
                     await client.responses.create(

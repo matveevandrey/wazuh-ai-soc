@@ -324,6 +324,8 @@ def period_summary(context, analysis, usage, path):
 def review(soc, mode, context, analysis, usage):
     config_path = soc.CONF / "active-response.json"
     if mode not in {"patrol", "daily", "weekly"} or not config_path.exists():
+        if mode == "patrol":
+            usage["active_response"] = {"status": "not_configured"}
         return
     try:
         cfg, timeouts, networks = load_config(config_path)
@@ -331,22 +333,32 @@ def review(soc, mode, context, analysis, usage):
             if cfg["enabled"] or STATE.exists():
                 period_summary(context, analysis, usage, STATE)
             return
-        if not cfg["enabled"] or not analysis.get("structured"):
+        if not cfg["enabled"]:
+            usage["active_response"] = {"status": "disabled"}
             return
-        if analysis["priority"] not in {"medium", "high", "critical"} or analysis["confidence"] != "high":
+        if not analysis.get("structured"):
+            usage["active_response"] = {"status": "unstructured"}
+            return
+        if analysis["priority"] not in {"medium", "high", "critical"}:
+            usage["active_response"] = {"status": "report_priority"}
+            return
+        if analysis["confidence"] != "high":
+            usage["active_response"] = {"status": "report_confidence"}
             return
         if not STATE.parent.is_dir():
             raise OSError("Blocklist directory is unavailable")
         now = datetime.now(timezone.utc)
         groups = collect(soc, context, cfg, networks, now)
         if not groups:
+            usage["active_response"] = {"status": "no_eligible_evidence"}
             return
         import asyncio
         prompt = (soc.CONF / "prompts/active-response.txt").read_text(encoding="utf-8")
         proposals, exposed = asyncio.run(request_decisions(soc, prompt, groups, timeouts))
         results, added = commit_proposals(proposals, exposed, timeouts, cfg, soc.clean_report)
         at_capacity = sum(row["status"] == "fetch_limit" for row in results)
-        usage["active_response"] = {"published": added, "fetch_limit": at_capacity, "decisions": results}
+        usage["active_response"] = {"status": "evaluated", "published": added, "fetch_limit": at_capacity,
+                                    "decisions": results}
         soc.LOG.info("Active response: eligible_ips=%d published=%d fetch_limit=%d",
                      len(groups), added, at_capacity)
         lines = []
@@ -360,12 +372,12 @@ def review(soc, mode, context, analysis, usage):
             lines.append(f"- {row['ip']} · {status}. Wazuh {row['agent_name']} "
                          f"(ID {row['agent_id']}), правило {row['rule_id']}, алерт {row['alert_id']}. {row['reason']}")
         details = "\n".join(lines) if lines else "Подходящих предложений для публикации не было."
-        attach_section(analysis, details, added)
+        attach_section(analysis, details, 0)
         if added:
             from fast_response import announce
 
             announce(soc, results, mode="patrol")
     except Exception as error:
         soc.LOG.warning("Active response unavailable (%s)", type(error).__name__)
-        usage["active_response"] = {"status": "error"}
+        usage.setdefault("active_response", {"status": "error"})
         attach_section(analysis, "Данные об активной реакции недоступны из-за ошибки.", 0)

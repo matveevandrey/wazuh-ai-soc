@@ -19,6 +19,68 @@ SNAPSHOT = os.environ.get("WAZUH_SOC_SOURCE_132")
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_patrol_shows_actual_coverage_and_scopes_it_to_the_case(self):
+        module = runpy.run_path(str(INSTALL["TREE"] / "opt/wazuh-ai/patrol_notifications.py"))
+        row = {"tool": "get_wazuh_alerts", "agent_id": "033", "rule_id": "31151",
+               "total_matches": 355, "received": {"events": 20}, "sent": {"events": 15},
+               "limit": "max_tool_result_chars"}
+        usage = {"mcp_coverage": [row, {"tool": "get_alerts_aggregated", "total_matches": 4951},
+                                  {**row, "agent_id": "034", "total_matches": None}],
+                 "mcp_stop_reason": "max_tool_calls",
+                 "active_response": {"status": "report_confidence"}}
+        card = {"technical_report": "Доказательства."}
+        module["add_patrol_observations"](card, usage, [{"agent_id": "033", "rule_id": "31151"}])
+        self.assertIn("Найдено: 355 · получено MCP: 20 · передано AI: 15", card["investigation_coverage"])
+        self.assertIn("max_tool_result_chars", card["technical_report"])
+        self.assertNotIn("4951", card["technical_report"])
+        self.assertNotIn("034", card["technical_report"])
+        self.assertIn("уверенности общего отчёта", card["response_observation"])
+        report = {"technical_report": "Доказательства."}
+        module["add_patrol_observations"](report, usage)
+        self.assertIn("событий: 2", report["investigation_coverage"])
+        self.assertIn("| Алерты (ID 034, Rule 31151) | — |", report["technical_report"])
+        self.assertIn("max_tool_calls", report["technical_report"])
+        published = {"status": "evaluated", "decisions": [{**row, "status": "published"}]}
+        self.assertIn("Опубликовано в списке SOC: 1", module["response_observation"](published, None))
+        self.assertIn("Публикаций для этого случая нет", module["response_observation"](published, {("034", "31151")}))
+        runtime = INSTALL["TREE"] / "opt/wazuh-ai"
+        with patch.object(sys, "path", [str(runtime), *sys.path]):
+            rich = runpy.run_path(str(runtime / "rich_reporting.py"))
+        rendered = rich["render_markdown"]("patrol", {**card, "structured": True, "summary": "Вывод."})
+        visible, details = rendered.split("<details>", 1)
+        self.assertIn("Найдено: 355", visible)
+        self.assertIn("Этап пропущен по уверенности", visible)
+        self.assertIn("max_tool_result_chars", details)
+
+    def test_investigation_upgrade_preserves_config_and_applies_runtime_patches(self):
+        stage = UPGRADE["stage_investigation_coverage"]
+        runtime = INSTALL["TREE"] / "opt/wazuh-ai"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, conf = root / "app", root / "conf"
+            app.mkdir()
+            (conf / "prompts").mkdir(parents=True)
+            cfg = conf / "config.json"
+            cfg.write_text('{"max_tool_calls": 9}', encoding="utf-8")
+            prompt = conf / "prompts/patrol.txt"
+            prompt.write_text("Локальный промпт\n", encoding="utf-8")
+            for name, changes in UPGRADE["INVESTIGATION_PATCHES"].items():
+                baseline = (runtime / name).read_text(encoding="utf-8")
+                for old, new in reversed(changes):
+                    self.assertEqual(baseline.count(new), 1)
+                    baseline = baseline.replace(new, old, 1)
+                (app / name).write_text(baseline, encoding="utf-8")
+            with patch.dict(stage.__globals__, {"APP": app, "CONF": conf}):
+                result = stage({})
+                self.assertEqual(json.loads(result[cfg]), {"max_tool_calls": 9, "max_mcp_page_size": 50})
+                self.assertTrue(result[prompt].startswith("Локальный промпт\n\n"))
+                for name in UPGRADE["INVESTIGATION_PATCHES"]:
+                    self.assertEqual(result[app / name], (runtime / name).read_text(encoding="utf-8"))
+                for path, content in result.items():
+                    path.write_text(content, encoding="utf-8")
+                cfg.write_text('{"max_tool_calls":9,"max_mcp_page_size":75}', encoding="utf-8")
+                self.assertEqual(stage({}), {})
+
     def test_patrol_notification_threshold_keeps_protected_reports(self):
         module = runpy.run_path(str(INSTALL["TREE"]/"opt/wazuh-ai/patrol_notifications.py"))
         threshold = module["delivery_threshold"]

@@ -1649,6 +1649,7 @@ class StructuredEvidence:
         elif attempts:
             coverage.update(status="recovered_mcp", request_limit=attempts[-1]["request_limit"])
         if tool in MCP_EVENT_TOOLS:
+            coverage["total_matches"] = meta.get("total_matches")
             original = groups["events"]
             eligible = self.event_policy.filter(original) if self.event_policy else original
             coverage["skipped_by_policy"] = len(original) - len(eligible)
@@ -2940,6 +2941,9 @@ def stage_patrol_cases(files):
         for before, after in replacements:
             if path.name == "patrol.txt" and "В поле summary отдельного случая" in text:
                 continue
+            if (path.name == "soc.py" and before.startswith("def notify(")
+                    and "add_patrol_observations(analysis, usage)" in text):
+                continue
             if after not in text:
                 text = once(text, before, after)
         if text != original:
@@ -2997,6 +3001,8 @@ def stage_strict_patrol_card(files):
         original = files[path] if path in files else path.read_text(encoding="utf-8")
         text = original
         for before, after in replacements:
+            if path.name == "rich_reporting.py" and "def patrol_observation_text(" in text:
+                continue
             compatible = split_patrol_indicators(after)
             if after not in text and compatible not in text and add_rich_card_spacing(compatible) not in text:
                 text = once(text, before, after)
@@ -3298,6 +3304,97 @@ def stage_mcp_recovery(files):
     return files
 
 
+INVESTIGATION_PATCHES = {
+    'analyst.py': (
+        ('\n                        raw_chars = cleaned_chars = None\n                        tool_start = time.monotonic()\n                        per_call = cfg["max_tool_result_chars"]\n',
+         '\n                        raw_chars = cleaned_chars = None\n                        arguments = {}\n                        request_capped = False\n                        coverage = None\n                        tool_start = time.monotonic()\n                        per_call = cfg["max_tool_result_chars"]\n'),
+        ('                                    )\n\n                                for key in ("limit", "size"):\n\n',
+         '                                    )\n\n                                page_limit = cfg.get("max_mcp_page_size", 50)\n                                if type(page_limit) is not int or page_limit < 1:\n                                    raise ValueError("Invalid max_mcp_page_size")\n                                for key in ("limit", "size"):\n\n'),
+        ('                                    ):\n\n                                        arguments[key] = max(\n                                            1,\n                                            min(\n                                                arguments[key],\n                                                50\n                                            )\n                                        )\n\n                                needs_source_fields = arguments.get("agent_id") in (None, "000")\n',
+         '                                    ):\n\n                                        request_capped |= arguments[key] > page_limit\n                                        arguments[key] = max(1, min(arguments[key], page_limit))\n\n                                needs_source_fields = arguments.get("agent_id") in (None, "000")\n'),
+        ('                                            retry=session.call_tool, arguments=arguments,\n                                        )\n                                        LOG.info("MCP coverage tool=%s %s", backend_name, json.dumps(coverage))\n                                        usage.setdefault("mcp_coverage", []).append(dict(tool=backend_name, **coverage))\n                                    else:\n                                        result, raw_chars, cleaned_chars, limit = prepare_tool_result(\n',
+         '                                            retry=session.call_tool, arguments=arguments,\n                                        )\n                                    else:\n                                        result, raw_chars, cleaned_chars, limit = prepare_tool_result(\n'),
+        ('                                )\n\n                        usage["tool_result_chars"] += len(result)\n                        LOG.info(\n',
+         '                                )\n\n                        if backend_name in STRUCTURED_TOOLS:\n                            entry = dict(coverage or {}, tool=backend_name, limit=limit)\n                            if not isinstance(entry.get("sent"), dict) or not result:\n                                entry["sent"] = 0\n                            if request_capped:\n                                entry["page_cap"] = page_limit\n                            if isinstance(arguments, dict):\n                                for key in ("agent_id", "rule_id"):\n                                    value = str(arguments.get(key, ""))\n                                    if re.fullmatch(r"[0-9]{1,12}", value):\n                                        entry[key] = value\n                            LOG.info("MCP coverage tool=%s %s", backend_name, json.dumps(entry))\n                            usage.setdefault("mcp_coverage", []).append(entry)\n                        usage["tool_result_chars"] += len(result)\n                        LOG.info(\n'),
+        ('                        >= cfg["max_total_tool_chars"]\n                    ):\n                        break\n\n                response = (\n',
+         '                        >= cfg["max_total_tool_chars"]\n                    ):\n                        usage["mcp_stop_reason"] = (\n                            "max_tool_calls" if usage["tool_calls"] >= cfg["max_tool_calls"]\n                            else "max_total_tool_chars"\n                        )\n                        break\n                else:\n                    usage["mcp_stop_reason"] = "max_ai_rounds"\n\n                response = (\n'),
+    ),
+    'active_response.py': (
+        ('    config_path = soc.CONF / "active-response.json"\n    if mode not in {"patrol", "daily", "weekly"} or not config_path.exists():\n        return\n    try:\n',
+         '    config_path = soc.CONF / "active-response.json"\n    if mode not in {"patrol", "daily", "weekly"} or not config_path.exists():\n        if mode == "patrol":\n            usage["active_response"] = {"status": "not_configured"}\n        return\n    try:\n'),
+        ('                period_summary(context, analysis, usage, STATE)\n            return\n        if not cfg["enabled"] or not analysis.get("structured"):\n            return\n        if analysis["priority"] not in {"medium", "high", "critical"} or analysis["confidence"] != "high":\n            return\n        if not STATE.parent.is_dir():\n',
+         '                period_summary(context, analysis, usage, STATE)\n            return\n        if not cfg["enabled"]:\n            usage["active_response"] = {"status": "disabled"}\n            return\n        if not analysis.get("structured"):\n            usage["active_response"] = {"status": "unstructured"}\n            return\n        if analysis["priority"] not in {"medium", "high", "critical"}:\n            usage["active_response"] = {"status": "report_priority"}\n            return\n        if analysis["confidence"] != "high":\n            usage["active_response"] = {"status": "report_confidence"}\n            return\n        if not STATE.parent.is_dir():\n'),
+        ('        groups = collect(soc, context, cfg, networks, now)\n        if not groups:\n            return\n        import asyncio\n',
+         '        groups = collect(soc, context, cfg, networks, now)\n        if not groups:\n            usage["active_response"] = {"status": "no_eligible_evidence"}\n            return\n        import asyncio\n'),
+        ('        results, added = commit_proposals(proposals, exposed, timeouts, cfg, soc.clean_report)\n        at_capacity = sum(row["status"] == "fetch_limit" for row in results)\n        usage["active_response"] = {"published": added, "fetch_limit": at_capacity, "decisions": results}\n        soc.LOG.info("Active response: eligible_ips=%d published=%d fetch_limit=%d",\n                     len(groups), added, at_capacity)\n',
+         '        results, added = commit_proposals(proposals, exposed, timeouts, cfg, soc.clean_report)\n        at_capacity = sum(row["status"] == "fetch_limit" for row in results)\n        usage["active_response"] = {"status": "evaluated", "published": added, "fetch_limit": at_capacity,\n                                    "decisions": results}\n        soc.LOG.info("Active response: eligible_ips=%d published=%d fetch_limit=%d",\n                     len(groups), added, at_capacity)\n'),
+        ('                         f"(ID {row[\'agent_id\']}), правило {row[\'rule_id\']}, алерт {row[\'alert_id\']}. {row[\'reason\']}")\n        details = "\\n".join(lines) if lines else "Подходящих предложений для публикации не было."\n        attach_section(analysis, details, added)\n        if added:\n            from fast_response import announce\n',
+         '                         f"(ID {row[\'agent_id\']}), правило {row[\'rule_id\']}, алерт {row[\'alert_id\']}. {row[\'reason\']}")\n        details = "\\n".join(lines) if lines else "Подходящих предложений для публикации не было."\n        attach_section(analysis, details, 0)\n        if added:\n            from fast_response import announce\n'),
+        ('    except Exception as error:\n        soc.LOG.warning("Active response unavailable (%s)", type(error).__name__)\n        usage["active_response"] = {"status": "error"}\n        attach_section(analysis, "Данные об активной реакции недоступны из-за ошибки.", 0)\n',
+         '    except Exception as error:\n        soc.LOG.warning("Active response unavailable (%s)", type(error).__name__)\n        usage.setdefault("active_response", {"status": "error"})\n        attach_section(analysis, "Данные об активной реакции недоступны из-за ошибки.", 0)\n'),
+    ),
+    'patrol_notifications.py': (
+        ('DIGEST_REASONS = {DEFERRED, INCOMPLETE}\nPRIORITIES = {"informational": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}\n\n\n',
+         'DIGEST_REASONS = {DEFERRED, INCOMPLETE}\nPRIORITIES = {"informational": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}\nEVENT_QUERIES = {"get_wazuh_alerts", "search_security_events"}\nREACTION_STATUS = {\n    "not_configured": "Настройки реакции отсутствуют.",\n    "disabled": "Активная реакция отключена.",\n    "unstructured": "Этап пропущен: структурированная оценка отчёта недоступна.",\n    "report_priority": "Этап пропущен по приоритету общего отчёта.",\n    "report_confidence": "Этап пропущен по уверенности общего отчёта.",\n    "no_eligible_evidence": "На этапе реакции не найдено подходящих доказательств.",\n    "error": "Этап завершился ошибкой. Результат недоступен.",\n}\n\n\ndef alert_scope(row):\n    return str(row.get("agent_id", "")), str(row.get("rule_id", ""))\n\n\ndef response_observation(reaction, scopes):\n    decisions = reaction.get("decisions", [])\n    if scopes is not None:\n        decisions = [row for row in decisions if alert_scope(row) in scopes]\n    published = sum(row.get("status") == "published" for row in decisions)\n    if published:\n        return f"Опубликовано в списке SOC: {published}."\n    if any(row.get("status") == "fetch_limit" for row in decisions):\n        return "Публикация пропущена по лимиту размера RouterOS Fetch."\n    if any(row.get("status") == "already_active" for row in decisions):\n        return "Адрес уже в списке SOC. Срок сохранён."\n    if reaction.get("status") == "evaluated":\n        return "Публикаций для этого случая нет." if scopes is not None else "Этап завершён. Публикаций нет."\n    return REACTION_STATUS.get(reaction.get("status"), "Данные об этапе недоступны.")\n\n\ndef query_counts(query):\n    def display(value):\n        if isinstance(value, dict):\n            value = value.get("events")\n        return str(value) if type(value) is int and value >= 0 else "—"\n\n    return tuple(display(query.get(key)) for key in ("total_matches", "received", "sent"))\n\n\ndef add_patrol_observations(analysis, usage, candidates=None):\n    scopes = {alert_scope(row) for row in candidates} if candidates is not None else None\n    queries = [row for row in usage.get("mcp_coverage", [])\n               if row.get("tool") in EVENT_QUERIES and (scopes is None or alert_scope(row) in scopes)]\n    if len(queries) == 1:\n        found, received, sent = query_counts(queries[0])\n        coverage = f"Найдено: {found} · получено MCP: {received} · передано AI: {sent}."\n    elif queries:\n        coverage = f"Запросов исходных событий: {len(queries)}. Охват по запросам в подробностях."\n    else:\n        coverage = ("Отдельная выборка по этому случаю не подтверждена." if scopes is not None\n                    else "Выборка исходных событий недоступна.")\n    analysis["investigation_coverage"] = coverage\n    analysis["response_observation"] = response_observation(usage.get("active_response", {}), scopes)\n    details = []\n    if queries:\n        details = ["| Запрос | Найдено | MCP → AI | Ограничение |", "| --- | ---: | ---: | --- |"]\n    for query in queries:\n        agent, rule = alert_scope(query)\n        name = "Алерты" if query["tool"] == "get_wazuh_alerts" else "Поиск"\n        identifiers = [value for value in (f"ID {agent}" if agent else "", f"Rule {rule}" if rule else "") if value]\n        if identifiers:\n            name += " (" + ", ".join(identifiers) + ")"\n        found, received, sent = query_counts(query)\n        limits = [query[key] for key in ("status", "limit") if query.get(key) and query[key] != "none"]\n        if "page_cap" in query:\n            limits.append(f"предел страницы {query[\'page_cap\']}")\n        if "request_limit" in query:\n            limits.append(f"повтор с limit={query[\'request_limit\']}")\n        if query.get("skipped_by_policy"):\n            limits.append(f"исключено профилями: {query[\'skipped_by_policy\']}")\n        details.append(f"| {name} | {found} | {received} → {sent} | {\', \'.join(dict.fromkeys(limits)) or \'—\'} |")\n    stop = usage.get("mcp_stop_reason")\n    if scopes is None and stop in {"max_tool_calls", "max_total_tool_chars", "max_ai_rounds"}:\n        details.extend(["", f"Дальнейшие запросы прекращены по лимиту `{stop}`."])\n    if details:\n        analysis["technical_report"] = "## Охват исходных событий\\n\\n" + "\\n".join(details).strip() + "\\n\\n" + analysis["technical_report"]\n\n\n'),
+        ('    reaction = usage.get("active_response", {})\n    published = [row for row in reaction.get("decisions", []) if row.get("status") == "published"]\n    pair = lambda row: (str(row.get("agent_id")), str(row.get("rule_id")))\n    if (len(published) != reaction.get("published", 0)\n            or any(pair(row) not in {pair(candidate) for candidate in candidates} for row in published)):\n',
+         '    reaction = usage.get("active_response", {})\n    published = [row for row in reaction.get("decisions", []) if row.get("status") == "published"]\n    pair = alert_scope\n    if (len(published) != reaction.get("published", 0)\n            or any(pair(row) not in {pair(candidate) for candidate in candidates} for row in published)):\n'),
+        ('        hits = [record for record in published if pair(record) in {pair(row) for row in rows}]\n        if hits:\n            summary += f"\\n\\n**Активная реакция.** Публикаций в списке SOC — {len(hits)}."\n            lines = "\\n".join(f"- {record[\'ip\']} · {record[\'timeout\']}" for record in hits)\n            technical = "## Активная реакция\\n\\n" + lines + "\\n\\n" + technical\n',
+         '        hits = [record for record in published if pair(record) in {pair(row) for row in rows}]\n        if hits:\n            lines = "\\n".join(f"- {record[\'ip\']} · {record[\'timeout\']}" for record in hits)\n            technical = "## Активная реакция\\n\\n" + lines + "\\n\\n" + technical\n'),
+        ('            "digest_line": f"{node} — {title}. {conclusion}",\n        }\n        case_context = {"candidates": rows}\n        case_usage = {"active_response": {"published": len(hits)}}\n',
+         '            "digest_line": f"{node} — {title}. {conclusion}",\n        }\n        add_patrol_observations(case, usage, rows)\n        case_context = {"candidates": rows}\n        case_usage = {"active_response": {"published": len(hits)}}\n'),
+    ),
+    'soc.py': (
+        ('        if len(agents) > 1:\n            analysis["patrol_agents"] = agents\n    from patrol_notifications import DEFERRED, append_patrol_digest, delivery_threshold, prepare_cases\n    raw_cases = analysis.pop("patrol_cases", None)\n    if mode == "patrol":\n        cases = prepare_cases(CFG, analysis, raw_cases, context, usage, clean_report)\n        if cases:\n',
+         '        if len(agents) > 1:\n            analysis["patrol_agents"] = agents\n    from patrol_notifications import DEFERRED, add_patrol_observations, append_patrol_digest, delivery_threshold, prepare_cases\n    raw_cases = analysis.pop("patrol_cases", None)\n    if mode == "patrol":\n        add_patrol_observations(analysis, usage)\n        cases = prepare_cases(CFG, analysis, raw_cases, context, usage, clean_report)\n        if cases:\n'),
+        ('        + "Уверенность AI: " + analysis["confidence"] + "\\n"\n        + "Статус компрометации: " + analysis["compromise_status"] + "\\n\\n"\n        + "## Краткое заключение\\n\\n"\n        + analysis["summary"] + "\\n\\n"\n',
+         '        + "Уверенность AI: " + analysis["confidence"] + "\\n"\n        + "Статус компрометации: " + analysis["compromise_status"] + "\\n\\n"\n        + (("Охват исходных событий: " + analysis["investigation_coverage"] + "\\n\\n"\n            "Активная реакция: " + analysis["response_observation"] + "\\n\\n") if mode == "patrol" else "")\n        + "## Краткое заключение\\n\\n"\n        + analysis["summary"] + "\\n\\n"\n'),
+    ),
+    'rich_reporting.py': (
+        ('\n\ndef render_markdown(mode, analysis, cfg=None, now=None):\n    cfg=cfg or {}\n',
+         "\n\ndef patrol_observation_text(analysis):\n    lines = []\n    for field, label in (('investigation_coverage', 'Охват исходных событий'),\n                         ('response_observation', 'Активная реакция')):\n        value = clean_markdown(analysis.get(field))\n        if value:\n            lines.append(f'**{label}:** {value}\\n\\n')\n    return ''.join(lines)\n\n\ndef render_markdown(mode, analysis, cfg=None, now=None):\n    cfg=cfg or {}\n"),
+        ("                f'**Охват проверки:** {coverage}\\n\\n## Приоритеты\\n\\n')\n    if not structured:\n        return head+'> Не удалось получить корректное структурированное заключение AI. Требуется ручная проверка.'\n    summary=clean_markdown(analysis.get('summary')) or 'Краткое заключение отсутствует.'\n    technical=clean_markdown(analysis.get('technical_report'))\n",
+         "                f'**Охват проверки:** {coverage}\\n\\n## Приоритеты\\n\\n')\n    if not structured:\n        return (head + (patrol_observation_text(analysis) if mode == 'patrol' else '')\n                + '> Не удалось получить корректное структурированное заключение AI. Требуется ручная проверка.')\n    summary=clean_markdown(analysis.get('summary')) or 'Краткое заключение отсутствует.'\n    technical=clean_markdown(analysis.get('technical_report'))\n"),
+        ("                f'**Уверенность AI:** {confidence[0]} {confidence[1]}\\n\\n'\n                f'**Компрометация:** {compromise[0]} {compromise[1]}\\n\\n')\n        summary = summary or 'Краткое заключение отсутствует.'\n        max_visible = min(max_visible, 1200)\n",
+         "                f'**Уверенность AI:** {confidence[0]} {confidence[1]}\\n\\n'\n                f'**Компрометация:** {compromise[0]} {compromise[1]}\\n\\n')\n        head += patrol_observation_text(analysis)\n        summary = summary or 'Краткое заключение отсутствует.'\n        max_visible = min(max_visible, 1200)\n"),
+        ('        _, safe["summary"], safe["technical_report"] = _patrol_summary(safe["summary"], safe["technical_report"],\n                                                                       safe.get("patrol_agents"))\n    if mode == \'vulnerability\':\n        safe.setdefault("vulnerability_coverage", "Данные об охвате недоступны.")\n',
+         '        _, safe["summary"], safe["technical_report"] = _patrol_summary(safe["summary"], safe["technical_report"],\n                                                                       safe.get("patrol_agents"))\n    if mode == \'patrol\':\n        safe["summary"] = patrol_observation_text(safe) + safe["summary"]\n    if mode == \'vulnerability\':\n        safe.setdefault("vulnerability_coverage", "Данные об охвате недоступны.")\n'),
+    ),
+}
+PATROL_INVESTIGATION_PROMPT = 'ДОКАЗАТЕЛЬСТВА И РЕШЕНИЕ\nДля широкого обзора используй агрегат, для утверждений о конкретной серии запрашивай исходные события с фильтрами по агенту, правилу и окну. Различай число запросов в журнале приложения, число алертов Wazuh и число записей в выборке. Не суммируй результаты пересекающихся запросов и не приписывай всему окну свойства последних записей. Укажи источник каждого существенного счётчика.\nОцени характер и опасность наблюдаемой активности отдельно от компрометации. Сформулируй, какое действие рекомендуешь оператору и какие данные могут изменить решение. Не сообщай о публикации в списке SOC или применении на маршрутизаторе без подтверждения. Статус этапа реакции и счётчики MCP добавляет код.\n'
+
+
+def stage_investigation_coverage(files):
+    for name, changes in INVESTIGATION_PATCHES.items():
+        path = APP / name
+        current = path.read_text(encoding="utf-8") if path.exists() else None
+        original = files.get(path, current)
+        require(original is not None, "Missing " + name)
+        updated = original
+        for old, new in changes:
+            if new not in updated:
+                updated = once(updated, old, new)
+        if updated != current:
+            compile(updated, str(path), "exec")
+            files[path] = updated
+        else:
+            files.pop(path, None)
+
+    path = CONF / "config.json"
+    original = files[path] if path in files else path.read_text(encoding="utf-8")
+    config = json.loads(original)
+    if "max_mcp_page_size" not in config:
+        files[path] = encode(dict(config, max_mcp_page_size=50))
+    else:
+        limit = config["max_mcp_page_size"]
+        require(type(limit) is int and limit > 0, "Invalid max_mcp_page_size")
+
+    path = CONF / "prompts/patrol.txt"
+    original = files[path] if path in files else path.read_text(encoding="utf-8")
+    if PATROL_INVESTIGATION_PROMPT.splitlines()[0] not in original:
+        files[path] = original.rstrip() + "\n\n" + PATROL_INVESTIGATION_PROMPT
+    return files
+
+
 def stage_final_limit(files):
     analyst = APP/"analyst.py"
     original = analyst.read_text(encoding="utf-8")
@@ -3320,8 +3417,9 @@ def stage_final_limit(files):
     files = stage_syslog_origin(files)
     files = stage_patrol_notifications(stage_active_response(stage_cryptopto_profile(files)))
     files = stage_patrol_other_candidates(stage_vulnerability_priorities(stage_operational_patrol(files)))
-    return stage_auth_cleanup(stage_auth_sequences(stage_mcp_recovery(stage_fast_response(
+    files = stage_auth_cleanup(stage_auth_sequences(stage_mcp_recovery(stage_fast_response(
         stage_strict_patrol_card(stage_patrol_cases(files))))))
+    return stage_investigation_coverage(files)
 
 
 def stage_cryptopto_profile(files):
@@ -3481,7 +3579,8 @@ def stage_windows():
             "d2f4390bb14ebadfe90503a77f423a2de48f0f18c346fabe32193ce0d6af5e0a",
             "07f26684a7b02d59af8f00439c899ab93c89b503fc08dcb5604af46d82ee1c58",
             "04db1f79cab6437d9b2f017e38f43e04ff2a1b827c8a1ce8fe745ee201758093",
-            "23088d5d77ad2dde949a5e05c294cb7a4e7ba5a1efb297092ee8a3bce30d8806"},
+            "23088d5d77ad2dde949a5e05c294cb7a4e7ba5a1efb297092ee8a3bce30d8806",
+            "45bd57710717832ccbd95c446945c540e05b7b049b44be69baf10c5ac059b02f"},
             "Unrecognized installed policy runtime; local changes require review")
     if "from known_activity import live_plan, daily_windows, windows_report" in original:
         require("cards = windows_report(context)" in original and

@@ -357,6 +357,16 @@ def _vulnerability_summary(summary, technical):
     return '\n\n'.join(visible), technical
 
 
+def patrol_observation_text(analysis):
+    lines = []
+    for field, label in (('investigation_coverage', 'Охват исходных событий'),
+                         ('response_observation', 'Активная реакция')):
+        value = clean_markdown(analysis.get(field))
+        if value:
+            lines.append(f'**{label}:** {value}\n\n')
+    return ''.join(lines)
+
+
 def render_markdown(mode, analysis, cfg=None, now=None):
     cfg=cfg or {}
     max_total=max(8000,min(30000,int(cfg.get('telegram_rich_max_chars',30000))))
@@ -378,7 +388,8 @@ def render_markdown(mode, analysis, cfg=None, now=None):
                 f'**Приоритет:** {priority[0]} {priority[1]} · **Уверенность AI:** {confidence[0]} {confidence[1]}\n\n'
                 f'**Охват проверки:** {coverage}\n\n## Приоритеты\n\n')
     if not structured:
-        return head+'> Не удалось получить корректное структурированное заключение AI. Требуется ручная проверка.'
+        return (head + (patrol_observation_text(analysis) if mode == 'patrol' else '')
+                + '> Не удалось получить корректное структурированное заключение AI. Требуется ручная проверка.')
     summary=clean_markdown(analysis.get('summary')) or 'Краткое заключение отсутствует.'
     technical=clean_markdown(analysis.get('technical_report'))
     summary, actions = split_summary_actions(summary)
@@ -391,6 +402,7 @@ def render_markdown(mode, analysis, cfg=None, now=None):
                 f'**Приоритет:** {priority[0]} {priority[1]}\n\n'
                 f'**Уверенность AI:** {confidence[0]} {confidence[1]}\n\n'
                 f'**Компрометация:** {compromise[0]} {compromise[1]}\n\n')
+        head += patrol_observation_text(analysis)
         summary = summary or 'Краткое заключение отсутствует.'
         max_visible = min(max_visible, 1200)
     elif mode == 'vulnerability':
@@ -486,6 +498,8 @@ def deliver(mode, analysis, cfg, chat_id, request, log, now=None):
     if mode == 'patrol' and safe.get('structured'):
         _, safe["summary"], safe["technical_report"] = _patrol_summary(safe["summary"], safe["technical_report"],
                                                                        safe.get("patrol_agents"))
+    if mode == 'patrol':
+        safe["summary"] = patrol_observation_text(safe) + safe["summary"]
     if mode == 'vulnerability':
         safe.setdefault("vulnerability_coverage", "Данные об охвате недоступны.")
         safe["vulnerability_coverage"] = remove_links(safe["vulnerability_coverage"])

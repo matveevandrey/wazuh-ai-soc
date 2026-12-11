@@ -10,6 +10,84 @@ DEFERRED = "below_min_priority"
 INCOMPLETE = "assessment_incomplete"
 DIGEST_REASONS = {DEFERRED, INCOMPLETE}
 PRIORITIES = {"informational": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+EVENT_QUERIES = {"get_wazuh_alerts", "search_security_events"}
+REACTION_STATUS = {
+    "not_configured": "Настройки реакции отсутствуют.",
+    "disabled": "Активная реакция отключена.",
+    "unstructured": "Этап пропущен: структурированная оценка отчёта недоступна.",
+    "report_priority": "Этап пропущен по приоритету общего отчёта.",
+    "report_confidence": "Этап пропущен по уверенности общего отчёта.",
+    "no_eligible_evidence": "На этапе реакции не найдено подходящих доказательств.",
+    "error": "Этап завершился ошибкой. Результат недоступен.",
+}
+
+
+def alert_scope(row):
+    return str(row.get("agent_id", "")), str(row.get("rule_id", ""))
+
+
+def response_observation(reaction, scopes):
+    decisions = reaction.get("decisions", [])
+    if scopes is not None:
+        decisions = [row for row in decisions if alert_scope(row) in scopes]
+    published = sum(row.get("status") == "published" for row in decisions)
+    if published:
+        return f"Опубликовано в списке SOC: {published}."
+    if any(row.get("status") == "fetch_limit" for row in decisions):
+        return "Публикация пропущена по лимиту размера RouterOS Fetch."
+    if any(row.get("status") == "already_active" for row in decisions):
+        return "Адрес уже в списке SOC. Срок сохранён."
+    if reaction.get("status") == "evaluated":
+        return "Публикаций для этого случая нет." if scopes is not None else "Этап завершён. Публикаций нет."
+    return REACTION_STATUS.get(reaction.get("status"), "Данные об этапе недоступны.")
+
+
+def query_counts(query):
+    def display(value):
+        if isinstance(value, dict):
+            value = value.get("events")
+        return str(value) if type(value) is int and value >= 0 else "—"
+
+    return tuple(display(query.get(key)) for key in ("total_matches", "received", "sent"))
+
+
+def add_patrol_observations(analysis, usage, candidates=None):
+    scopes = {alert_scope(row) for row in candidates} if candidates is not None else None
+    queries = [row for row in usage.get("mcp_coverage", [])
+               if row.get("tool") in EVENT_QUERIES and (scopes is None or alert_scope(row) in scopes)]
+    if len(queries) == 1:
+        found, received, sent = query_counts(queries[0])
+        coverage = f"Найдено: {found} · получено MCP: {received} · передано AI: {sent}."
+    elif queries:
+        coverage = f"Запросов исходных событий: {len(queries)}. Охват по запросам в подробностях."
+    else:
+        coverage = ("Отдельная выборка по этому случаю не подтверждена." if scopes is not None
+                    else "Выборка исходных событий недоступна.")
+    analysis["investigation_coverage"] = coverage
+    analysis["response_observation"] = response_observation(usage.get("active_response", {}), scopes)
+    details = []
+    if queries:
+        details = ["| Запрос | Найдено | MCP → AI | Ограничение |", "| --- | ---: | ---: | --- |"]
+    for query in queries:
+        agent, rule = alert_scope(query)
+        name = "Алерты" if query["tool"] == "get_wazuh_alerts" else "Поиск"
+        identifiers = [value for value in (f"ID {agent}" if agent else "", f"Rule {rule}" if rule else "") if value]
+        if identifiers:
+            name += " (" + ", ".join(identifiers) + ")"
+        found, received, sent = query_counts(query)
+        limits = [query[key] for key in ("status", "limit") if query.get(key) and query[key] != "none"]
+        if "page_cap" in query:
+            limits.append(f"предел страницы {query['page_cap']}")
+        if "request_limit" in query:
+            limits.append(f"повтор с limit={query['request_limit']}")
+        if query.get("skipped_by_policy"):
+            limits.append(f"исключено профилями: {query['skipped_by_policy']}")
+        details.append(f"| {name} | {found} | {received} → {sent} | {', '.join(dict.fromkeys(limits)) or '—'} |")
+    stop = usage.get("mcp_stop_reason")
+    if scopes is None and stop in {"max_tool_calls", "max_total_tool_chars", "max_ai_rounds"}:
+        details.extend(["", f"Дальнейшие запросы прекращены по лимиту `{stop}`."])
+    if details:
+        analysis["technical_report"] = "## Охват исходных событий\n\n" + "\n".join(details).strip() + "\n\n" + analysis["technical_report"]
 
 
 def delivery_threshold(config, analysis, context, usage):
@@ -69,7 +147,7 @@ def prepare_cases(config, analysis, raw, context, usage, clean):
         return []
     reaction = usage.get("active_response", {})
     published = [row for row in reaction.get("decisions", []) if row.get("status") == "published"]
-    pair = lambda row: (str(row.get("agent_id")), str(row.get("rule_id")))
+    pair = alert_scope
     if (len(published) != reaction.get("published", 0)
             or any(pair(row) not in {pair(candidate) for candidate in candidates} for row in published)):
         return []
@@ -116,7 +194,6 @@ def prepare_cases(config, analysis, raw, context, usage, clean):
             technical = "## Связь между событиями\n\n" + fields["connection_reason"] + "\n\n" + technical
         hits = [record for record in published if pair(record) in {pair(row) for row in rows}]
         if hits:
-            summary += f"\n\n**Активная реакция.** Публикаций в списке SOC — {len(hits)}."
             lines = "\n".join(f"- {record['ip']} · {record['timeout']}" for record in hits)
             technical = "## Активная реакция\n\n" + lines + "\n\n" + technical
         confidence = item.get("confidence")
@@ -128,6 +205,7 @@ def prepare_cases(config, analysis, raw, context, usage, clean):
             "summary": summary, "technical_report": technical,
             "digest_line": f"{node} — {title}. {conclusion}",
         }
+        add_patrol_observations(case, usage, rows)
         case_context = {"candidates": rows}
         case_usage = {"active_response": {"published": len(hits)}}
         minimum = delivery_threshold(config, case, case_context, case_usage)
