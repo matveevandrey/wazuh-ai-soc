@@ -17,7 +17,7 @@ import httpx
 
 from analyst import analyze, check, clean
 from telegram_format import telegram_messages
-from rich_reporting import TelegramRejected, deliver
+from rich_reporting import TelegramRejected, deliver, vulnerability_feed_table
 from reporting import (
     parse_ai_report,
     telegram_summary_text,
@@ -609,6 +609,53 @@ def notify(mode, analysis, path):
         return False
 
 
+def read_vulnerability_feed_status(config_path, database, log):
+    import sqlite3
+    from contextlib import closing
+
+    labels = {"bdu": "БДУ ФСТЭК", "cve-list-v5": "CVE List V5",
+              "msrc": "Microsoft MSRC", "cisa-kev": "CISA KEV"}
+    try:
+        config = json.loads(config_path.read_bytes())
+        sources = config["sources"]
+        if not isinstance(sources, list) or not all(isinstance(s["id"], str) for s in sources):
+            raise ValueError("Invalid source list")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        log.warning("Vulnerability feed config unavailable (%s)", type(error).__name__)
+        return []
+    state = {}
+    unavailable = False
+    try:
+        if database.exists():
+            uri = database.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+                state = dict(db.execute("SELECT source, detail FROM source_state"))
+    except (sqlite3.Error, OSError) as error:
+        log.warning("Vulnerability feed state unavailable (%s)", type(error).__name__)
+        unavailable = True
+    rows = []
+    for source in sources:
+        identifier = source["id"]
+        try:
+            detail = json.loads(state.get(identifier, "{}"))
+            if not isinstance(detail, dict):
+                raise ValueError("Invalid source state")
+        except (ValueError, TypeError):
+            detail = {"status": "unavailable"}
+        status = "disabled" if source.get("enabled", True) is False else (
+            "unavailable" if unavailable else detail.get("status", "never_checked")
+        )
+        rows.append({
+            "source": labels.get(identifier, identifier),
+            "version": detail.get("version"),
+            "last_import_at": detail.get("last_import_at"),
+            "status": status,
+        })
+    return rows
+
+
 def save_report(mode, analysis, context, usage):
 
     now = datetime.now(LOCAL_TZ)
@@ -649,6 +696,9 @@ def save_report(mode, analysis, context, usage):
     elif mode == "daily":
         append_patrol_digest(analysis, context, REPORTS / "patrol", LOG)
     elif mode == "vulnerability":
+        analysis["vulnerability_feed_status"] = read_vulnerability_feed_status(
+            CONF / "vulnerability-feeds.json", STATE / "vulnerability-feeds.sqlite3", LOG
+        )
         analysis["vulnerability_coverage"] = (
             f"Снимки: {context['previous_total']} → {context['total']} записей. "
             f"Выборка изменений: +{len(context['added_sample'])}/{context['added_count']}, "
@@ -681,6 +731,8 @@ def save_report(mode, analysis, context, usage):
         + analysis["summary"] + "\n\n"
         + "## Полный технический отчёт\n\n"
         + report
+        + (("\n\n" + vulnerability_feed_table(analysis))
+           if mode == "vulnerability" and analysis.get("vulnerability_feed_status") is not None else "")
         + "\n\n## Usage\n\n"
         + "```json\n"
         + json.dumps(usage, ensure_ascii=False, indent=2)

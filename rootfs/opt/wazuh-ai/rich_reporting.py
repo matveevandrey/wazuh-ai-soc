@@ -367,6 +367,48 @@ def patrol_observation_text(analysis):
     return ''.join(lines)
 
 
+def vulnerability_feed_table(analysis):
+    rows = analysis.get("vulnerability_feed_status")
+    if rows is None:
+        return ""
+    heading = "## Источники бюллетеней"
+    if not rows:
+        return heading + "\n\nНет доступных данных о состоянии источников."
+    statuses = {
+        "updated": "Обновлено", "unchanged": "Без изменений", "partial": "Частичный импорт",
+        "error": "Ошибка обновления", "disabled": "Отключён", "never_checked": "Ожидает импорта",
+        "unavailable": "Статус недоступен",
+    }
+
+    def cell(value):
+        if not isinstance(value, str) or not value.strip():
+            return "—"
+        return re.sub(r"[^\w .:/+—…-]", " ", value, flags=re.UNICODE).replace("_", " ")[:64]
+
+    def last_import(value):
+        if not isinstance(value, str):
+            return "—"
+        try:
+            instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if instant.tzinfo is not None:
+                return f"{instant.astimezone(MSK):%d.%m.%Y %H:%M} МСК"
+        except (OverflowError, ValueError):
+            pass
+        return "—"
+
+    lines = [heading, "", "| База | Редакция | Последний импорт | Статус |",
+             "| --- | --- | --- | --- |"]
+    for row in rows:
+        version = row.get("version")
+        if isinstance(version, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", version):
+            version = version[:19] + "…"
+        status = row.get("status")
+        status_label = statuses.get(status, "Статус недоступен") if isinstance(status, str) else "Статус недоступен"
+        lines.append(f"| {cell(row.get('source'))} | {cell(version)} | "
+                     f"{last_import(row.get('last_import_at'))} | {status_label} |")
+    return "\n".join(lines)
+
+
 def render_markdown(mode, analysis, cfg=None, now=None):
     cfg=cfg or {}
     max_total=max(8000,min(30000,int(cfg.get('telegram_rich_max_chars',30000))))
@@ -387,9 +429,16 @@ def render_markdown(mode, analysis, cfg=None, now=None):
         head = (f'*ZIMGUARD | SOC · {now:%d.%m.%Y %H:%M} МСК*\n\n# {LABELS["vulnerability"]}\n\n'
                 f'**Приоритет:** {priority[0]} {priority[1]} · **Уверенность AI:** {confidence[0]} {confidence[1]}\n\n'
                 f'**Охват проверки:** {coverage}\n\n## Приоритеты\n\n')
+    feed_table = vulnerability_feed_table(analysis) if mode == 'vulnerability' else ''
     if not structured:
-        return (head + (patrol_observation_text(analysis) if mode == 'patrol' else '')
-                + '> Не удалось получить корректное структурированное заключение AI. Требуется ручная проверка.')
+        result = (head + (patrol_observation_text(analysis) if mode == 'patrol' else '')
+                  + '> Не удалось получить корректное структурированное заключение AI. Требуется ручная проверка.')
+        if feed_table:
+            details = _styled_sections(feed_table, technical=True)
+            addition = '\n\n<details>\n<summary>Показать ещё</summary>\n\n' + details + '\n\n</details>'
+            if utf16_length(result + addition) <= max_total:
+                result += addition
+        return result
     summary=clean_markdown(analysis.get('summary')) or 'Краткое заключение отсутствует.'
     technical=clean_markdown(analysis.get('technical_report'))
     summary, actions = split_summary_actions(summary)
@@ -413,6 +462,8 @@ def render_markdown(mode, analysis, cfg=None, now=None):
     reason='\n\n'.join(x for x in ('### Обоснование приоритета\n\n'+p if p else '', '### Обоснование уверенности\n\n'+c if c else '') if x)
     detail=(reason+'\n\n' if reason else '')+technical
     opening='\n\n---\n\n<details>\n<summary>Показать ещё</summary>\n\n'
+    if feed_table:
+        opening += _styled_sections(feed_table, technical=True) + '\n\n'
     closing='\n\n</details>'
     # Bound after decoration as HTML table markup adds overhead. Never cut generated tags.
     visible_budget=max_visible
@@ -424,7 +475,9 @@ def render_markdown(mode, analysis, cfg=None, now=None):
         visible_budget=max(100,visible_budget*2//3)
     if utf16_length(result)>max_total-200:
         result=head+_bounded(summary, min(1000,max_total//3),20)
-    if not technical:
+    if feed_table and not technical and not reason:
+        return result + opening.rstrip() + closing if utf16_length(result + opening + closing) <= max_total else result
+    if not technical and not feed_table:
         return result
     room=max_total-utf16_length(result+opening+closing)
     if room<100: return result
@@ -435,7 +488,8 @@ def render_markdown(mode, analysis, cfg=None, now=None):
         if utf16_length(candidate)<=max_total:
             return candidate
         budget=max(100,budget*2//3)
-    return result+opening+CUT+closing
+    fallback = result+opening+CUT+closing
+    return fallback if utf16_length(fallback) <= max_total else result
 
 
 

@@ -1,10 +1,12 @@
 """Offline packaging checks. Set WAZUH_SOC_SOURCE_132 to exercise a real source archive."""
+import ast
 import contextlib
 from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import runpy
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -65,6 +67,48 @@ class ReleaseTests(unittest.TestCase):
                 "mcp_coverage": [{**row, "total_matches": found, "sent": {"events": sent}}],
             })
             self.assertEqual(updated["investigation_coverage"], expected)
+
+    def test_vulnerability_feed_metadata_is_a_read_only_collapsed_table(self):
+        runtime = INSTALL["TREE"] / "opt/wazuh-ai"
+        tree = ast.parse((runtime / "soc.py").read_text(encoding="utf-8"))
+        reader = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "read_vulnerability_feed_status")
+        scope = {"json": json}
+        exec(compile(ast.Module(body=[reader], type_ignores=[]), "soc.py", "exec"), scope)
+        load = scope[reader.name]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, "path", [str(runtime), *sys.path]):
+            config = Path(tmp) / "feeds.json"
+            database = Path(tmp) / "feeds.sqlite3"
+            self.assertIsNone(load(config, database, None))
+            config.write_text(json.dumps({"sources": [
+                {"id": "bdu"}, {"id": "msrc"}, {"id": "cisa-kev", "enabled": False},
+                {"id": "cve-list-v5"},
+            ]}), encoding="utf-8")
+            self.assertEqual(load(config, database, None)[0]["status"], "never_checked")
+            with contextlib.closing(sqlite3.connect(database)) as db:
+                db.execute("CREATE TABLE source_state (source TEXT, detail TEXT)")
+                db.executemany("INSERT INTO source_state VALUES (?, ?)", [
+                    ("bdu", json.dumps({"version": "sha256:" + "a" * 64, "status": "updated",
+                                        "last_import_at": "2026-12-11T20:48:53+00:00"})),
+                    ("msrc", json.dumps({"version": "2026-Dec / 1.0", "status": "error",
+                                         "last_import_at": "2026-12-11T20:53:52+00:00"})),
+                ])
+                db.commit()
+            rows = load(config, database, None)
+            self.assertEqual(rows[0]["version"], "sha256:" + "a" * 64)
+            self.assertEqual(rows[1]["version"], "2026-Dec / 1.0")
+            preview = runpy.run_path(str(runtime / "rich_preview.py"))
+            for structured in (True, False):
+                item = dict(preview["demo"]("vulnerability"), structured=structured,
+                            vulnerability_feed_status=rows, technical_report="Описание\n\n" * 9000)
+                rich = preview["render_markdown"]("vulnerability", item, {"telegram_rich_max_chars": 8000})
+                front, details = rich.split("<details>")
+                self.assertNotIn("БДУ ФСТЭК", front)
+                self.assertEqual(details.count("БДУ ФСТЭК"), 1)
+                for value in ("<table bordered striped compact>", "</table>", "sha256:aaaaaaaaaaaa…",
+                              "11.12.2026 23:48 МСК", "Ошибка обновления", "Отключён", "Ожидает импорта"):
+                    self.assertIn(value, details)
+                self.assertLessEqual(len(rich.encode("utf-16-le")) // 2, 8000)
 
     def test_investigation_upgrade_preserves_config_and_applies_runtime_patches(self):
         stage = UPGRADE["stage_investigation_coverage"]
