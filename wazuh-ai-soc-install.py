@@ -31,7 +31,8 @@ def payload():
               "patrol_notifications")]
     files.extend([CLI, CONF / "config.json", CONF / "CONFIG.md", CONF / "policies.json", CONF / "active-response.json"])
     files.extend(CONF / "prompts" / (n + ".txt") for n in
-                 ("system", *TIMED[:4], "briefing-nps", "briefing-groups", "active-response", "fast-response"))
+                 ("system", *TIMED[:4], "briefing-nps", "briefing-groups", "active-response",
+                  "fast-response", "patrol-active-response"))
     files.extend(CONF / "known-activity" / n for n in
                  ("activesync.json", "zabbix-dashboard-refresh.json", "zabbix-jsrpc.json", "cryptopto.json",
                   "README.md", "examples.json.example", "template.json.example"))

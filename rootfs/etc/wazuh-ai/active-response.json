@@ -20,5 +20,6 @@
     }
   ],
   "trusted_sources": {},
-  "history_retention_days": 15
+  "history_retention_days": 15,
+  "observation_history_hours": 24
 }

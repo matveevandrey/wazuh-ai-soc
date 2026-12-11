@@ -566,18 +566,125 @@ class ReleaseTests(unittest.TestCase):
         candidates = {"start": (now - timedelta(hours=1)).isoformat(), "end": now.isoformat(),
                       "candidates": [{"agent_id": agent, "rule_id": "31168"} for agent in ("085", "199")]}
 
-        def documents(client, index, filters):
+        def documents(client, index, filters, **options):
             agent = filters[1]["term"]["agent.id"]
             return {i: {"id": agent + str(i), "timestamp": (now - timedelta(seconds=i)).isoformat(),
-                        "data.srcip": {"085": "8.8.8.8", "199": "1.1.1.1"}[agent]} for i in (1,)}
+                        "data.srcip": {"085": "8.8.8.8", "199": "1.1.1.1"}[agent],
+                        "data.protocol": "CONNECT", "data.id": "400",
+                        "data.url": "example.test:443?secret=discard"} for i in (1,)}
 
         policy = SimpleNamespace(documents=documents, field=dict.get, profiles=dict, matches=lambda *args: False)
         soc = SimpleNamespace(ALERT_INDEX="alerts", index_client=contextlib.nullcontext,
                               time_filter=lambda *args: {}, clean_report=str, CFG={"special_rule_ids": []})
         with patch.dict(sys.modules, {"known_activity": policy}):
-            self.assertEqual(set(module["collect"](soc, candidates, cfg, [], now)), {"8.8.8.8", "1.1.1.1"})
+            collected = module["collect"](soc, candidates, cfg, [], now)
+            self.assertEqual(set(collected), {"8.8.8.8", "1.1.1.1"})
+            row = collected["8.8.8.8"]["0851"]
+            self.assertEqual((row["http_method"], row["http_status"], row["request_path"]),
+                             ("CONNECT", "400", "example.test:443"))
             limited = dict(cfg, trusted_sources={"085": ["31168"]})
             self.assertEqual(set(module["collect"](soc, candidates, limited, [], now)), {"8.8.8.8"})
+
+    def test_patrol_response_history_is_scoped_deduplicated_and_explicit_on_failure(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        module = runpy.run_path(str(INSTALL["TREE"] / "opt/wazuh-ai/active_response.py"))
+        start = datetime(2026, 12, 11, 20, tzinfo=timezone.utc)
+        edge = start - timedelta(hours=24)
+        current = {"8.8.8.8": {"fresh": {"rule_id": "31151"}},
+                   "1.1.1.1": {"current": {"rule_id": "33101"}}}
+        event = {"data.srcip": "8.8.8.8", "agent.id": "033", "rule.id": "31151",
+                 "data.protocol": "CONNECT", "data.id": "400", "data.url": "example.test:443"}
+        cases = [
+            dict(event, id="older", timestamp=edge.isoformat()),
+            dict(event, id="older", timestamp=edge.isoformat()),
+            dict(event, id="prior", timestamp=(start - timedelta(seconds=1)).isoformat()),
+            dict(event, id="fresh", timestamp=edge.isoformat()),
+            dict(event, id="out", timestamp=start.isoformat()),
+            dict(event, id="known", timestamp=edge.isoformat()),
+            dict(event, id="other-rule", timestamp=edge.isoformat(), **{"rule.id": "33101"}),
+        ]
+        documents = Mock(return_value=dict(enumerate(cases)))
+        policy = SimpleNamespace(documents=documents, profiles=lambda: {"p": {}}, field=dict.get,
+                                 matches=lambda p, row, special: row["id"] == "known")
+        soc = SimpleNamespace(ALERT_INDEX="alerts", index_client=contextlib.nullcontext, LOG=Mock(),
+                              time_filter=lambda a, b: (a, b), clean_report=str, CFG={"special_rule_ids": []})
+        with patch.dict(sys.modules, {"known_activity": policy}):
+            history = module["collect_history"](soc, {"start": start.isoformat()}, {"trusted_sources": {}}, current)
+            self.assertEqual(documents.call_args.args[2][0], (edge, start))
+            found = history["8.8.8.8"]
+            self.assertEqual(found["alert_count"], 2)
+            self.assertEqual(found["first_seen"], edge.isoformat())
+            self.assertEqual(found["series"], [{"rule_id": "31151", "http_method": "CONNECT",
+                                               "http_status": "400", "request_path": "example.test:443",
+                                               "alert_count": 2}])
+            self.assertEqual(history["1.1.1.1"]["alert_count"], 0)
+            documents.side_effect = ValueError("Incomplete history")
+            unavailable = module["collect_history"](soc, {"start": start.isoformat()}, {"trusted_sources": {}}, current)
+            self.assertEqual(unavailable["8.8.8.8"]["status"], "unavailable")
+            self.assertNotIn("alert_count", unavailable["8.8.8.8"])
+
+    def test_patrol_response_accepts_only_one_decision_with_fresh_evidence_per_ip(self):
+        from types import SimpleNamespace
+
+        module = runpy.run_path(str(INSTALL["TREE"] / "opt/wazuh-ai/active_response.py"))
+        ips = ["1.1.1.1", "8.8.4.4", "8.8.8.8", "9.9.9.9"]
+        row = {"agent_id": "033", "rule_id": "31151", "timestamp": "2026-12-11T21:00:00+00:00"}
+        groups = {ip: {f"alert-{n}": dict(row, alert_id=f"alert-{n}")} for n, ip in enumerate(ips)}
+        history = {ip: {"start": "2026-12-10T20:00:00+00:00", "end_exclusive": "2026-12-11T20:00:00+00:00",
+                        "status": "complete", "alert_count": 7} for ip in ips}
+        good = {"ip": ips[0], "decision": "publish", "confidence": "high", "timeout": "30m",
+                "alert_ids": ["alert-0"], "reason": "Повтор подтверждён."}
+        observe = dict(good, ip=ips[1], decision="observe", confidence="medium", timeout=None, alert_ids=[])
+        invalid = dict(good, ip=ips[2], alert_ids=["from-history"])
+        duplicate = dict(good, ip=ips[3], alert_ids=["alert-3"])
+
+        async def batches(soc, prompt, candidates, timeouts):
+            self.assertEqual(candidates[0]["previous_alerts"], history[ips[0]])
+            self.assertEqual(candidates[0]["fresh_alert_count"], 1)
+            yield candidates, [good, observe, invalid, duplicate, duplicate]
+
+        request = module["request_patrol_decisions"]
+        with patch.dict(request.__globals__, {"response_batches": batches}):
+            with self.assertRaises(StopIteration) as done:
+                request(SimpleNamespace(clean_report=str), "prompt", groups, {"30m": 1800}, history).send(None)
+        proposals, exposed, assessments = done.exception.value
+        self.assertEqual(proposals, [{key: good[key] for key in ("ip", "timeout", "alert_ids", "reason")}])
+        self.assertNotIn("from-history", exposed[ips[2]])
+        self.assertEqual([x["status"] for x in assessments],
+                         ["publish", "observe", "assessment_unavailable", "assessment_unavailable"])
+
+    def test_full_patrol_response_runs_with_medium_report_confidence(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock
+
+        module = runpy.run_path(str(INSTALL["TREE"] / "opt/wazuh-ai/active_response.py"))
+        config = json.loads((INSTALL["TREE"] / "etc/wazuh-ai/active-response.json").read_bytes())
+        config["enabled"] = True
+        ip = "8.8.8.8"
+        assessments = [{"ip": ip, "status": "observe", "confidence": "medium", "reason": "Сопоставить повторы.",
+                        "history_alert_count": 2, "scopes": [("033", "31151")]}]
+        request = AsyncMock(return_value=([], {}, assessments))
+        write = Mock()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "active-response.json").write_text(json.dumps(config), encoding="utf-8")
+            (root / "prompts").mkdir()
+            (root / "prompts/patrol-active-response.txt").write_text("Prompt", encoding="utf-8")
+            soc = SimpleNamespace(CONF=root, LOG=Mock(), clean_report=str)
+            review = module["review"]
+            with patch.dict(review.__globals__, STATE=root / "active.json", collect=Mock(return_value={ip: {}}),
+                            collect_history=Mock(return_value={ip: {"status": "complete"}}),
+                            request_patrol_decisions=request, commit_proposals=write):
+                analysis = {"structured": True, "priority": "medium", "confidence": "medium",
+                            "summary": "", "technical_report": ""}
+                usage = {}
+                review(soc, "patrol", {}, analysis, usage)
+        request.assert_awaited_once()
+        write.assert_not_called()
+        self.assertEqual(usage["active_response"]["assessments"], assessments)
+        self.assertIn("продолжить наблюдение", analysis["technical_report"])
 
     def test_active_response_expiry_and_deduplication(self):
         module = runpy.run_path(str(INSTALL["TREE"]/"opt/wazuh-ai/active_response.py"))

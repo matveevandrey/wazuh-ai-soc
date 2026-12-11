@@ -37,9 +37,23 @@ def response_observation(reaction, scopes):
         return "Публикация пропущена по лимиту размера RouterOS Fetch."
     if any(row.get("status") == "already_active" for row in decisions):
         return "Адрес уже в списке SOC. Срок сохранён."
+    assessments = case_assessments(reaction, scopes)
+    if len(assessments) == 1:
+        status = assessments[0].get("status")
+        message = {"observe": "Продолжить наблюдение.", "insufficient_evidence": "Данных для публикации недостаточно.",
+                   "assessment_unavailable": "Оценка IP недоступна.", "not_published": "Публикация не выполнена."}
+        if status in message:
+            return message[status]
     if reaction.get("status") == "evaluated":
         return "Публикаций для этого случая нет." if scopes is not None else "Этап завершён. Публикаций нет."
     return REACTION_STATUS.get(reaction.get("status"), "Данные об этапе недоступны.")
+
+
+def case_assessments(reaction, scopes):
+    rows = reaction.get("assessments", [])
+    if scopes is None:
+        return rows
+    return [row for row in rows if any(tuple(pair) in scopes for pair in row["scopes"])]
 
 
 def query_counts(query):
@@ -198,8 +212,14 @@ def prepare_cases(config, analysis, raw, context, usage, clean):
         technical = fields["technical_report"]
         if fields["connection_reason"]:
             technical = "## Связь между событиями\n\n" + fields["connection_reason"] + "\n\n" + technical
-        hits = [record for record in published if pair(record) in {pair(row) for row in rows}]
-        if hits:
+        case_scopes = {pair(row) for row in rows}
+        hits = [record for record in published if pair(record) in case_scopes]
+        assessments = case_assessments(reaction, case_scopes)
+        if assessments:
+            from active_response import patrol_assessment_details
+
+            technical = "## Активная реакция\n\n" + patrol_assessment_details(assessments) + "\n\n" + technical
+        elif hits:
             lines = "\n".join(f"- {record['ip']} · {record['timeout']}" for record in hits)
             technical = "## Активная реакция\n\n" + lines + "\n\n" + technical
         confidence = item.get("confidence")

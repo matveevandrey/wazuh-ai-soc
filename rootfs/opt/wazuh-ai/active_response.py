@@ -5,7 +5,7 @@ import math
 import os
 import re
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -17,6 +17,13 @@ ROUTEROS_FETCH_BYTES = 64_512
 COMPACT_FIELDS = ("ip", "timeout", "agent_id")
 DECISION_BATCH_SIZE = 20
 DEFAULT_HISTORY_RETENTION_DAYS = 15
+DEFAULT_OBSERVATION_HISTORY_HOURS = 24
+HTTP_FIELDS = {
+    "http_method": ("http.request.method", "data.http_method", "data.method", "data.protocol"),
+    "http_status": ("http.response.status_code", "data.status", "data.status_code", "data.id"),
+    "request_path": ("data.url", "url.original", "data.request_uri"),
+}
+HTTP_FIELDS_SOURCE = tuple(path for paths in HTTP_FIELDS.values() for path in paths)
 
 
 def public_ipv4(value):
@@ -157,6 +164,25 @@ def prune_state(path, now, config_path):
         return removed
 
 
+def observation_history(config):
+    hours = config.get("observation_history_hours", DEFAULT_OBSERVATION_HISTORY_HOURS)
+    if type(hours) is not int or hours < 1:
+        raise ValueError("observation_history_hours must be a positive number of hours")
+    return timedelta(hours=hours)
+
+
+def http_evidence(soc, field, event):
+    def values(key):
+        return (str(v) for path in HTTP_FIELDS[key] if (v := field(event, path)) is not None)
+
+    methods = {"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"}
+    method = next((value.upper() for value in values("http_method") if value.upper() in methods), "")
+    status = next((value for value in values("http_status") if re.fullmatch(r"[1-5][0-9]{2}", value)), "")
+    target = next(values("request_path"), "").split("?", 1)[0].split("#", 1)[0]
+    target = re.sub(r"(?<=://)[^/\s@]+@", "", target)
+    return {"http_method": method, "http_status": status, "request_path": soc.clean_report(target)[:160]}
+
+
 def collect(soc, context, cfg, networks, now):
     from known_activity import documents, field, matches, profiles
     lower = utc(context["start"])
@@ -178,7 +204,7 @@ def collect(soc, context, cfg, networks, now):
             docs = documents(client, soc.ALERT_INDEX, [
                 soc.time_filter(lower, upper), {"term": {"agent.id": agent}},
                 {"term": {"rule.id": rule}}, {"exists": {"field": "data.srcip"}}
-            ])
+            ], extra_source=HTTP_FIELDS_SOURCE)
             for row in docs.values():
                 # Known activity is insufficient evidence for a shared firewall action.
                 if any(matches(profile, row, special) for profile in known_profiles):
@@ -192,9 +218,68 @@ def collect(soc, context, cfg, networks, now):
                     alert_id=aid, timestamp=at, agent_id=agent, rule_id=rule,
                     agent_name=field(row, "agent.name") or agent,
                     summary=soc.clean_report(field(row, "rule.description") or "")[:160],
-                    request_path=soc.clean_report((field(row, "data.url") or "").split("?", 1)[0])[:160]
+                    **http_evidence(soc, field, row),
                 )
     return dict(groups)
+
+
+def collect_history(soc, context, cfg, groups):
+    """Read prior alert observations for the IPs and rules in the fresh evidence."""
+    from known_activity import documents, field, matches, profiles
+
+    end = utc(context["start"])
+    start = end - observation_history(cfg)
+    bounds = {"start": start.isoformat(), "end_exclusive": end.isoformat()}
+    sources = cfg["trusted_sources"]
+    ip_rules = {ip: {row["rule_id"] for row in rows.values()} for ip, rows in groups.items()}
+    known_profiles = tuple(profiles().values())
+    special = set(map(str, soc.CFG["special_rule_ids"]))
+    history = {}
+    addresses = sorted(groups)
+    with soc.index_client() as client:
+        for offset in range(0, len(addresses), DECISION_BATCH_SIZE):
+            batch = addresses[offset:offset + DECISION_BATCH_SIZE]
+            try:
+                docs = documents(client, soc.ALERT_INDEX, [
+                    soc.time_filter(start, end), {"terms": {"data.srcip": batch}},
+                    {"terms": {"rule.id": sorted(set().union(*(ip_rules[ip] for ip in batch)))}},
+                ], extra_source=HTTP_FIELDS_SOURCE)
+            except Exception as error:
+                soc.LOG.warning("Patrol response history unavailable (%s)", type(error).__name__)
+                history.update((ip, dict(bounds, status="unavailable")) for ip in batch)
+                continue
+            observed = {ip: {} for ip in batch}
+            for event in docs.values():
+                ip = field(event, "data.srcip")
+                rule = str(field(event, "rule.id") or "")
+                agent = str(field(event, "agent.id") or "")
+                alert_id = field(event, "id")
+                if (not isinstance(ip, str) or ip not in observed or rule not in ip_rules[ip]
+                        or not agent or not isinstance(alert_id, str) or not alert_id
+                        or (sources and rule not in sources.get(agent, []))
+                        or alert_id in groups[ip] or alert_id in observed[ip]
+                        or any(matches(profile, event, special) for profile in known_profiles)):
+                    continue
+                try:
+                    at = utc(field(event, "timestamp"))
+                except (TypeError, ValueError, AttributeError):
+                    continue
+                if start <= at < end:
+                    observed[ip][alert_id] = (at, agent, rule, http_evidence(soc, field, event))
+            for ip, events in observed.items():
+                counts = Counter((rule, http["http_method"], http["request_path"], http["http_status"])
+                                 for _, _, rule, http in events.values())
+                dates = [at for at, _, _, _ in events.values()]
+                history[ip] = dict(bounds, status="complete", alert_count=len(events),
+                                   first_seen=min(dates).isoformat() if dates else None,
+                                   last_seen=max(dates).isoformat() if dates else None,
+                                   agent_count=len({agent for _, agent, _, _ in events.values()}),
+                                   omitted_series=max(0, len(counts) - 8), series=[
+                    dict(rule_id=rule, http_method=method, request_path=target,
+                         http_status=status, alert_count=count)
+                    for (rule, method, target, status), count in counts.most_common(8)
+                ])
+    return history
 
 
 def apply_proposals(proposals, groups, timeouts, entries, now, clean, *,
@@ -272,13 +357,17 @@ def commit_proposals(proposals, groups, timeouts, config, clean):
         return results, added
 
 
-async def request_decisions(soc, prompt, groups, timeouts):
+def response_candidates(groups):
+    return [
+        {"ip": ip, "evidence": sorted(rows.values(),
+                                     key=lambda row: utc(row["timestamp"]), reverse=True)[:5]}
+        for ip, rows in sorted(groups.items(), key=lambda entry: (-len(entry[1]), entry[0]))
+    ]
+
+
+async def response_batches(soc, prompt, candidates, timeouts):
     from openai import AsyncOpenAI
-    candidates = []
-    for ip, rows in sorted(groups.items(), key=lambda entry: (-len(entry[1]), entry[0])):
-        evidence = sorted(rows.values(), key=lambda row: utc(row["timestamp"]), reverse=True)[:5]
-        candidates.append({"ip": ip, "evidence": evidence})
-    proposals = []
+
     async with AsyncOpenAI(api_key=soc.CREDS["openai_api_key"],
                            timeout=soc.CFG["api_timeout_seconds"], max_retries=0) as client:
         for offset in range(0, len(candidates), DECISION_BATCH_SIZE):
@@ -293,11 +382,109 @@ async def request_decisions(soc, prompt, groups, timeouts):
             decisions = json.loads(response.output_text)
             if not isinstance(decisions, list):
                 raise ValueError("Expected an array of reactions")
-            batch_ips = {item["ip"] for item in batch}
-            proposals.extend(item for item in decisions if isinstance(item, dict)
-                             and public_ipv4(item.get("ip")) in batch_ips)
-    exposed = {item["ip"]: {row["alert_id"]: row for row in item["evidence"]} for item in candidates}
-    return proposals, exposed
+            yield batch, decisions
+
+
+def exposed_evidence(candidates):
+    return {item["ip"]: {row["alert_id"]: row for row in item["evidence"]} for item in candidates}
+
+
+async def request_decisions(soc, prompt, groups, timeouts):
+    candidates = response_candidates(groups)
+    proposals = []
+    async for batch, decisions in response_batches(soc, prompt, candidates, timeouts):
+        batch_ips = {item["ip"] for item in batch}
+        proposals.extend(item for item in decisions if isinstance(item, dict)
+                         and public_ipv4(item.get("ip")) in batch_ips)
+    return proposals, exposed_evidence(candidates)
+
+
+PATROL_DECISIONS = {"publish", "observe", "insufficient_evidence"}
+PATROL_RESULT_FIELDS = {"ip", "decision", "confidence", "timeout", "alert_ids", "reason"}
+
+
+def validate_patrol_decision(item, fresh, timeouts, clean):
+    if not isinstance(item, dict) or set(item) != PATROL_RESULT_FIELDS:
+        return None
+    decision, confidence = item["decision"], item["confidence"]
+    if (not isinstance(decision, str) or decision not in PATROL_DECISIONS
+            or confidence not in ("low", "medium", "high")):
+        return None
+    ids, timeout, reason = item["alert_ids"], item["timeout"], item["reason"]
+    if (not isinstance(ids, list) or len(ids) > 5
+            or not all(isinstance(alert, str) and alert in fresh for alert in ids)
+            or len(set(ids)) != len(ids)
+            or not isinstance(reason, str) or not reason.strip()):
+        return None
+    if decision == "publish":
+        if not ids or not isinstance(timeout, str) or timeout not in timeouts:
+            return None
+    elif timeout is not None:
+        return None
+    reason = " ".join(clean(reason).split())[:240]
+    return dict(item, reason=reason) if reason else None
+
+
+async def request_patrol_decisions(soc, prompt, groups, timeouts, history):
+    candidates = response_candidates(groups)
+    for candidate in candidates:
+        ip = candidate["ip"]
+        candidate["fresh_alert_count"] = len(groups[ip])
+        candidate["previous_alerts"] = history[ip]
+    exposed = exposed_evidence(candidates)
+    proposals, assessments = [], []
+    async for batch, decisions in response_batches(soc, prompt, candidates, timeouts):
+        returned = defaultdict(list)
+        for item in decisions:
+            if isinstance(item, dict) and (ip := public_ipv4(item.get("ip"))):
+                returned[ip].append(item)
+        for candidate in batch:
+            ip = candidate["ip"]
+            options = returned[ip]
+            row = validate_patrol_decision(options[0], exposed[ip], timeouts, soc.clean_report) if len(options) == 1 else None
+            ids = row["alert_ids"] if row else []
+            scope_rows = [exposed[ip][alert] for alert in ids] if ids else groups[ip].values()
+            assessment = {
+                "ip": ip, "status": row["decision"] if row else "assessment_unavailable",
+                "confidence": row["confidence"] if row else None,
+                "reason": row["reason"] if row else "Нет единственной корректной оценки источника.",
+                "alert_ids": ids, "history_status": history[ip]["status"],
+                "history_alert_count": history[ip].get("alert_count"),
+                "history_window": {key: history[ip][key] for key in ("start", "end_exclusive")},
+                "scopes": sorted({(event["agent_id"], event["rule_id"]) for event in scope_rows}),
+            }
+            assessments.append(assessment)
+            if row and row["decision"] == "publish":
+                proposals.append({key: row[key] for key in ("ip", "timeout", "alert_ids", "reason")})
+    return proposals, exposed, assessments
+
+
+PATROL_OUTCOMES = {
+    "published": "опубликован в списке SOC",
+    "already_active": "уже в списке SOC, срок сохранён",
+    "fetch_limit": "пропущен по лимиту размера RouterOS Fetch",
+    "not_published": "публикация не выполнена",
+    "observe": "продолжить наблюдение",
+    "insufficient_evidence": "данных недостаточно",
+    "assessment_unavailable": "оценка недоступна",
+}
+
+
+def patrol_assessment_details(assessments):
+    lines = []
+    for row in assessments:
+        state = PATROL_OUTCOMES[row["status"]]
+        if row.get("timeout") and row["status"] == "published":
+            state += " на " + row["timeout"]
+        confidence = {"high": "высокая", "medium": "средняя", "low": "низкая"}.get(row.get("confidence"))
+        count = row["history_alert_count"]
+        history = f"алертов в предыдущем окне: {count}" if count is not None else "история недоступна"
+        detail = f"{state} · {history}"
+        if confidence:
+            detail += f" · уверенность по IP: {confidence}"
+        references = f" Алерты: {', '.join(row['alert_ids'])}." if row.get("alert_ids") else ""
+        lines.append(f"- {row['ip']} · {detail}. {row['reason']}{references}")
+    return "\n".join(lines)
 
 
 def attach_section(analysis, details, published, period=False):
@@ -342,9 +529,6 @@ def review(soc, mode, context, analysis, usage):
         if analysis["priority"] not in {"medium", "high", "critical"}:
             usage["active_response"] = {"status": "report_priority"}
             return
-        if analysis["confidence"] != "high":
-            usage["active_response"] = {"status": "report_confidence"}
-            return
         if not STATE.parent.is_dir():
             raise OSError("Blocklist directory is unavailable")
         now = datetime.now(timezone.utc)
@@ -353,26 +537,22 @@ def review(soc, mode, context, analysis, usage):
             usage["active_response"] = {"status": "no_eligible_evidence"}
             return
         import asyncio
-        prompt = (soc.CONF / "prompts/active-response.txt").read_text(encoding="utf-8")
-        proposals, exposed = asyncio.run(request_decisions(soc, prompt, groups, timeouts))
-        results, added = commit_proposals(proposals, exposed, timeouts, cfg, soc.clean_report)
+        prompt = (soc.CONF / "prompts/patrol-active-response.txt").read_text(encoding="utf-8")
+        history = collect_history(soc, context, cfg, groups)
+        proposals, exposed, assessments = asyncio.run(request_patrol_decisions(soc, prompt, groups, timeouts, history))
+        results, added = commit_proposals(proposals, exposed, timeouts, cfg, soc.clean_report) if proposals else ([], 0)
+        outcomes = {row["ip"]: row for row in results}
+        for row in assessments:
+            if row["status"] == "publish":
+                outcome = outcomes.get(row["ip"], {"status": "not_published"})
+                row.update(status=outcome["status"], timeout=outcome.get("timeout"))
         at_capacity = sum(row["status"] == "fetch_limit" for row in results)
         usage["active_response"] = {"status": "evaluated", "published": added, "fetch_limit": at_capacity,
-                                    "decisions": results}
-        soc.LOG.info("Active response: eligible_ips=%d published=%d fetch_limit=%d",
-                     len(groups), added, at_capacity)
-        lines = []
-        for row in results:
-            if row["status"] == "published":
-                status = "Опубликован в списке на " + row["timeout"]
-            elif row["status"] == "fetch_limit":
-                status = "Пропущен из-за лимита размера RouterOS Fetch"
-            else:
-                status = "Уже в списке, срок сохранён"
-            lines.append(f"- {row['ip']} · {status}. Wazuh {row['agent_name']} "
-                         f"(ID {row['agent_id']}), правило {row['rule_id']}, алерт {row['alert_id']}. {row['reason']}")
-        details = "\n".join(lines) if lines else "Подходящих предложений для публикации не было."
-        attach_section(analysis, details, 0)
+                                    "decisions": results, "assessments": assessments}
+        soc.LOG.info("Patrol active response: eligible_ips=%d assessed=%d history_complete=%d published=%d fetch_limit=%d",
+                     len(groups), sum(row["status"] != "assessment_unavailable" for row in assessments),
+                     sum(item["status"] == "complete" for item in history.values()), added, at_capacity)
+        attach_section(analysis, patrol_assessment_details(assessments), 0)
         if added:
             from fast_response import announce
 
