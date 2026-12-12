@@ -1397,7 +1397,7 @@ class ReleaseTests(unittest.TestCase):
                     self.assertIn("# "+("🔎 Повторные ошибки входа" if mode == "patrol" else heading)+"\n",rendered)
                     self.assertIn("🟠 ВЫСОКИЙ",rendered)
                     status = "Охват проверки" if mode == "vulnerability" else "⚪ НЕ УСТАНОВЛЕНА"
-                    self.assertIn(status, rendered)
+                    self.assertIn("Охват Wazuh" if mode == "vulnerability" else status, rendered)
                     self.assertIn(scale,rendered)
                     sender = Mock(return_value={"message_id":123})
                     rich.deliver(mode,sample,{"telegram_rich_enabled":False},1,sender,Mock())
@@ -1424,8 +1424,8 @@ class ReleaseTests(unittest.TestCase):
                     self.assertIn("## Заключение\n\n> ", front)
                     self.assertIn("Хронология", details)
                 elif mode == "vulnerability":
-                    self.assertIn("Охват проверки", front)
-                    self.assertIn("Приоритеты", front)
+                    self.assertIn("Охват Wazuh", front)
+                    self.assertIn("Заключение", front)
                     self.assertIn("mail.example.invalid", front)
                     self.assertNotIn("Компрометация", front)
                     self.assertNotIn("<table", front)

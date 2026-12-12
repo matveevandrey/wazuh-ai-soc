@@ -426,10 +426,15 @@ def render_markdown(mode, analysis, cfg=None, now=None):
           '## Заключение\n\n')
     if mode == 'vulnerability':
         coverage = clean_markdown(analysis.get('vulnerability_coverage')) or 'Данные об охвате недоступны.'
+        windows_summary = clean_markdown(analysis.get('windows_msrc_summary'))
+        windows_header = f'**Сверка MSRC:** {windows_summary}\n\n' if windows_summary else ''
         head = (f'*ZIMGUARD | SOC · {now:%d.%m.%Y %H:%M} МСК*\n\n# {LABELS["vulnerability"]}\n\n'
                 f'**Приоритет:** {priority[0]} {priority[1]} · **Уверенность AI:** {confidence[0]} {confidence[1]}\n\n'
-                f'**Охват проверки:** {coverage}\n\n## Приоритеты\n\n')
+                f'**Охват Wazuh:** {coverage}\n\n{windows_header}## Заключение\n\n')
     feed_table = vulnerability_feed_table(analysis) if mode == 'vulnerability' else ''
+    if mode == 'vulnerability':
+        windows_details = clean_markdown(analysis.get('windows_msrc_details'))
+        feed_table = '\n\n'.join(filter(None, (windows_details, feed_table)))
     if not structured:
         result = (head + (patrol_observation_text(analysis) if mode == 'patrol' else '')
                   + '> Не удалось получить корректное структурированное заключение AI. Требуется ручная проверка.')

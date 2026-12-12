@@ -709,6 +709,17 @@ def save_report(mode, analysis, context, usage):
                 f"Первичный снимок: {context['total']} записей. "
                 f"Выборка: {len(context['added_sample'])} записей."
             )
+        windows = context.get("windows_msrc")
+        if windows is not None:
+            from windows_msrc import report_parts
+            analysis["windows_msrc_summary"], analysis["windows_msrc_details"] = report_parts(windows)
+            if any(row["status"] == "below_fix" for row in windows["matches"]):
+                if analysis["priority"] not in {"critical", "high", "medium"}:
+                    analysis["priority"] = "medium"
+                analysis["priority_reason"] = (
+                    "MSRC выявил сборки ниже указанных исправлений. "
+                    + analysis["priority_reason"]
+                )
         names = context.get("agent_names", {})
         for field in ("summary", "technical_report"):
             analysis[field] = re.sub(
@@ -731,6 +742,7 @@ def save_report(mode, analysis, context, usage):
         + analysis["summary"] + "\n\n"
         + "## Полный технический отчёт\n\n"
         + report
+        + (("\n\n" + analysis["windows_msrc_details"]) if analysis.get("windows_msrc_details") else "")
         + (("\n\n" + vulnerability_feed_table(analysis))
            if mode == "vulnerability" and analysis.get("vulnerability_feed_status") is not None else "")
         + "\n\n## Usage\n\n"
@@ -771,7 +783,7 @@ def clean_report(text):
         "[REDACTED]", text
     )
 
-def investigate(mode, context):
+def investigate(mode, context, *, report_context=None):
 
     instructions = (
         (CONF / "prompts/system.txt").read_text()
@@ -804,7 +816,7 @@ def investigate(mode, context):
         analysis["technical_report"] += "\n\n" + cards
     from active_response import review
     review(sys.modules[__name__], mode, context, analysis, usage)
-    return save_report(mode, analysis, context, usage)
+    return save_report(mode, analysis, {**context, **(report_context or {})}, usage)
 
 
 def run_patrol(client):
@@ -1072,7 +1084,17 @@ def run_vulnerability(client):
         )
     }
 
-    if old is not None and not added and not removed:
+    from windows_msrc import add_wazuh_status, compare, finding_key
+
+    windows = compare(client, CONF / "vulnerability-feeds.json",
+                      STATE / "vulnerability-feeds.sqlite3", POLICY["excluded_agent_ids"], LOG)
+    old_keys = set((old or {}).get("windows_msrc_keys", []))
+    current_keys = {finding_key(row) for row in windows["matches"]}
+    new_keys = current_keys - old_keys
+    windows["new_count"] = len(new_keys)
+    if old is not None and not added and not removed and not new_keys:
+        if windows["status"] == "ok" and old_keys != current_keys and 0 < windows["checked"] == windows["inventory"]:
+            save_state("vulnerabilities", {**old, "windows_msrc_keys": sorted(current_keys)})
 
         LOG.info(
             "No vulnerability changes. "
@@ -1080,6 +1102,9 @@ def run_vulnerability(client):
         )
 
         return
+
+    add_wazuh_status(client, windows["matches"], VULN_INDEX, composite,
+                     CFG["max_vulnerability_buckets"], LOG)
 
     if added:
         agents = {item["agent_id"] for sample in ("added_sample", "removed_sample") for item in context[sample]}
@@ -1092,8 +1117,7 @@ def run_vulnerability(client):
         LOG.info("Vulnerability agent names resolved=%d total=%d", len(names), len(agents))
 
         path, report = investigate(
-            "vulnerability",
-            context
+            "vulnerability", context, report_context={"windows_msrc": windows}
         )
 
     else:
@@ -1108,24 +1132,34 @@ def run_vulnerability(client):
         )
         analysis = {
             "priority": "informational",
-            "confidence": "high",
+            "confidence": "medium" if new_keys else "high",
             "compromise_status": "not_applicable",
             "priority_reason": "В сравнении снимков нет новых высоких или критических уязвимостей.",
-            "confidence_reason": "Сравнение выполнено по доступным записям Indexer; исчезновение записи не доказывает устранение.",
-            "summary": "Новых высоких и критических уязвимостей в текущем сравнении не обнаружено.",
+            "confidence_reason": (
+                "Сборки сопоставлены с MSRC по данным Syscollector. Давность инвентаризации и наличие ролей неизвестны."
+                if new_keys else
+                "Сравнение выполнено по доступным записям Indexer. Исчезновение записи не доказывает устранение."
+            ),
+            "summary": ("В снимке Wazuh новых находок High и Critical нет. "
+                        f"По MSRC появились пары узел–CVE для проверки: {len(new_keys)}."
+                        if new_keys else
+                        "Новых находок High и Critical в текущем сравнении Wazuh нет."),
             "technical_report": report,
             "structured": True
         }
         path, report = save_report(
-            "vulnerability", analysis, context, {"api_calls": 0}
+            "vulnerability", analysis, {**context, "windows_msrc": windows}, {"api_calls": 0}
         )
 
+    delivered = notify("vulnerability", report, path)
+    if delivered or not (CFG["telegram_enabled"] and CFG.get("telegram_vulnerability", False)):
+        if windows["status"] == "ok" and 0 < windows["checked"] == windows["inventory"]:
+            old_keys = current_keys
+        else:
+            old_keys |= current_keys
     save_state("vulnerabilities", {
-        "updated": stamp(utcnow()),
-        "items": snapshot
+        "updated": stamp(utcnow()), "items": snapshot, "windows_msrc_keys": sorted(old_keys),
     })
-
-    notify("vulnerability", report, path)
 
 def maintenance():
 
