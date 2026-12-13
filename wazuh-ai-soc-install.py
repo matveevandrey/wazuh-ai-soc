@@ -29,7 +29,7 @@ def payload():
     files = [APP / (n + ".py") for n in
              ("soc", "analyst", "reporting", "rich_reporting", "rich_preview", "telegram_format",
               "known_activity", "active_response", "respond_event", "fast_response", "auth_correlation",
-              "patrol_notifications", "vulnerability_feeds", "windows_msrc")]
+              "patrol_notifications", "vulnerability_feeds", "windows_msrc", "package_advisories")]
     files.extend([CLI, CONF / "config.json", CONF / "CONFIG.md", CONF / "policies.json", CONF / "active-response.json",
                   CONF / "vulnerability-feeds.json", CONF / "feed-ca/bdu.pem"])
     files.extend(CONF / "prompts" / (n + ".txt") for n in
@@ -188,7 +188,7 @@ def main():
                             "-p", "SupplementaryGroups=wazuh-mcp-runtime",
                             "-p", "WorkingDirectory=" + str(APP),
                             "-p", "LoadCredential=credentials.json:" + str(CONF / "credentials.json"),
-                            PYTHON, "-B", "-c", "import soc, known_activity; known_activity.profiles(); "
+                            PYTHON, "-B", "-c",  "import soc, known_activity, package_advisories; known_activity.profiles(); "
                             f"assert soc.VERSION == {files[APP / 'VERSION'].decode().strip()!r}; "
                             "assert soc.STATE.is_dir()"], check=True)
             subprocess.run([str(BIN), "version"], check=True)
