@@ -1,6 +1,7 @@
 """Match newly published CVE/BDU records against Syscollector packages."""
 from collections import defaultdict
 from contextlib import contextmanager
+import html
 import json
 from pathlib import Path
 import re
@@ -10,6 +11,10 @@ from vulnerability_feeds import BDU_ID, CVE_ID, json_text, now
 INDEX = "wazuh-states-inventory-packages-*"
 FIELDS = ["agent.id", "agent.name", "package.name", "package.source", "package.vendor",
           "package.type", "package.version"]
+HEADLINE = "ZIMGUARD | Новый бюллетень"
+DETAILS = "\n\nПодробнее\n"
+MESSAGE_LIMIT = 3500
+NO_CVSS = "CVSS отсутствует в данных источника"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS package_advisory_sources (
     source TEXT PRIMARY KEY, publication_floor INTEGER NOT NULL
@@ -222,38 +227,89 @@ def select_records(db, sources, current):
                        sorted({value for value in item.get("cve_ids", []) if cv(value)}) or [key])
             if not (cv(key) or BDU_ID.fullmatch(key)):
                 raise ValueError("Invalid publication identifier")
-            pending.append((identifier, key, aliases, tuple(specs(kind, item))))
+            pending.append((identifier, key, aliases, tuple(specs(kind, item)), cvss_label(kind, item)))
     return pending
 
 
-def plain(value):
-    return " ".join(str(value).split())[:65]
+def plain(value, limit=253):
+    cleaned = " ".join(str(value).split())
+    return cleaned if len(cleaned) <= limit else cleaned[:limit - 1] + "…"
 
 
-def format_advisory(key, aliases, rows):
-    groups = defaultdict(list)
-    for agent, host, package, version, verdict in rows:
-        groups[package, verdict].append((agent, host, version))
-    lines = [key + (f" · {', '.join(aliases[:4])}" if aliases != [key] else "")]
-    for (package, verdict), nodes in sorted(groups.items())[:6]:
-        examples = ", ".join(f"{plain(host)} ({agent}) {plain(version or 'версия неизвестна')}"
-                             for agent, host, version in sorted(nodes)[:2])
-        label = "Версия совпадает" if verdict == "affected" else "Требует проверки"
-        lines.append(f"{plain(package)} · {len(nodes)} узл. · {label}\n{examples}")
-    if len(groups) > 6:
-        lines.append(f"Дополнительно групп: {len(groups) - 6}")
-    lines.append("https://www.cve.org/CVERecord?id=" + key if cv(key) else "https://bdu.fstec.ru/vul")
-    return "\n".join(lines)
+def cvss_label(kind, record):
+    if kind == "bdu":
+        entry = {
+            version: [vector.get("attributes", {}) for section in record["bdu"].get(field, [])
+                      for vector in section.get("vector", [])]
+            for version, field in (("4.0", "cvss4"), ("3", "cvss3"), ("2.0", "cvss"))
+        }
+        source = "БДУ ФСТЭК"
+    else:
+        cna = record["containers"].get("cna", {})
+        entry = {
+            version: [metric[field] for metric in cna.get("metrics", [])
+                      if isinstance(metric.get(field), dict)]
+            for version, field in (("4.0", "cvssV4_0"), ("3.1", "cvssV3_1"),
+                                   ("3.0", "cvssV3_0"), ("2.0", "cvssV2_0"))
+        }
+        provider = cna.get("providerMetadata", {})
+        source = plain(provider.get("shortName") or "CVE List V5", 60)
+    for version, metrics in entry.items():
+        scores = []
+        for metric in metrics:
+            value = metric.get("baseScore", metric.get("score"))
+            if re.fullmatch(r"(?:[0-9](?:\.[0-9])?|10(?:\.0)?)", str(value)):
+                scores.append(float(value))
+        if scores:
+            score = f"{max(scores):.1f}".replace(".", ",")
+            return f"CVSS {version} · {score}/10 · {source}"
+    return NO_CVSS
+
+
+def utf16_length(value):
+    return len(value.encode("utf-16-le")) // 2
+
+
+def format_advisory(key, aliases, rows, cvss=NO_CVSS):
+    labels = {"affected": "Версия совпадает", "review": "Требует проверки"}
+    packages = {row[2] for row in rows}
+    verdicts = {row[4] for row in rows}
+    agents = {row[0] for row in rows}
+    software = plain(next(iter(packages)), 100) if len(packages) == 1 else f"{len(packages)} пакетов"
+    status = labels[next(iter(verdicts))] if len(verdicts) == 1 else "Результат указан для каждого пакета"
+    identifier = key + (f" · {', '.join(aliases[:4])}" if aliases != [key] else "")
+    link = "https://www.cve.org/CVERecord?id=" + key if cv(key) else "https://bdu.fstec.ru/vul"
+    header = "\n".join((HEADLINE, "", identifier, cvss, f"ПО: {software}",
+                        f"Узлов с совпадениями: {len(agents)}", status, link))
+    available = MESSAGE_LIMIT - utf16_length(header + DETAILS) - 60
+    pages, lines, used = [], [], 0
+    for agent, host, package, version, verdict in sorted(rows, key=lambda row: (row[1], row[0], row[2])):
+        detail = f"• {plain(host)} ({plain(agent, 24)}) — {plain(version or 'версия неизвестна', 160)}"
+        if len(packages) > 1:
+            detail += f" · {plain(package, 100)}"
+        if len(verdicts) > 1:
+            detail += f" · {labels[verdict]}"
+        size = utf16_length(detail) + 1
+        if lines and used + size > available:
+            pages.append("\n".join(lines))
+            lines, used = [], 0
+        lines.append(detail)
+        used += size
+    pages.append("\n".join(lines))
+    for index, page in enumerate(pages, 1):
+        part = f"\nСписок узлов · часть {index} из {len(pages)}" if len(pages) > 1 else ""
+        yield header + part + DETAILS + page
 
 
 def enqueue(db, pending, inventory, current):
     # Give explicit version matches precedence over review-only aliases.
-    matched = [(source, key, aliases, list(applicable(rules, inventory)))
-               for source, key, aliases, rules in pending]
+    matched = [(source, key, aliases, list(applicable(rules, inventory)), score)
+               for source, key, aliases, rules, score in pending]
     matched.sort(key=lambda item: (-sum(row[-1] == "affected" for row in item[3]), item[1]))
+    scores_by_cve = {key: score for _, key, _, _, score in matched if cv(key) and score != NO_CVSS}
     cards = []
     with db:
-        for source, key, aliases, rows in matched:
+        for source, key, aliases, rows, score in matched:
             if not db.execute("INSERT OR IGNORE INTO package_advisory_seen VALUES (?,?)",
                               (source, key)).rowcount:
                 continue
@@ -265,20 +321,11 @@ def enqueue(db, pending, inventory, current):
                 if inserted:
                     fresh.append(row)
             if fresh:
-                cards.append(format_advisory(key, aliases, fresh))
-        # Batch publications in bounded plain-text Telegram messages.
-        headline = "ZIMGUARD | Новые бюллетени по установленному ПО"
-        body = headline
-        for card in cards:
-            if len(body) + len(card) + 2 > 1800 and body != headline:
-                db.execute("INSERT INTO package_advisory_outbox(created_at,body) VALUES (?,?)", (current, body))
-                body = headline
-            if len(headline) + len(card) + 2 > 1800:
-                content, _, link = card.rpartition("\n")
-                card = content[:1450] + "\n…\n" + link
-            body += "\n\n" + card
-        if body != headline:
-            db.execute("INSERT INTO package_advisory_outbox(created_at,body) VALUES (?,?)", (current, body))
+                if score == NO_CVSS and len(aliases) == 1:
+                    score = scores_by_cve.get(aliases[0], score)
+                cards.extend(format_advisory(key, aliases, fresh, score))
+        db.executemany("INSERT INTO package_advisory_outbox(created_at,body) VALUES (?,?)",
+                       ((current, card) for card in cards))
     return len(cards)
 
 
@@ -317,6 +364,40 @@ def process_lock(path):
         yield
 
 
+def send_advisory(request, chat_id, body, rich_enabled):
+    from rich_reporting import FALLBACK_CODES, TelegramRejected
+
+    summary, separator, details = body.partition(DETAILS)
+    payload = {"chat_id": chat_id, "text": body, "link_preview_options": {"is_disabled": True}}
+    if separator and summary.startswith(HEADLINE + "\n"):
+        if rich_enabled:
+            def markdown(value):
+                return re.sub(r"([\\`*_{}\[\]<>|~])", r"\\\1", value)
+
+            title, _, rest = summary.partition("\n\n")
+            identifier, _, rest = rest.partition("\n")
+            metadata = [
+                f"[Открыть бюллетень]({line})" if line.startswith("https://") else markdown(line)
+                for line in rest.splitlines()
+            ]
+            rich = (f"**{markdown(title)}**\n\n## {markdown(identifier)}\n\n"
+                    + "\n\n".join(metadata)
+                    + "\n\n<details>\n<summary>Подробнее</summary>\n\n"
+                    + "\n".join("- " + markdown(line.removeprefix("• ")) for line in details.splitlines())
+                    + "\n\n</details>")
+            try:
+                return request("sendRichMessage", {"chat_id": chat_id, "rich_message": {
+                    "markdown": rich, "skip_entity_detection": True,
+                }}).get("message_id")
+            except TelegramRejected as exc:
+                if exc.code not in FALLBACK_CODES:
+                    raise
+        payload.update(parse_mode="HTML", text=html.escape(summary, quote=False)
+                       + "\n\n<b>Подробнее</b>\n<blockquote expandable>"
+                       + html.escape(details, quote=False) + "</blockquote>")
+    return request("sendMessage", payload).get("message_id")
+
+
 def notify_after_import(db, config, database):
     import soc
     from rich_reporting import TelegramRejected
@@ -328,7 +409,7 @@ def notify_after_import(db, config, database):
     with process_lock(Path(database).with_name("package-advisories.lock")):
         db.executescript(SCHEMA)
         pending = select_records(db, sources, now())
-        wanted = {rule[0] for _, _, _, rules in pending for rule in rules}
+        wanted = {rule[0] for _, _, _, rules, _ in pending for rule in rules}
         packages, count = {}, 0
         if wanted:
             with soc.index_client() as client:
@@ -340,9 +421,7 @@ def notify_after_import(db, config, database):
             print(f"Package advisories: delivery uncertain for {uncertain} messages; inspect outbox", flush=True)
 
         def send(body):
-            return soc.telegram_request("sendMessage", {
-                "chat_id": soc.CREDS["telegram_chat"], "text": body,
-                "link_preview_options": {"is_disabled": True},
-            }).get("message_id")
+            return send_advisory(soc.telegram_request, soc.CREDS["telegram_chat"], body,
+                                 soc.CFG.get("telegram_rich_enabled", True))
 
         deliver_pending(db, send, TelegramRejected)

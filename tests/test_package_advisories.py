@@ -7,6 +7,7 @@ RUNTIME = Path(__file__).resolve().parents[1] / "rootfs/opt/wazuh-ai"
 sys.path.insert(0, str(RUNTIME))
 import package_advisories as advisories
 import vulnerability_feeds as feeds
+from rich_reporting import TelegramRejected
 
 
 def cve_payload():
@@ -71,7 +72,7 @@ class AdvisoryTests(unittest.TestCase):
         spec = list(advisories.specs("cve_list_v5", cve_payload()))
         installed = {"exampleagent": {("001", "linux", "exampleagent", "1.1.0-1deb", "example", "deb")}}
         self.assertEqual(next(iter(advisories.applicable(spec, installed)))[-1], "review")
-        advisories.enqueue(self.db, [("cve", "CVE-2026-9000", ["CVE-2026-9000"], spec)],
+        advisories.enqueue(self.db, [("cve", "CVE-2026-9000", ["CVE-2026-9000"], spec, advisories.NO_CVSS)],
                            installed, self.now)
         sent = []
 
@@ -84,3 +85,53 @@ class AdvisoryTests(unittest.TestCase):
         advisories.deliver_pending(self.db, uncertain, ValueError)
         self.assertEqual(len(sent), 1)
         self.assertEqual(self.db.execute("SELECT status FROM package_advisory_outbox").fetchone()[0], "uncertain")
+
+    def test_cvss_and_full_host_list_in_rich_details(self):
+        payload = cve_payload()
+        cna = payload["containers"]["cna"]
+        cna["providerMetadata"] = {"shortName": "VulDB"}
+        cna["metrics"] = [{"cvssV3_1": {"baseScore": 3.3}}, {"cvssV4_0": {"baseScore": 4.8}}]
+        score = advisories.cvss_label("cve_list_v5", payload)
+        self.assertEqual(score, "CVSS 4.0 · 4,8/10 · VulDB")
+        bdu = {"bdu": {"cvss3": [{"vector": [{"attributes": {"score": "7.4"}}]}]}}
+        self.assertEqual(advisories.cvss_label("bdu", bdu), "CVSS 3 · 7,4/10 · БДУ ФСТЭК")
+        rows = [(str(i), f"host-{i}", "squashfs-tools", "1:4.6.1-1", "review") for i in range(6)]
+        key = "CVE-2026-9000"
+        body, = advisories.format_advisory(key, [key], rows, score)
+        calls = []
+
+        def request(method, data):
+            calls.append((method, data))
+            return {"message_id": 42}
+
+        self.assertEqual(advisories.send_advisory(request, 1, body, True), 42)
+        method, data = calls[0]
+        self.assertEqual(method, "sendRichMessage")
+        header, _, details = data["rich_message"]["markdown"].partition("<summary>Подробнее</summary>")
+        self.assertIn("Узлов с совпадениями: 6", header)
+        self.assertIn("4,8/10", header)
+        for i in range(6):
+            self.assertNotIn(f"host-{i}", header)
+            self.assertIn(f"host-{i}", details)
+
+    def test_large_list_keeps_all_rows_in_html_fallback(self):
+        rows = [(str(i), f"host-{i:03d}<&>", "example", "1.1.0", "affected") for i in range(180)]
+        key = "CVE-2026-9000"
+        pages = list(advisories.format_advisory(key, [key], rows))
+        self.assertGreater(len(pages), 1)
+        sent = []
+
+        def request(method, data):
+            if method == "sendRichMessage":
+                raise TelegramRejected(400)
+            self.assertEqual(data["parse_mode"], "HTML")
+            sent.append(data["text"])
+            return {"message_id": 42}
+
+        for page in pages:
+            self.assertLess(advisories.utf16_length(page), 4096)
+            advisories.send_advisory(request, 1, page, True)
+        self.assertEqual(len(sent), len(pages))
+        for i in range(180):
+            self.assertEqual("".join(sent).count(f"host-{i:03d}&lt;&amp;&gt;"), 1)
+        self.assertTrue(all("<blockquote expandable>" in message for message in sent))
