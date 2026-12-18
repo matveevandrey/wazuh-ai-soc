@@ -1099,7 +1099,8 @@ class ReleaseTests(unittest.TestCase):
         async def direct_wait(awaitable, timeout):
             return await awaitable
 
-        with patch.dict(sys.modules, modules), patch.object(asyncio, "wait_for", direct_wait):
+        with patch.dict(sys.modules, modules), patch.object(asyncio, "wait_for", direct_wait), \
+                patch.object(sys, "path", [str(REPO / "tools"), *sys.path]):
             with self.assertRaises(StopIteration) as done:
                 module["answer_dialog"]("http://127.0.0.1:3000", AsyncMock(return_value="token"),
                     {"openai_api_key": "test", "model": "test", "instructions": "Локальный промпт"},
