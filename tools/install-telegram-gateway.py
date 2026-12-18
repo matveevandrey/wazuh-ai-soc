@@ -28,7 +28,7 @@ READ_TOOLS = {
     "get_top_security_threats", "analyze_security_threat",
     # Endpoint inventory and vulnerabilities
     "get_wazuh_agents", "check_agent_health", "get_wazuh_running_agents",
-    "get_agent_processes", "get_agent_ports",
+    "get_agent_processes", "get_agent_ports", "get_agent_packages",
     "get_wazuh_vulnerabilities", "get_wazuh_critical_vulnerabilities",
     "get_wazuh_vulnerability_summary",
     # Manager health and security posture
@@ -293,6 +293,15 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
     async with open_mcp(upstream, token_provider) as (session, _):
         entries = await catalog(session)
         permitted = dialog_tools(entries)
+        if "get_agent_packages" in permitted:
+            instructions += (
+                "\nДля проверки установленной версии пакета или применимости CVE к конкретному узлу "
+                "вызови get_agent_packages с ID агента и точным именем пакета. "
+                "Укажи полную версию, архитектуру и время сканирования, если доступны. "
+                "Подтверждай статус исправления только при сверке с бюллетенем поставщика для этой ОС; "
+                "учитывай редакцию дистрибутива и бэкпорты. Отдельно сообщай об отсутствии пакета "
+                "в инвентаризации, устаревших данных и ошибке запроса."
+            )
         definitions = [
             {"type": "function", "name": name, "description": tool.description or "",
              "parameters": tool.inputSchema, "strict": False}

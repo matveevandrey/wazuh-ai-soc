@@ -1073,8 +1073,8 @@ class ReleaseTests(unittest.TestCase):
         from unittest.mock import AsyncMock
 
         module = runpy.run_path(str(REPO / "tools/install-telegram-gateway.py"))
-        allowed = "get_wazuh_agents"
-        tool = SimpleNamespace(name=allowed, description="Agents", inputSchema={"type": "object"})
+        allowed = "get_agent_packages"
+        tool = SimpleNamespace(name=allowed, description="Packages", inputSchema={"type": "object"})
         blocked = SimpleNamespace(name="block_ip", description="Change", inputSchema={"type": "object"})
         marked_write = SimpleNamespace(name="get_wazuh_statistics",
                                        annotations=SimpleNamespace(readOnlyHint=False))
@@ -1090,7 +1090,7 @@ class ReleaseTests(unittest.TestCase):
             SimpleNamespace(output=[SimpleNamespace(type="function_call", name="block_ip",
                                                    call_id="denied", arguments="{}")]),
             SimpleNamespace(output=[SimpleNamespace(type="function_call", name=allowed,
-                                                   call_id="allowed", arguments='{"agent_id":"008"}')]),
+                                                   call_id="allowed", arguments='{"agent_id":"008","package_name":"bash"}')]),
             SimpleNamespace(output=[], status="completed", output_text="Узел | ОС | IP"),
         ]
         modules = {
@@ -1106,13 +1106,14 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(StopIteration) as done:
                 module["answer_dialog"]("http://127.0.0.1:3000", AsyncMock(return_value="token"),
                     {"openai_api_key": "test", "model": "test", "instructions": "Локальный промпт"},
-                    "Покажи агент 008", "").send(None)
+                    "Проверь версию bash на агенте 008", "").send(None)
         self.assertEqual(done.exception.value, "Узел | ОС | IP")
-        session.call_tool.assert_awaited_once_with(allowed, {"agent_id": "008"})
+        session.call_tool.assert_awaited_once_with(allowed, {"agent_id": "008", "package_name": "bash"})
         arguments = client.responses.create.await_args.kwargs
         self.assertEqual([item["name"] for item in arguments["tools"]], [allowed])
         self.assertFalse(arguments["store"])
-        self.assertEqual(arguments["instructions"], "Локальный промпт")
+        self.assertTrue(arguments["instructions"].startswith("Локальный промпт\n"))
+        self.assertIn("get_agent_packages", arguments["instructions"])
         outputs = [item["output"] for item in arguments["input"] if isinstance(item, dict)
                    and item.get("type") == "function_call_output"]
         self.assertEqual(outputs, ["Функция недоступна в диалоге.", '{"count": 1}'])

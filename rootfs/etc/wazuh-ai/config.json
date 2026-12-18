@@ -34,7 +34,7 @@
   "telegram_patrol_min_priority": "medium",
   "telegram_daily": true,
   "telegram_vulnerability": true,
-  "telegram_package_advisories": true,
+  "telegram_package_advisories": false,
   "telegram_weekly": true,
   "telegram_max_chars": 1800,
   "telegram_summary_chars": 950,

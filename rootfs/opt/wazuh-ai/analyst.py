@@ -19,6 +19,7 @@ TOOLS = {
         "get_alerts_aggregated",
         "search_security_events",
         "get_wazuh_agents",
+        "get_agent_packages",
         "check_agent_health"
     },
     "daily": {
@@ -28,13 +29,15 @@ TOOLS = {
         "get_wazuh_agents",
         "get_wazuh_running_agents",
         "get_wazuh_vulnerability_summary",
+        "get_agent_packages",
         "get_wazuh_statistics"
     },
     "vulnerability": {
         "get_wazuh_vulnerabilities",
         "get_wazuh_critical_vulnerabilities",
         "get_wazuh_vulnerability_summary",
-        "get_wazuh_agents"
+        "get_wazuh_agents",
+        "get_agent_packages"
     },
     "weekly": {
         "get_wazuh_alert_summary",
@@ -42,6 +45,7 @@ TOOLS = {
         "get_wazuh_weekly_stats",
         "get_wazuh_alerts",
         "get_wazuh_agents",
+        "get_agent_packages",
         "get_wazuh_vulnerability_summary"
     }
 }
@@ -342,6 +346,16 @@ async def analyze(
             if not allowed:
                 raise RuntimeError(
                     "No allowed tools available"
+                )
+
+            if "get_agent_packages" in allowed:
+                instructions += (
+                    "\nПри оценке применимости CVE к конкретному узлу проверь нужный пакет "
+                    "через get_agent_packages, если известны ID агента и точное имя пакета. "
+                    "Укажи полную установленную версию, архитектуру и время сканирования, если доступны. "
+                    "Учитывай редакцию дистрибутива и бэкпорты. Подтверждай статус исправления "
+                    "только при сверке с бюллетенем поставщика для этой ОС. "
+                    "Различай отсутствие пакета в инвентаризации, устаревшие данные и ошибку запроса."
                 )
 
             from known_activity import StructuredEvidence, STRUCTURED_TOOLS, ALERT_DETAIL, ALERT_DETAIL_DEF

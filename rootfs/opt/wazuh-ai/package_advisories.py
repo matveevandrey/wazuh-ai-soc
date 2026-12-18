@@ -402,7 +402,10 @@ def notify_after_import(db, config, database):
     import soc
     from rich_reporting import TelegramRejected
 
-    if not soc.CFG.get("telegram_enabled") or not soc.CFG.get("telegram_package_advisories", True):
+    if not soc.CFG.get("telegram_package_advisories", False):
+        print("Package advisories: disabled (telegram_package_advisories=false)", flush=True)
+        return
+    if not soc.CFG.get("telegram_enabled"):
         return
     sources = [entry for entry in config["sources"] if entry.get("enabled", True)
                and entry["type"] in {"bdu", "cve_list_v5"}]

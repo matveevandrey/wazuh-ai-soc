@@ -2,6 +2,8 @@ from pathlib import Path
 import sqlite3
 import sys
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 RUNTIME = Path(__file__).resolve().parents[1] / "rootfs/opt/wazuh-ai"
 sys.path.insert(0, str(RUNTIME))
@@ -43,6 +45,16 @@ class AdvisoryTests(unittest.TestCase):
     def write(self, source, key, payload, published=None):
         feeds.save_record(self.db, source, key, None, published or self.now, self.now, payload)
         self.db.commit()
+
+    def test_disabled_advisories_skip_inventory_and_delivery(self):
+        client = Mock()
+        database = Mock()
+        for config in ({}, {"telegram_package_advisories": False}):
+            soc = SimpleNamespace(CFG={"telegram_enabled": True, **config}, index_client=client)
+            with patch.dict(sys.modules, {"soc": soc}):
+                advisories.notify_after_import(database, None, None)
+        client.assert_not_called()
+        self.assertEqual(database.mock_calls, [])
 
     def test_bootstrap_delta_cross_source_dedup_and_delivery(self):
         self.write("cve", "CVE-2026-9000", cve_payload())
