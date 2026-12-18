@@ -120,6 +120,8 @@ def telegram_summary_text(analysis, summary_limit=950):
     )
 
 def telegram_status_line(analysis, compromise):
+    if analysis.get("hide_compromise"):
+        return ""
     if "vulnerability_coverage" in analysis:
         return f"**Охват проверки:** {analysis['vulnerability_coverage']}"
     return f"**Компрометация:** **{compromise[0]} {compromise[1]}**"

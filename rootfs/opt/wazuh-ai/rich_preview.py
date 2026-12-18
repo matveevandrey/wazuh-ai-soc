@@ -41,6 +41,8 @@ def demo(mode):
     summary, heading, table, technical = rows[mode]
     base.update(summary=('**ТЕСТОВОЕ СООБЩЕНИЕ — демонстрационные данные.**\n\n' + summary + '\n\n## ' + heading + '\n\n' + table + '\n\n## Рекомендации\n\n1. Проверить отображение таблицы.\n2. Раскрыть технический раздел.'), technical_report=technical)
     if mode == 'patrol':
+        base['operator_details'] = ("## Хронология\n\n- 10:15:01 — отказ входа.\n- 10:15:30 — служебный вход."
+                                    "\n\n## Рекомендации\n\n1. Сверить время входа с заявкой пользователя.")
         base['summary'] = ('**ТЕСТОВОЕ СООБЩЕНИЕ — демонстрационные данные.**\n\n'
                            '## Тема: Повторные ошибки входа\n\n' + summary +
                            '\n\nУзел: mail.example.invalid (агент id 008)\n\nСобытия: 17 ошибок входа.'

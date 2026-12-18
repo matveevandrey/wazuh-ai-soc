@@ -22,6 +22,7 @@ PROFILES = CONF / "known-activity"
 
 UTC = timezone.utc
 FIELDS = {
+    "agent_ids": ("agent.id",),
     "agent_names": ("agent.name",), "source_ips": ("data.srcip",),
     "destination_ips": ("data.dstip",), "users": ("data.srcuser", "data.dstuser", "user.name"),
     "process_names": ("data.process.name", "data.process_name", "data.win.eventdata.image"),
@@ -125,7 +126,7 @@ def validate(p):
                 ipaddress.ip_network(item)
             if k in ("source_ips","destination_ips"):
                 ipaddress.ip_address(item)
-            if k in ("rule_ids", "windows_event_ids"):
+            if k in ("rule_ids", "windows_event_ids", "agent_ids"):
                 require(re.fullmatch(r"[0-9]+", str(item)), "Invalid ID in " + k)
             if k == "http_status_codes":
                 require(re.fullmatch(r"[1-5][0-9]{2}", str(item)), "Invalid HTTP status")
@@ -448,7 +449,7 @@ class Window:
         require(uid in identities,"Group and rate snapshot differ")
         return not in_spans(t,spans)
 
-    def evaluate(self,c):
+    def evaluate(self,c,evidence=None):
         if c["rule_id"] == "auth_correlation":
             return c
         filters = [self.soc.time_filter(self.start,self.end),{"term":{"agent.id":c["agent_id"]}},
@@ -460,8 +461,9 @@ class Window:
             and c["rule_id"] in map(str, p["match"]["rule_ids"]) for p in self.ps
         )
         docs = documents(self.client, self.soc.ALERT_INDEX, filters, c["count"],
-                         include_windows_signatures=needs_signatures)
+                         include_windows_signatures=needs_signatures or evidence is not None)
         keep = []
+        kept_ids = []
         changes = {}
         counts = collections.Counter()
         hints = {}
@@ -479,6 +481,7 @@ class Window:
             counts[decision] += 1
             if decision!="skip_ai":
                 keep.append(s)
+                kept_ids.append(uid)
                 for p in context:
                     hints[p["id"]] = p["description"]
         out = None
@@ -500,6 +503,8 @@ class Window:
                 breakdown = syslog_breakdown(keep)
                 if breakdown:
                     out["syslog_breakdown"] = breakdown
+            if evidence is not None:
+                out["selection"] = evidence.add(c["key"], keep, kept_ids)
         self.ledger.update(changes)
         self.counts.update(counts)
         return out
@@ -565,7 +570,7 @@ class McpEventPolicy:
             eligible.append(profile)
         return event_profile_decision(eligible) == "skip_ai"
 
-def plan(soc,client,start,end,now,candidates,seen,state,ps,capacity=100):
+def plan(soc,client,start,end,now,candidates,seen,state,ps,capacity=100,evidence=None):
     ledger = {k:v for k,v in state.get("policy_documents",{}).items() if instant(v)>=start}
     window = Window(soc,client,start,end,ps,ledger)
     selected, receipts = [], []
@@ -575,16 +580,20 @@ def plan(soc,client,start,end,now,candidates,seen,state,ps,capacity=100):
         if c["key"] in done:
             continue
         managed = any(p.get("enabled",True) and c["rule_id"] in map(str,p["match"]["rule_ids"])
+                      and c["agent_id"] in p["match"].get("agent_ids", [c["agent_id"]])
+                      and ("expires" not in p.get("validity", {}) or start < instant(p["validity"]["expires"]))
+                      and ("created" not in p.get("validity", {}) or end > instant(p["validity"]["created"]))
                       for p in ps.values())
         prev = seen.get(c["key"])
         if not managed and prev and (instant(c["latest"])<=instant(prev["latest"])
                 or now-instant(prev["reported"])<timedelta(minutes=soc.CFG["deduplication_minutes"])):
             continue
-        if len(selected)>=capacity:
+        if len(selected)>=capacity or (selected and evidence is not None and
+                evidence.batch_full(selected, c, soc.CFG["max_initial_context_chars"])):
             more = True
             break
         try:
-            out = window.evaluate(c)
+            out = window.evaluate(c,evidence)
         except Exception as e:
             soc.LOG.warning("Policy evaluation incomplete, forwarding original group %s (%s)",
                             c["key"],type(e).__name__)
@@ -606,7 +615,7 @@ def plan(soc,client,start,end,now,candidates,seen,state,ps,capacity=100):
                           "policy_batch_done":sorted(done) if more else [],
                           "policy_batch_end":end.isoformat() if more else None},dict(window.counts)
 
-def live_plan(soc,client,start,end,now,candidates,seen,state):
+def live_plan(soc,client,start,end,now,candidates,seen,state,evidence=None):
     try:
         ps = profiles()
     except Exception as e:
@@ -616,7 +625,7 @@ def live_plan(soc,client,start,end,now,candidates,seen,state):
                                                if c["rule_id"]!="auth_correlation"]},
                           "enabled":True,"id":"fallback","action":"context_only",
                           "description":"","validity":{"expires":"1970-01-01T00:00:00Z"}}}
-    result = plan(soc,client,start,end,now,candidates,seen,state,ps)
+    result = plan(soc,client,start,end,now,candidates,seen,state,ps,evidence=evidence)
     soc.LOG.info("Policy decisions pending checkpoint: %s",json.dumps(result[3],sort_keys=True))
     return result[:3]
 
@@ -632,7 +641,7 @@ id уникален. name и description обязательны. comment — п�
 
 В match укажите rule_ids и хотя бы одно дополнительное условие. Поля соединяются по И,
 значения массива по ИЛИ. source_ips и source_networks образуют одно объединение.
-Поддерживаются agent_names, destination_ips, http_methods, url_paths, http_status_codes,
+Поддерживаются agent_ids (строки с ведущими нулями), agent_names, destination_ips, http_methods, url_paths, http_status_codes,
 url_query (объект с массивами строк), users и process_names. Сопоставление точное,
 чувствительно к регистру. Для стандартного web-декодера используются data.protocol,
 data.url и data.id. Неоднозначные значения проигрывают проверку. Путь отделён от строки запроса.

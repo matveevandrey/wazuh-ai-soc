@@ -327,9 +327,7 @@ def _patrol_summary(summary, technical, agents=None):
         if len(remaining) > 2:
             names.append(f'ещё {len(remaining) - 2}')
         label = 'Другие кандидаты' if primary else 'Кандидаты патруля'
-        visible.append(f'**{label}:** {clean_markdown(", ".join(names))} · оценки в подробностях.')
-    if re.search(r'^## Активная реакция\s*\n+Данные об активной реакции недоступны', technical, re.M):
-        visible.append('**Активная реакция.** Данные недоступны.')
+        visible.append(f'**{label}:** {clean_markdown(", ".join(names))}')
     return title, '\n\n'.join(visible), technical
 
 
@@ -358,13 +356,15 @@ def _vulnerability_summary(summary, technical):
 
 
 def patrol_observation_text(analysis):
-    lines = []
-    for field, label in (('investigation_coverage', 'Выборка для AI'),
-                         ('response_observation', 'Активная реакция')):
-        value = clean_markdown(analysis.get(field))
-        if value:
-            lines.append(f'**{label}:** {value}\n\n')
-    return ''.join(lines)
+    value = clean_markdown(analysis.get("operator_response"))
+    return f'**Активная реакция:** {value}\n\n' if value else ''
+
+
+def patrol_view(analysis):
+    from patrol_notifications import operator_text
+    return dict(analysis, summary=operator_text(analysis.get("summary") or ""),
+                technical_report=operator_text(analysis.get("operator_details") or ""),
+                priority_reason="", confidence_reason="")
 
 
 def vulnerability_feed_table(analysis):
@@ -410,6 +410,8 @@ def vulnerability_feed_table(analysis):
 
 
 def render_markdown(mode, analysis, cfg=None, now=None):
+    if mode == "patrol":
+        analysis = patrol_view(analysis)
     cfg=cfg or {}
     max_total=max(8000,min(30000,int(cfg.get('telegram_rich_max_chars',30000))))
     max_visible=max(1000,min(6000,int(cfg.get('telegram_rich_visible_chars',5000))))
@@ -450,12 +452,13 @@ def render_markdown(mode, analysis, cfg=None, now=None):
     if actions:
         technical = "## Рекомендации\n\n" + actions + "\n\n" + technical
     if mode == 'patrol':
-        title, summary, technical = _patrol_summary(summary, technical, analysis.get('patrol_agents'))
+        title, summary, _ = _patrol_summary(summary, "", analysis.get('patrol_agents'))
         head = (f'*ZIMGUARD | SOC · {now:%d.%m.%Y %H:%M} МСК*\n\n'
                 f"# {('🔎 ' + title) if title else LABELS[mode]}\n\n"
                 f'**Приоритет:** {priority[0]} {priority[1]}\n\n'
-                f'**Уверенность AI:** {confidence[0]} {confidence[1]}\n\n'
-                f'**Компрометация:** {compromise[0]} {compromise[1]}\n\n')
+                f'**Уверенность AI:** {confidence[0]} {confidence[1]}\n\n')
+        if analysis.get("compromise_status") != "not_applicable":
+            head += f'**Компрометация:** {compromise[0]} {compromise[1]}\n\n'
         head += patrol_observation_text(analysis)
         summary = summary or 'Краткое заключение отсутствует.'
         max_visible = min(max_visible, 1200)
@@ -542,7 +545,7 @@ def deliver(mode, analysis, cfg, chat_id, request, log, now=None):
             log.info('Telegram rich delivered mode=%s message_id=%s', mode, sent.get('message_id'))
             return 'rich'
     # Preserve 1.2's fallback behavior: summary and serious technical report only.
-    safe = dict(analysis)
+    safe = patrol_view(analysis) if mode == "patrol" else dict(analysis)
     if not safe.get('structured'):
         safe['summary'] = 'Не удалось получить корректное структурированное заключение AI. Требуется ручная проверка.'
         safe['technical_report'] = ''
@@ -555,10 +558,12 @@ def deliver(mode, analysis, cfg, chat_id, request, log, now=None):
     if actions:
         safe["technical_report"] = actions + "\n\n" + safe["technical_report"]
     if mode == 'patrol' and safe.get('structured'):
-        _, safe["summary"], safe["technical_report"] = _patrol_summary(safe["summary"], safe["technical_report"],
-                                                                       safe.get("patrol_agents"))
+        title, safe["summary"], _ = _patrol_summary(safe["summary"], "", safe.get("patrol_agents"))
+        if title:
+            safe["summary"] = title + "\n\n" + safe["summary"]
     if mode == 'patrol':
         safe["summary"] = patrol_observation_text(safe) + safe["summary"]
+        safe["hide_compromise"] = safe.get("compromise_status") == "not_applicable"
     if mode == 'vulnerability':
         safe.setdefault("vulnerability_coverage", "Данные об охвате недоступны.")
         safe["vulnerability_coverage"] = remove_links(safe["vulnerability_coverage"])
@@ -575,7 +580,7 @@ def deliver(mode, analysis, cfg, chat_id, request, log, now=None):
                   if mode == 'vulnerability' else '<b>Компрометация:</b> ' + compromise)
         base = ('<b>ZIMGUARD | SOC</b>\n<b>' + html.escape(LABELS[mode]) + '</b>\n\n'
                 + '<b>Приоритет:</b> ' + priority + '\n<b>Уверенность AI:</b> ' + confidence
-                + '\n' + status + '\n\n')
+                + ('' if safe.get('hide_compromise') else '\n' + status) + '\n\n')
         suffix = '\n\n<i>Резюме сокращено.</i>'
         room = limit - utf16_length(base + suffix)
         escaped, used = [], 0
@@ -590,7 +595,7 @@ def deliver(mode, analysis, cfg, chat_id, request, log, now=None):
     message_id = sent.get('message_id')
     log.info('Telegram HTML summary delivered mode=%s message_id=%s', mode, message_id)
     if (isinstance(message_id, int) and safe.get('priority') in cfg.get('telegram_full_report_priorities', ['critical', 'high']) and safe.get('technical_report')):
-        technical = telegram_technical_preamble(safe)
+        technical = safe["technical_report"] if mode == "patrol" else telegram_technical_preamble(safe)
         detail_limit = max(500, min(3800, int(cfg.get('telegram_full_report_max_chars', 3800))))
         for part in _safe_fallback_messages(technical, 'ПОЛНЫЙ ТЕХНИЧЕСКИЙ ОТЧЁТ', detail_limit):
             reply = request('sendMessage', {'chat_id': chat_id, 'text': part, 'parse_mode': 'HTML', 'disable_web_page_preview': True,

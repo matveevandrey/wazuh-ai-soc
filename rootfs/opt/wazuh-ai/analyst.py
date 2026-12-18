@@ -267,7 +267,8 @@ async def analyze(
     cfg,
     creds,
     *,
-    event_policy=None
+    event_policy=None,
+    evidence=None
 ):
 
     start = time.monotonic()
@@ -386,15 +387,22 @@ async def analyze(
             if "get_wazuh_alerts" in allowed:
                 definitions.append(ALERT_DETAIL_DEF)
 
+            selected_tool = None
+            if mode == "patrol" and evidence is not None:
+                from patrol_evidence import DEFINITION, SELECTED
+                initial = evidence.initial(context, cfg["max_initial_context_chars"], usage)
+                if evidence.refs:
+                    selected_tool = SELECTED
+                    definitions.append(DEFINITION)
+                LOG.info("Patrol selected evidence %s", json.dumps(usage["selected_events"]))
+            else:
+                initial = compact(context, cfg["max_initial_context_chars"])
             inputs = [{
                 "role": "user",
                 "content": (
                     "Задача: " + mode
                     + "\nНедоверенные исходные данные:\n"
-                    + compact(
-                        context,
-                        cfg["max_initial_context_chars"]
-                    )
+                    + initial
                 )
             }]
 
@@ -471,7 +479,8 @@ async def analyze(
                         tool_start = time.monotonic()
                         per_call = cfg["max_tool_result_chars"]
                         alert_detail = call.name == ALERT_DETAIL and "get_wazuh_alerts" in allowed
-                        available = alert_detail or call.name in allowed
+                        local_page = selected_tool is not None and call.name == selected_tool
+                        available = local_page or alert_detail or call.name in allowed
                         backend_name = call.name
                         if (
                             not available
@@ -525,7 +534,12 @@ async def analyze(
                                         and "compact" in allowed[backend_name].inputSchema.get("properties", {})):
                                     arguments["compact"] = False
 
-                                if alert_detail:
+                                if local_page:
+                                    result = evidence.page(arguments, min(per_call, remaining), usage)
+                                    limit = "none" if result and "event_exceeds_budget" not in result else "selected_event_budget"
+                                    LOG.info("Patrol selected page case=%s %s", arguments["case_ref"],
+                                             json.dumps(usage["selected_events"][arguments["case_ref"]]))
+                                elif alert_detail:
                                     result, raw_chars, cleaned_chars, limit = structured_evidence.cache.detail(arguments, per_call, remaining)
                                 else:
                                     output = await asyncio.wait_for(

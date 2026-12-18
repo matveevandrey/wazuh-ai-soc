@@ -48,11 +48,8 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(sys, "path", [str(runtime), *sys.path]):
             rich = runpy.run_path(str(runtime / "rich_reporting.py"))
         rendered = rich["render_markdown"]("patrol", {**card, "structured": True, "summary": "Вывод."})
-        visible, details = rendered.split("<details>", 1)
-        self.assertIn("**Выборка для AI:** 15 из 355.", visible)
-        self.assertNotIn("20 → 15", visible)
-        self.assertIn("Этап пропущен по уверенности", visible)
-        self.assertIn("max_tool_result_chars", details)
+        for value in ("<details>", "Выборка для AI", "20 → 15", "Этап пропущен", "max_tool_result_chars"):
+            self.assertNotIn(value, rendered)
         for found, sent, expected in (
             (1, 1, "1 из 1."),
             (100, 0, "0 из 100."),
@@ -1405,7 +1402,11 @@ class ReleaseTests(unittest.TestCase):
                     card = sender.call_args_list[0].args[1]["text"]
                     for label in (heading,scale,status,"🟠 ВЫСОКИЙ"):
                         self.assertIn(label,card)
-                    self.assertIn(scale,sender.call_args_list[-1].args[1]["text"])
+                    if mode == "patrol":
+                        self.assertIn("Хронология", sender.call_args_list[-1].args[1]["text"])
+                        self.assertNotIn("Обоснование", sender.call_args_list[-1].args[1]["text"])
+                    else:
+                        self.assertIn(scale,sender.call_args_list[-1].args[1]["text"])
 
     def test_four_offline_rich_previews(self):
         folder = INSTALL["TREE"] / "opt/wazuh-ai"
@@ -1434,7 +1435,7 @@ class ReleaseTests(unittest.TestCase):
                     self.assertIn("<table bordered striped compact>", front)
                 self.assertNotIn("Рекомендации", front)
                 self.assertIn("<summary>Показать ещё</summary>", details)
-                self.assertIn("Проверить отображение таблицы", details)
+                self.assertIn("Сверить время входа" if mode == "patrol" else "Проверить отображение таблицы", details)
             daily = rich_preview.demo("daily")
             daily["summary"] = (
                 "Заключение за сутки.\n\n| Показатель | Значение |\n| --- | ---: |\n"
@@ -1475,6 +1476,7 @@ class ReleaseTests(unittest.TestCase):
                 "## Ограничения\n\nПроверено 18 из 37 событий.\n\n"
                 "## Рекомендации\n\n1. Сверить журналы."
             )
+            sample["operator_details"] = "## Рекомендации\n\n1. Сверить журналы."
             front, details = rich_preview.render_markdown("patrol", sample, now=instant).split("<details>")
             self.assertIn("**Узел:** app.example.invalid (агент id 201)", front)
             self.assertIn("## Заключение\n\n> Зафиксировано шесть ошибок сегментации.", front)
@@ -1485,6 +1487,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("1. Сверить журналы.", details)
             sample = rich_preview.demo("patrol")
             sample.update(summary="Факт.\n\n| Сервер | Что проверить |\n|---|---|\n| SQL01 | Доступ к БД |\n\n1. Сверить журналы.",technical_report="")
+            sample["operator_details"] = "## Доказательства\n\nSQL01 — Доступ к БД\n\n## Рекомендации\n\n1. Сверить журналы."
             front, details = rich_preview.render_markdown("patrol",sample,now=instant).split("<details>")
             self.assertNotIn("SQL01", front)
             self.assertIn("SQL01", details)

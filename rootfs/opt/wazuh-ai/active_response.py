@@ -183,7 +183,7 @@ def http_evidence(soc, field, event):
     return {"http_method": method, "http_status": status, "request_path": soc.clean_report(target)[:160]}
 
 
-def collect(soc, context, cfg, networks, now):
+def collect(soc, context, cfg, networks, now, evidence=None):
     from known_activity import documents, field, matches, profiles
     lower = utc(context["start"])
     upper = min(utc(context["end"]), now)
@@ -204,8 +204,10 @@ def collect(soc, context, cfg, networks, now):
             docs = documents(client, soc.ALERT_INDEX, [
                 soc.time_filter(lower, upper), {"term": {"agent.id": agent}},
                 {"term": {"rule.id": rule}}, {"exists": {"field": "data.srcip"}}
-            ], extra_source=HTTP_FIELDS_SOURCE)
-            for row in docs.values():
+            ], extra_source=HTTP_FIELDS_SOURCE, include_windows_signatures=True)
+            for uid, row in docs.items():
+                if evidence is not None and uid not in evidence.kept_ids:
+                    continue
                 # Known activity is insufficient evidence for a shared firewall action.
                 if any(matches(profile, row, special) for profile in known_profiles):
                     continue
@@ -508,7 +510,7 @@ def period_summary(context, analysis, usage, path):
                    count, period=True)
 
 
-def review(soc, mode, context, analysis, usage):
+def review(soc, mode, context, analysis, usage, *, evidence=None):
     config_path = soc.CONF / "active-response.json"
     if mode not in {"patrol", "daily", "weekly"} or not config_path.exists():
         if mode == "patrol":
@@ -532,7 +534,7 @@ def review(soc, mode, context, analysis, usage):
         if not STATE.parent.is_dir():
             raise OSError("Blocklist directory is unavailable")
         now = datetime.now(timezone.utc)
-        groups = collect(soc, context, cfg, networks, now)
+        groups = collect(soc, context, cfg, networks, now, evidence=evidence)
         if not groups:
             usage["active_response"] = {"status": "no_eligible_evidence"}
             return

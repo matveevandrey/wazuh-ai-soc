@@ -10,7 +10,7 @@ id уникален. name и description обязательны. comment — п�
 
 В match укажите rule_ids и хотя бы одно дополнительное условие. Поля соединяются по И,
 значения массива по ИЛИ. source_ips и source_networks образуют одно объединение.
-Поддерживаются agent_names, destination_ips, http_methods, url_paths, http_status_codes,
+Поддерживаются agent_ids (строки с ведущими нулями), agent_names, destination_ips, http_methods, url_paths, http_status_codes,
 url_query (объект с массивами строк), users и process_names. Сопоставление точное,
 чувствительно к регистру. Для стандартного web-декодера используются data.protocol,
 data.url и data.id. Неоднозначные значения проигрывают проверку. Путь отделён от строки запроса.

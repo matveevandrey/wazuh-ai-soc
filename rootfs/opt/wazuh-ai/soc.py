@@ -783,7 +783,7 @@ def clean_report(text):
         "[REDACTED]", text
     )
 
-def investigate(mode, context, *, report_context=None):
+def investigate(mode, context, *, report_context=None, evidence=None):
 
     instructions = (
         (CONF / "prompts/system.txt").read_text()
@@ -796,7 +796,7 @@ def investigate(mode, context, *, report_context=None):
     from known_activity import McpEventPolicy
     event_policy = McpEventPolicy(sys.modules[__name__])
     raw_report, usage = asyncio.run(
-        analyze(mode, context, instructions, CFG, CREDS, event_policy=event_policy)
+        analyze(mode, context, instructions, CFG, CREDS, event_policy=event_policy, evidence=evidence)
     )
     analysis = parse_ai_report(raw_report)
     if not analysis.get("structured"):
@@ -815,11 +815,17 @@ def investigate(mode, context, *, report_context=None):
     if cards:
         analysis["technical_report"] += "\n\n" + cards
     from active_response import review
-    review(sys.modules[__name__], mode, context, analysis, usage)
+    review(sys.modules[__name__], mode, context, analysis, usage, evidence=evidence)
     return save_report(mode, analysis, {**context, **(report_context or {})}, usage)
 
 
 def run_patrol(client):
+    from patrol_evidence import SelectedEvents
+    with SelectedEvents(clean) as evidence:
+        return _run_patrol(client, evidence)
+
+
+def _run_patrol(client, evidence):
 
     now = utcnow()
 
@@ -877,7 +883,7 @@ def run_patrol(client):
     }
 
     selected, more, policy_state = live_plan(
-        sys.modules[__name__], client, start, end, now, candidates, seen, state
+        sys.modules[__name__], client, start, end, now, candidates, seen, state, evidence=evidence
     )
 
     LOG.info(
@@ -912,7 +918,7 @@ def run_patrol(client):
 
     path, report = investigate(
         "patrol",
-        context
+        context, evidence=evidence
     )
 
     new_checkpoint = checkpoint if more else end

@@ -1,0 +1,21 @@
+{
+  "id": "temporary-smartcard",
+  "name": "Временное исключение ошибок перечисления считывателей",
+  "description": "Согласованный дефект приложения. Указать номер заявки, узел и срок до включения.",
+  "enabled": false,
+  "action": "skip_ai",
+  "match": {
+    "agent_ids": ["999"],
+    "agent_names": ["host.example.invalid"],
+    "rule_ids": ["61061"],
+    "windows_channels": ["Application"],
+    "windows_providers": ["pcsc"],
+    "windows_event_ids": [100],
+    "windows_error_signatures": [
+      {"operation": "SCardListReaders", "code": "0x8010001D"},
+      {"operation": "SCardListReaders", "code": "0x8010001E"}
+    ]
+  },
+  "limits": {"max_rule_level": 10},
+  "validity": {"created": "2026-01-01T00:00:00+03:00", "expires": "2026-01-08T00:00:00+03:00"}
+}

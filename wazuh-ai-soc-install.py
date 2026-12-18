@@ -29,7 +29,7 @@ def payload():
     files = [APP / (n + ".py") for n in
              ("soc", "analyst", "reporting", "rich_reporting", "rich_preview", "telegram_format",
               "known_activity", "active_response", "respond_event", "fast_response", "auth_correlation",
-              "patrol_notifications", "vulnerability_feeds", "windows_msrc", "package_advisories")]
+              "patrol_notifications", "patrol_evidence", "vulnerability_feeds", "windows_msrc", "package_advisories")]
     files.extend([CLI, CONF / "config.json", CONF / "CONFIG.md", CONF / "policies.json", CONF / "active-response.json",
                   CONF / "vulnerability-feeds.json", CONF / "feed-ca/bdu.pem"])
     files.extend(CONF / "prompts" / (n + ".txt") for n in
@@ -37,7 +37,7 @@ def payload():
                   "fast-response", "patrol-active-response"))
     files.extend(CONF / "known-activity" / n for n in
                  ("activesync.json", "zabbix-dashboard-refresh.json", "zabbix-jsrpc.json", "cryptopto.json",
-                  "README.md", "examples.json.example", "template.json.example"))
+                  "README.md", "examples.json.example", "template.json.example", "temporary-smartcard.json.example"))
     files.extend(UNITS / ("wazuh-ai-" + n + ".service") for n in MODES)
     files.extend(UNITS / ("wazuh-ai-" + n + ".timer") for n in (*TIMED, "vulnerability-feeds"))
     result = {p: (TREE / p.relative_to("/")).read_bytes() for p in files}

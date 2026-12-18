@@ -11,6 +11,39 @@ INCOMPLETE = "assessment_incomplete"
 DIGEST_REASONS = {DEFERRED, INCOMPLETE}
 PRIORITIES = {"informational": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 EVENT_QUERIES = {"get_wazuh_alerts", "search_security_events"}
+DIAGNOSTIC = re.compile(
+    r"\b(?:MCP|МСР|recovered_mcp|partial_mcp|unreadable_mcp|mcp_\w+|max_(?:total_)?tool_\w+|"
+    r"total_matches|selected_group_count|skipped_by_policy|high_event_rate|skip_ai|context_only|"
+    r"get_wazuh_alerts|search_security_events|get_selected_events|case_ref|next_offset)\b"
+    r"|(?:received|sent|limit|raw_chars|sent_chars)\s*[:=]|предел страницы|охват исходных событий"
+    r"|выборка для AI|исключен[оы] профил|исключены политик|локальн\w+ анализатор", re.I
+)
+
+
+def operator_text(text):
+    """Keep operational prose. Diagnostic details belong in saved reports."""
+    return "\n".join(line for line in text.splitlines() if not DIAGNOSTIC.search(line)).strip()
+
+
+def operator_details(item, conclusion, clean):
+    seen = {conclusion.casefold()}
+    blocks = []
+    for key, title in (("timeline", "Хронология"), ("evidence", "Доказательства"),
+                       ("impact_limit", "Что влияет на решение"), ("actions", "Рекомендации")):
+        rows = item.get(key)
+        if not isinstance(rows, list):
+            continue
+        lines = []
+        for value in rows[:5]:
+            if not isinstance(value, str):
+                continue
+            text = " ".join(operator_text(clean(value)).split())[:400]
+            if text and text.casefold() not in seen:
+                seen.add(text.casefold())
+                lines.append((f"{len(lines)+1}. " if key == "actions" else "- ") + text)
+        if lines:
+            blocks.append("## " + title + "\n\n" + "\n".join(lines))
+    return "\n\n".join(blocks)
 REACTION_STATUS = {
     "not_configured": "Настройки реакции отсутствуют.",
     "disabled": "Активная реакция отключена.",
@@ -85,6 +118,18 @@ def add_patrol_observations(analysis, usage, candidates=None):
         coverage = "Отдельной выборки нет." if scopes is not None else "Выборка недоступна."
     analysis["investigation_coverage"] = coverage
     analysis["response_observation"] = response_observation(usage.get("active_response", {}), scopes)
+    reaction = usage.get("active_response", {})
+    notices = []
+    for row in reaction.get("decisions", []):
+        if scopes is not None and alert_scope(row) not in scopes:
+            continue
+        if row.get("status") == "published" and row.get("ip"):
+            notices.append(f"{row['ip']} опубликован в списке SOC на {row.get('timeout', 'заданный срок')}.")
+        elif row.get("status") == "fetch_limit":
+            notices.append("Список SOC заполнен. Требуется проверка публикации.")
+    if reaction.get("status") == "error":
+        notices.append("Проверьте работу активной реакции.")
+    analysis["operator_response"] = " ".join(dict.fromkeys(notices))
     details = []
     if queries:
         details = ["| Запрос | Найдено | MCP → AI | Ограничение |", "| --- | ---: | ---: | --- |"]
@@ -154,7 +199,7 @@ def case_conclusion(summary):
         conclusion = re.split(r"\s+(?:\*\*)?(?:Узел|Период|События|Источник)\s*:", plain, maxsplit=1, flags=re.I)[0]
         if conclusion.strip():
             return " ".join(conclusion.split())[:600]
-    return "Оценка случая приведена в подробностях."
+    return "Требуется ручная оценка события."
 
 
 def prepare_cases(config, analysis, raw, context, usage, clean):
@@ -191,7 +236,7 @@ def prepare_cases(config, analysis, raw, context, usage, clean):
             if not isinstance(value, str):
                 return []
             fields[field] = clean(value.strip()).strip()
-        if (not all(fields[key] for key in ("title", "summary", "technical_report"))
+        if (not all(fields[key] for key in ("title", "summary"))
                 or (len(refs) > 1 and not fields["connection_reason"])):
             return []
         rows = [by_ref[ref] for ref in refs]
@@ -201,8 +246,9 @@ def prepare_cases(config, analysis, raw, context, usage, clean):
             name = row.get("agent_name") or (row.get("sample", {}).get("agent") or {}).get("name")
             hosts[agent] = clean(str(name)) if name else hosts.get(agent, "unknow")
         node = ", ".join(f"{host} (агент id {agent})" for agent, host in hosts.items())
-        title = " ".join(fields["title"].split()).lstrip("# ").removeprefix("Тема:").strip()[:100]
-        conclusion = case_conclusion(fields["summary"])
+        title = " ".join(operator_text(fields["title"]).split()).lstrip("# ").removeprefix("Тема:").strip()[:100]
+        title = title or "События безопасности"
+        conclusion = case_conclusion(operator_text(fields["summary"]))
         header = [f"## Тема: {title}", f"Узел: {node}"]
         if context.get("start") and context.get("end"):
             start, end = [datetime.fromisoformat(context[key]) for key in ("start", "end")]
@@ -229,6 +275,7 @@ def prepare_cases(config, analysis, raw, context, usage, clean):
             "confidence": confidence if confidence in ("low", "medium", "high") else "undetermined",
             "compromise_status": compromise if compromise in ("confirmed", "likely", "not_confirmed", "unlikely", "not_applicable") else "undetermined",
             "summary": summary, "technical_report": technical,
+            "operator_details": operator_details(item, conclusion, clean),
             "digest_line": f"{node} — {title}. {conclusion}",
         }
         add_patrol_observations(case, usage, rows)
