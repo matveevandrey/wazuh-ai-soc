@@ -16,6 +16,12 @@ with patch.object(sys, "path", [str(TOOLS), *sys.path]):
 gateway = runpy.run_path(str(TOOLS / "install-telegram-gateway.py"))
 
 
+def review(**changes):
+    result = dict(scope="ok", coverage="ok", consistency="ok", summary="Проверено")
+    result.update(changes)
+    return NS(output=[], status="completed", output_text=json.dumps(result, ensure_ascii=False))
+
+
 def inventory():
     rows = [{"id": f"{i:03}", "name": f"host-{i}", "ip": "192.0.2.1", "status": "active",
              "os": {"platform": "debian", "major": "11" if i in (84, 175, 266) else "12"},
@@ -147,7 +153,7 @@ class Tests(unittest.TestCase):
             return NS(status="completed", output=[NS(type="function_call", name=fn, arguments=json.dumps(args), call_id=fn)])
         client.responses.create.side_effect = [
             call(name, {"limit": 1000}), call(local.NAME, DEBIAN),
-            NS(output=[], status="completed", output_text="READY"),
+            NS(output=[], status="completed", output_text="Выбрано 3 строки"), review(),
             NS(output=[], status="completed", output_text="3 хоста")]
         answer = gateway["answer_dialog"]
         with patch.dict(sys.modules, {"openai": NS(AsyncOpenAI=lambda **kwargs: client)}), \
@@ -159,7 +165,8 @@ class Tests(unittest.TestCase):
         second = client.responses.create.await_args_list[1].kwargs
         self.assertIn(local.TOOL, second["tools"])
         last = client.responses.create.await_args.kwargs
-        self.assertEqual(json.loads(last["input"][-1]["output"])["matched"], 3)
+        outputs = [c["output"] for c in last["input"] if isinstance(c, dict) and "output" in c]
+        self.assertEqual(json.loads(outputs[-1])["matched"], 3)
         self.assertNotIn("discard", str(last["input"]))
         self.assertEqual(second["max_output_tokens"], 3500)
         self.assertEqual(last["max_output_tokens"], 16000)
@@ -169,6 +176,64 @@ class Tests(unittest.TestCase):
         self.assertEqual(state["available_datasets"][0]["received"], 267)
         self.assertEqual(state["total_tool_chars_remaining"], 120000 - len(second["input"][-1]["output"]))
         self.assertNotIn("Debian", second["instructions"])
+
+
+class Typing(unittest.IsolatedAsyncioTestCase):
+    async def test_typing_refresh_and_stop_before_reply(self):
+        started = asyncio.Event()
+        actions = []
+        tasks = []
+
+        async def call(method, payload, **kwargs):
+            actions.append(method)
+            if method == "sendChatAction":
+                tasks.append(asyncio.current_task())
+                self.assertEqual(payload, {"action": "typing", "chat_id": -10, "message_thread_id": 41})
+                if len(tasks) == 2:
+                    started.set()
+                    await asyncio.Event().wait()
+            return {}
+
+        async def dialog(*args):
+            await started.wait()
+            return "OK"
+
+        message = {"chat": {"id": -10}, "from": {"id": 5}, "message_id": 77,
+                   "text": "@bot вопрос", "is_topic_message": True, "message_thread_id": 41}
+        with patch.object(asyncio, "sleep", AsyncMock()) as delay:
+            await asyncio.wait_for(gateway["handle"]({"message": message}, call, -10, "bot",
+                                                     None, dialog, (5,)), 2)
+        self.assertTrue(3 < delay.await_args.args[0] <= 4)
+        self.assertEqual(actions, ["sendChatAction", "sendChatAction", "sendRichMessage"])
+        self.assertTrue(tasks[0].done())
+
+    async def test_status_error_does_not_break_answer(self):
+        async def dialog(*args):
+            await asyncio.sleep(0)
+            return "OK"
+
+        call = AsyncMock(side_effect=[gateway["TelegramError"](429), {}])
+        message = {"chat": {"id": -10}, "from": {"id": 5}, "message_id": 77, "text": "@bot вопрос"}
+        with self.assertLogs(gateway["LOG"], "WARNING"):
+            await gateway["handle"]({"message": message}, call, -10, "bot", None, dialog, (5,))
+        self.assertEqual([a.args[0] for a in call.await_args_list], ["sendChatAction", "sendRichMessage"])
+        self.assertNotIn("message_thread_id", call.await_args_list[0].args[1])
+
+    async def test_dialog_timeout_stops_typing(self):
+        tasks = []
+
+        async def dialog(*args):
+            await asyncio.sleep(0)
+            raise asyncio.TimeoutError()
+
+        async def call(method, payload, **kwargs):
+            if method == "sendChatAction":
+                tasks.append(asyncio.current_task())
+            return {}
+        message = {"chat": {"id": -10}, "from": {"id": 5}, "message_id": 77, "text": "@bot вопрос"}
+        with self.assertLogs(gateway["LOG"], "WARNING"):
+            await gateway["handle"]({"message": message}, call, -10, "bot", None, dialog, (5,))
+        self.assertTrue(tasks[0].done())
 
 
 class Rounds(unittest.TestCase):
@@ -212,11 +277,13 @@ class Rounds(unittest.TestCase):
 
     def test_explanation_and_usage(self):
         q = "Чем отличается событие от инцидента?"
-        result = self.run_dialog(q, [self.text("READY"), self.text("Пояснение")])
+        result = self.run_dialog(q, [self.text("Тезис"), review(), self.text("Пояснение")])
         self.assertEqual(result, "Пояснение")
         self.session.call_tool.assert_not_awaited()
-        self.assertEqual([s["phase"] for s in self.states], ["work", "final"])
-        self.assertEqual(self.logs.count("Telegram LLM round="), 2)
+        self.assertEqual([s["phase"] for s in self.states], ["work", "verify", "final"])
+        self.assertEqual(self.logs.count("Telegram LLM round="), 3)
+        self.assertTrue(self.calls[1]["text"]["format"]["strict"])
+        self.assertNotIn("text", self.calls[-1])
         self.assertIn("input_tokens=42 cached_tokens=4 output_tokens=15 reasoning_tokens=8", self.logs)
         for secret in (q, "test-key", "private-quote", result):
             self.assertNotIn(secret, self.logs)
@@ -224,7 +291,7 @@ class Rounds(unittest.TestCase):
     def test_long_table_and_call_cap(self):
         table = "| ID | Событие |\n| --- | --- |\n" + "\n".join(
             f"| {n} | Событие {n} |" for n in range(400))
-        result = self.run_dialog("Покажи все события таблицей", [self.tool(), self.text(table)],
+        result = self.run_dialog("Покажи все события таблицей", [self.tool(), review(), self.text(table)],
                                  {"max_tool_calls": 1, "max_output_tokens": 511,
                                   "final_max_output_tokens": 9000, "api_timeout_seconds": 42},
                                  {"events": [{"id": n, "name": f"Событие {n}"} for n in range(400)],
@@ -233,11 +300,13 @@ class Rounds(unittest.TestCase):
         self.assertEqual(len(gateway["dialog_blocks"](result)[0]["cells"]), 401)
         self.assertEqual(self.states[-1]["stop_reason"], "max_tool_calls")
         self.assertEqual(self.calls[-1]["tools"], [])
-        self.assertEqual([c["max_output_tokens"] for c in self.calls], [511, 9000])
+        self.assertEqual([c["max_output_tokens"] for c in self.calls], [511, 511, 9000])
+        self.assertEqual(self.calls[1]["tools"], [])
+        self.assertEqual(self.states[1]["phase"], "verify")
         self.assertEqual(self.states[0]["request_timeout_seconds"], 42)
 
     def test_char_budget(self):
-        self.run_dialog("Сколько событий?", [self.tool(), self.text("Одно")],
+        self.run_dialog("Сколько событий?", [self.tool(), review(), self.text("Одно")],
                         {"max_tool_result_chars": 12, "max_total_tool_chars": 8})
         self.assertEqual(self.states[0]["tool_result_chars_available"], 8)
         self.assertEqual(self.states[-1]["stop_reason"], "max_total_tool_chars")
@@ -246,12 +315,12 @@ class Rounds(unittest.TestCase):
     def test_incomplete_rounds(self):
         cutoff = NS(output=[], status="incomplete", output_text="partial",
                     incomplete_details=NS(reason="max_output_tokens"))
-        result = self.run_dialog("Дай сводку", [self.tool(), cutoff, self.text("Вывод")])
+        result = self.run_dialog("Дай сводку", [self.tool(), cutoff, review(), self.text("Вывод")])
         self.assertEqual(result, "Вывод")
         self.assertEqual(self.states[-1]["stop_reason"], "max_output_tokens")
         self.assertNotIn("partial", str(self.calls[-1]["input"]))
         self.assertIn("phase=work status=incomplete reason=max_output_tokens", self.logs)
-        result = self.run_dialog("Повтори", [self.text("READY"), cutoff])
+        result = self.run_dialog("Повтори", [self.text("Черновик"), review(), cutoff])
         self.assertIn("токенов", result)
         self.assertIn("phase=final status=incomplete reason=max_output_tokens", self.logs)
 
@@ -260,6 +329,67 @@ class Rounds(unittest.TestCase):
         self.assertIn("время", result)
         self.assertIn("reason=api_timeout", self.logs)
         self.assertNotIn("private-error", self.logs)
+
+    def test_verify_can_correct_selection_and_log_parameters(self):
+        data = {"items": [{"category": "X", "tags": ["X"], "id": "01"},
+                          {"category": "X", "tags": ["Y"], "id": "02"}], "total": 2}
+
+        def local_query(field, call_id):
+            args = dict(table="t1", filters=[dict(field=field, op="eq", value="X")],
+                        select=["id"], sort="id", limit=20)
+            return NS(status="completed", output=[NS(type="function_call", name=local.NAME,
+                                                     arguments=json.dumps(args), call_id=call_id)])
+
+        result = self.run_dialog("Сколько объектов категории X?", [
+            self.tool(), local_query("tags", "first"), self.text("1 объект"),
+            local_query("category", "second"), review(summary="2 объекта по category"), self.text("Два")],
+            evidence=data)
+        self.assertEqual(result, "Два")
+        self.assertEqual([s["phase"] for s in self.states][-3:], ["verify", "verify", "final"])
+        self.assertEqual(self.calls[3]["input"][-1]["content"], "1 объект")
+        self.assertEqual(json.loads(self.calls[4]["input"][-1]["output"])["matched"], 2)
+        self.assertIn("2 объекта по category", self.calls[-1]["input"][-1]["content"])
+        self.assertNotIn("2 объекта по category", self.logs)
+        self.assertIn("status=ok scope=ok coverage=ok consistency=ok", self.logs)
+        self.assertIn("tool_calls=3", self.logs)
+        lines = [s for s in self.logs.splitlines() if " params=" in s]
+        self.assertEqual(len(lines), 2)
+        self.assertIn("phase=verify", lines[-1])
+        details = json.loads(lines[-1].split(" params=")[1])
+        self.assertEqual(details["filters"], [dict(field="category", op="eq", value="X")])
+        self.assertEqual((details["limit"], details["sort"], details["select"]), (20, "id", ["id"]))
+
+    def test_review_required_and_invalid_review_not_published(self):
+        for r in [self.text("READY"), self.text("{}"), review(coverage="bad"),
+                  review(summary=""), asyncio.TimeoutError()]:
+            with self.subTest(r=r):
+                result = self.run_dialog("Вопрос", [self.text("Черновик"), r])
+                self.assertNotIn("Черновик", result)
+                self.assertIn("status=failed reason=", self.logs)
+                self.assertNotIn("phase=final", self.logs)
+
+    def test_review_limits_qualification(self):
+        for status, expected in (("partial", "частично"), ("conflict", "расхождения")):
+            answer = self.run_dialog("Вопрос", [self.text("Тезис"), review(coverage=status),
+                                                 self.text("Доступная часть")])
+            self.assertIn(expected, answer)
+            self.assertEqual(self.states[-1]["review"]["coverage"], status)
+
+    def test_local_log_redaction(self):
+        filters = [dict(field=k, op="contains", value=v) for k, v in [
+            ("message", "private-message"), ("label", "Bearer dontprint"), ("name", "token=abc"),
+            ("description", "private-text"), ("tag", "bad\\nline"), ("session_id", "77")]]
+        params = json.loads(gateway["local_parameters"]({"table": "t1", "filters": filters,
+                                                         "group_by": ["id"], "count_only": True}))
+        self.assertTrue(all(c["value"] == "[REDACTED]" for c in params["filters"]))
+        self.assertTrue(params["count_only"])
+        self.assertEqual(params["group_by"], ["id"])
+        bad = NS(status="completed", output=[NS(type="function_call", name=local.NAME,
+                 arguments='{"table":"t1","invalid":"private-value"}', call_id="invalid")])
+        self.run_dialog("Вопрос", [self.tool(), bad, self.text("Нет"), review(coverage="partial"),
+                                    self.text("Нет данных")], evidence={"items": [{"n": 1}]})
+        self.assertIn("local query rejected", self.logs)
+        self.assertNotIn("private-value", self.logs)
 
 
 if __name__ == "__main__":

@@ -945,27 +945,27 @@ class ReleaseTests(unittest.TestCase):
         })
         self.assertEqual(addressed(reply, chat, username), ("А только Debian?", "Результат по всем ОС"))
 
-        async def direct_wait(awaitable, timeout):
-            return await awaitable
-
-        async def telegram_call(method, payload):
+        async def telegram_call(method, payload, **kwargs):
             if method == "getChatAdministrators":
                 return [{"user": {"id": 5}}]
             return {"message_id": 92}
 
         call = AsyncMock(side_effect=telegram_call)
-        dialog = AsyncMock(return_value="Узел | ОС | IP")
+        async def answer(*args):
+            await asyncio.sleep(0)
+            return "Узел | ОС | IP"
+
+        dialog = AsyncMock(side_effect=answer)
         status = AsyncMock()
-        with patch.object(asyncio, "wait_for", direct_wait):
-            for users in ((7,), (5,), ()):
-                with self.assertRaises(StopIteration):
-                    module["handle"]({"message": message}, call, chat, username,
-                                     status, dialog, users).send(None)
+        for users in ((7,), (5,), ()):
+            asyncio.run(module["handle"]({"message": message}, call, chat, username,
+                                         status, dialog, users))
         self.assertEqual(dialog.await_count, 2)
         dialog.assert_awaited_with(question, "")
         status.assert_not_awaited()
         self.assertEqual([entry.args[0] for entry in call.await_args_list],
-                         ["sendRichMessage", "getChatAdministrators", "sendRichMessage"])
+                         ["sendChatAction", "sendRichMessage", "getChatAdministrators",
+                          "sendChatAction", "sendRichMessage"])
 
     def test_telegram_dialog_renders_table_and_recovers_context(self):
         from unittest.mock import AsyncMock
@@ -1088,7 +1088,9 @@ class ReleaseTests(unittest.TestCase):
                                                    call_id="denied", arguments="{}")]),
             SimpleNamespace(status="completed", output=[SimpleNamespace(type="function_call", name=allowed,
                                                    call_id="allowed", arguments='{"agent_id":"008","package_name":"bash"}')]),
-            SimpleNamespace(output=[], status="completed", output_text="READY"),
+            SimpleNamespace(output=[], status="completed", output_text="Предварительная сводка"),
+            SimpleNamespace(output=[], status="completed", output_text=json.dumps(
+                dict(scope="ok", coverage="ok", consistency="ok", summary="Сводка"))),
             SimpleNamespace(output=[], status="completed", output_text="Узел | ОС | IP"),
         ]
         modules = {

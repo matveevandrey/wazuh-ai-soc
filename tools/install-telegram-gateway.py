@@ -50,6 +50,7 @@ SECRET_TEXT = re.compile(
 PREVIOUS_DEFAULT_PROMPT = "c9e0b1d93d63d77b0daa046dc21022deafbe3b0773314dca13b65a387c5b9263"
 INVENTORY_PROMPT = "1c77079b76245ad6343d55448da36deb37a9715cafe1d1cfb7d8bf4fb00f3ca2"
 LOCAL_PROMPT = "5d350ef7911aa1ec94f9c5dfa330498effc0d53736f9a28e5464dad69ce3a8ee"
+BUDGET_PROMPT = "a86d8b6024010a4da6311b5cf2e696bd2bbf2b2aebb3ff1d0dd639bcaafe651b"
 DEFAULT_LIMITS = {
     "max_tool_calls": 12, "max_tool_result_chars": 60000, "max_total_tool_chars": 120000,
     "max_output_tokens": 3500, "final_max_output_tokens": 16000,
@@ -339,6 +340,29 @@ def round_status(response, calls):
     return "text" if (response.output_text or "").strip() else "empty"
 
 
+CHECKS = ("scope", "coverage", "consistency")
+VERDICTS = ("ok", "partial", "conflict")
+REVIEW_FORMAT = {
+    "type": "json_schema", "name": "dialog_review", "strict": True,
+    "schema": {"type": "object", "additionalProperties": False,
+               "properties": {**{k: {"type": "string", "enum": list(VERDICTS)} for k in CHECKS},
+                              "summary": {"type": "string"}},
+               "required": [*CHECKS, "summary"]},
+}
+
+
+def parse_review(text):
+    try:
+        result = json.loads(text)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if (not isinstance(result, dict) or set(result) != {*CHECKS, "summary"}
+            or any(result[k] not in VERDICTS for k in CHECKS)
+            or not isinstance(result["summary"], str) or not result["summary"].strip()):
+        return None
+    return result
+
+
 async def llm_round(client, settings, inputs, tools, resources, dialog_id, number, phase):
     started = time.monotonic()
     response = None
@@ -346,9 +370,16 @@ async def llm_round(client, settings, inputs, tools, resources, dialog_id, numbe
     options = {}
     if settings.get("reasoning_effort"):
         options["reasoning"] = {"effort": settings["reasoning_effort"]}
-    notice = ("Сбор данных. Вызови один инструмент или ответь только READY, если сбор окончен. "
-              "Сам ответ будет сформирован отдельно." if phase == "work" else
-              "Финальный ответ пользователю по полученным данным. Инструменты больше недоступны.")
+    if phase == "verify":
+        options["text"] = {"format": REVIEW_FORMAT}
+    notice = {
+        "work": "Вызови один инструмент или передай для проверки краткий предварительный результат "
+                "с критерием отбора и контрольными итогами, без рассуждений и повтора больших таблиц.",
+        "verify": "Проверь соответствие задаче, полноту и согласованность. При необходимости вызови "
+                  "инструмент для перепроверки. Иначе верни оценки и краткую фактическую сводку без рассуждений.",
+        "final": "Подготовь ответ по первичным данным с учётом проверки. Инструменты недоступны. "
+                 "При неполной проверке явно укажи границы результата и не заявляй о полном охвате.",
+    }[phase]
     prompt = settings["instructions"] + "\n" + notice + "\n" + json.dumps(resources, ensure_ascii=False)
     try:
         response = await asyncio.wait_for(client.responses.create(
@@ -386,20 +417,59 @@ async def llm_round(client, settings, inputs, tools, resources, dialog_id, numbe
                  resources["total_tool_chars_remaining"], time.monotonic() - started)
 
 
-async def dialog_tool(session, permitted, item, budget, local, local_api, limits, dialog_id):
+PRIVATE_FILTER = re.compile(
+    r"message|log|comment|description|command|payload|content|text|mail|phone|account|user|"
+    r"session|header|body|query|uri|url|passphrase|signature|key|auth|secret|парол|токен", re.I)
+
+
+def local_parameters(query):
+    """Log only validated query structure. Never serialize raw arguments or response rows."""
+    def field(name):
+        return name if len(name) <= 100 and not SECRET_TEXT.search(name) else "[REDACTED]"
+
+    def value(key, v):
+        if SECRET_FIELDS.search(key) or PRIVATE_FILTER.search(key):
+            return "[REDACTED]"
+        if isinstance(v, str) and (not re.fullmatch(r"[\w .:/+-]{1,64}", v)
+                                   or SECRET_TEXT.search(v) or SECRET_FIELDS.search(v)
+                                   or re.search(r"[\w-]{24,}", v)):
+            return "[REDACTED]"
+        return v
+
+    params = {"table": query["table"], "offset": query.get("offset", 0), "limit": query.get("limit", 100),
+              "count_only": query.get("count_only", False), "descending": query.get("descending", False)}
+    for k in ("select", "distinct", "group_by", "refs"):
+        if k in query:
+            params[k] = [field(s) for s in query[k]]
+    if "sort" in query:
+        params["sort"] = field(query["sort"])
+    params["filters"] = [{"field": field(c["field"]), "op": c["op"],
+                          "value": value(c["field"], c["value"])} for c in query.get("filters", [])]
+    return json.dumps(params, ensure_ascii=False, separators=(",", ":"))
+
+
+async def dialog_tool(session, permitted, item, budget, local, local_api, limits, dialog_id, phase, number):
     if item.name != local_api.NAME:
         return await read_result(session, permitted, item, budget, local,
                                  timeout=limits["mcp_timeout_seconds"], dialog_id=dialog_id)
     try:
-        result = await asyncio.to_thread(local.query, json.loads(item.arguments), budget)
+        query = json.loads(item.arguments)
+        result = await asyncio.to_thread(local.query, query, budget)
         stats = json.loads(result)
     except local_api.QueryError as error:
+        LOG.info("Telegram local query rejected dialog=%s phase=%s round=%d reason=query_error",
+                 dialog_id, phase, number)
         return str(error)
     except (ValueError, TypeError, OverflowError, RecursionError):
+        LOG.info("Telegram local query rejected dialog=%s phase=%s round=%d reason=invalid_arguments",
+                 dialog_id, phase, number)
         return "Проверь table, fields, фильтры и ссылки. Для большой строки сократи select."
     LOG.info("Telegram local query tool=%s received=%d total=%s complete=%s "
-             "matched=%d returned=%d sent_chars=%d dialog=%s", stats["tool"], stats["received"],
-             stats["total"], stats["complete"], stats["matched"], stats["returned"], len(result), dialog_id)
+             "matched=%d returned=%d sent_chars=%d dialog=%s phase=%s round=%d "
+             "result_count=%d missing_filter_fields=%d next_offset=%s params=%s",
+             stats["tool"], stats["received"], stats["total"], stats["complete"], stats["matched"],
+             stats["returned"], len(result), dialog_id, phase, number, stats["result_count"],
+             stats["missing_filter_fields"], stats["next_offset"], local_parameters(query))
     return result
 
 
@@ -453,58 +523,95 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
         async with AsyncOpenAI(api_key=settings["openai_api_key"], timeout=limits["api_timeout_seconds"],
                                max_retries=0) as client:
             number = 0
-            while True:
-                available = definitions + ([local_api.TOOL] if local.saved else [])
-                seconds = deadline - time.monotonic()
-                # Leave time for a separate final call, even if a tool or work request stalls.
-                reserve = min(limits["api_timeout_seconds"], limits["timeout_seconds"] / 2)
-                if used >= limits["max_tool_calls"]:
-                    stop = "max_tool_calls"
-                elif not remaining:
-                    stop = "max_total_tool_chars"
-                elif not available:
-                    stop = "no_tools"
-                elif seconds <= reserve:
-                    stop = "time_reserved"
-                else:
-                    stop = None
-                if stop:
-                    break
-                state = resources(False, None, seconds)
-                state["work_seconds_remaining"] = round(seconds - reserve, 2)
-                state["request_timeout_seconds"] = min(state["request_timeout_seconds"], seconds - reserve)
-                number += 1
-                response, calls, reason = await llm_round(
-                    client, settings, inputs, available, state, dialog_id, number, "work")
-                if reason in ("content_filter", "api_error") or (reason == "api_timeout" and not used):
-                    return DIALOG_ERRORS[reason]
-                if reason != "tool_call":
-                    stop = "ready" if reason == "text" else reason
-                    break
-                item = calls[0]
-                budget = state["tool_result_chars_available"]
-                try:
-                    result = await asyncio.wait_for(
-                        dialog_tool(session, permitted, item, budget, local, local_api, limits, dialog_id),
-                        timeout=max(0, deadline - time.monotonic() - reserve))
-                except asyncio.TimeoutError:
-                    stop = "time_reserved"
-                    break
-                if len(result) > budget:
-                    stop = "max_total_tool_chars" if budget == remaining else "max_tool_result_chars"
-                    break
-                remaining -= len(result)
-                used += 1
-                inputs.extend(response.output)
-                inputs.append({"type": "function_call_output", "call_id": item.call_id, "output": result})
+            reserve = min(limits["api_timeout_seconds"], limits["timeout_seconds"] / 2)
+            review_deadline = deadline - reserve
+            work_deadline = review_deadline - min(limits["api_timeout_seconds"],
+                                                  (limits["timeout_seconds"] - reserve) / 3)
+            stop = None
+            review = None
+            review_reason = "time_reserved"
+            for phase in ("work", "verify"):
+                phase_end = work_deadline if phase == "work" else review_deadline
+                while True:
+                    available = definitions + ([local_api.TOOL] if local.saved else [])
+                    seconds = phase_end - time.monotonic()
+                    if seconds <= 0:
+                        stop = stop or "time_reserved"
+                        break
+                    if used >= limits["max_tool_calls"]:
+                        available = []
+                        stop = "max_tool_calls"
+                    elif not remaining:
+                        available = []
+                        stop = "max_total_tool_chars"
+                    if not available and phase == "work":
+                        stop = stop or "no_tools"
+                        break
+                    # A review still runs without tools after a call/character cap.
+                    state = resources(False, stop, deadline - time.monotonic())
+                    state["phase"] = phase
+                    if not available:
+                        state.update(tool_calls_available=0, tool_result_chars_available=0)
+                    state["phase_seconds_remaining"] = round(seconds, 2)
+                    state["request_timeout_seconds"] = min(limits["api_timeout_seconds"], seconds)
+                    number += 1
+                    response, calls, reason = await llm_round(
+                        client, settings, inputs, available, state, dialog_id, number, phase)
+                    if reason == "content_filter":
+                        return DIALOG_ERRORS[reason]
+                    if phase == "work" and (reason == "api_error" or (reason == "api_timeout" and not used)):
+                        return DIALOG_ERRORS[reason]
+                    if reason != "tool_call" or not available:
+                        if phase == "work":
+                            stop = "ready" if reason == "text" else reason
+                            if reason == "text":
+                                inputs.append({"role": "assistant", "content": response.output_text.strip()})
+                        else:
+                            review_reason = reason
+                            if reason == "text":
+                                review = parse_review(response.output_text)
+                                review_reason = "checked" if review else "invalid_review"
+                        break
+                    item = calls[0]
+                    budget = state["tool_result_chars_available"]
+                    used += 1
+                    try:
+                        result = await asyncio.wait_for(
+                            dialog_tool(session, permitted, item, budget, local, local_api, limits,
+                                        dialog_id, phase, number),
+                            timeout=max(0, phase_end - time.monotonic()))
+                    except asyncio.TimeoutError:
+                        stop = "time_reserved"
+                        break
+                    if len(result) > budget:
+                        stop = "max_total_tool_chars" if budget == remaining else "max_tool_result_chars"
+                        if phase == "verify":
+                            review_reason = stop
+                        break
+                    remaining -= len(result)
+                    inputs.extend(response.output)
+                    inputs.append({"type": "function_call_output", "call_id": item.call_id, "output": result})
 
+            if not review:
+                LOG.warning("Telegram review dialog=%s status=failed reason=%s", dialog_id, review_reason)
+                return DIALOG_ERRORS.get(review_reason, "Самопроверка не завершена. Повторите запрос.")
+            checks = {k: review[k] for k in CHECKS}
+            verdict = "conflict" if "conflict" in checks.values() else (
+                "partial" if "partial" in checks.values() else "ok")
+            LOG.info("Telegram review dialog=%s status=%s scope=%s coverage=%s consistency=%s",
+                     dialog_id, verdict, checks["scope"], checks["coverage"], checks["consistency"])
+            # Review text belongs to the conversation, never to privileged instructions or logs.
+            inputs.append({"role": "assistant", "content": json.dumps(review, ensure_ascii=False)})
             LOG.info("Telegram dialog final dialog=%s reason=%s tool_calls=%d tool_chars=%d",
                      dialog_id, stop, used, limits["max_total_tool_chars"] - remaining)
             state = resources(True, stop, max(0, deadline - time.monotonic()))
+            state["review"] = checks
             response, _, reason = await llm_round(
                 client, settings, inputs, [], state, dialog_id, number + 1, "final")
             if reason == "text":
-                return response.output_text.strip()
+                heading = {"ok": "", "partial": "**Проверка выполнена частично.**\n\n",
+                           "conflict": "**В данных есть расхождения.**\n\n"}[verdict]
+                return heading + response.output_text.strip()
             return DIALOG_ERRORS.get(reason, "Модель не сформировала завершённый ответ. Повторите запрос.")
 
 
@@ -660,6 +767,21 @@ async def send_dialog_reply(call, payload, reply, rich_enabled):
     LOG.info("Telegram dialog delivered format=text")
 
 
+async def show_typing(call, message):
+    """Best-effort status while a permitted dialog request is running."""
+    data = {"chat_id": message["chat"]["id"], "action": "typing"}
+    if message.get("is_topic_message") and message.get("message_thread_id"):
+        data["message_thread_id"] = message["message_thread_id"]
+    while True:
+        started = time.monotonic()
+        try:
+            await call("sendChatAction", data, timeout=3)
+        except Exception as error:
+            LOG.warning("Telegram typing unavailable (%s)", type(error).__name__)
+            return
+        await asyncio.sleep(max(0, 4 - (time.monotonic() - started)))
+
+
 async def handle(update, call, chat_id, username, mcp_status, dialog=None, allowed_users=(), rich_enabled=True,
                  limits=None):
     message = update.get("message", {})
@@ -686,7 +808,12 @@ async def handle(update, call, chat_id, username, mcp_status, dialog=None, allow
             replies = [f"Сократите запрос до {limits['max_question_chars']} символов."]
         else:
             try:
-                reply = await asyncio.wait_for(dialog(*question), timeout=limits["timeout_seconds"])
+                typing = asyncio.create_task(show_typing(call, message))
+                try:
+                    reply = await asyncio.wait_for(dialog(*question), timeout=limits["timeout_seconds"])
+                finally:
+                    typing.cancel()
+                    await asyncio.gather(typing, return_exceptions=True)
             except asyncio.TimeoutError:
                 LOG.warning("Telegram dialog failed reason=dialog_timeout seconds=%d", limits["timeout_seconds"])
                 replies = [f"Истекло время обработки вопроса ({limits['timeout_seconds']} с)."]
@@ -827,7 +954,7 @@ def prompt_to_install(target, installer):
         current = target.read_bytes()
         decode_prompt(current)
         normalized = current.replace(b"\r\n", b"\n")
-        if sha256(normalized).hexdigest() not in {PREVIOUS_DEFAULT_PROMPT, INVENTORY_PROMPT, LOCAL_PROMPT}:
+        if sha256(normalized).hexdigest() not in {PREVIOUS_DEFAULT_PROMPT, INVENTORY_PROMPT, LOCAL_PROMPT, BUDGET_PROMPT}:
             return None
     source = installer.with_name(target.name)
     if not source.is_file():
