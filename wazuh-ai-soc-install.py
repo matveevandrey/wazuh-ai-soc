@@ -34,7 +34,7 @@ def payload():
                   CONF / "vulnerability-feeds.json", CONF / "feed-ca/bdu.pem"])
     files.extend(CONF / "prompts" / (n + ".txt") for n in
                  ("system", *TIMED[:4], "briefing-nps", "briefing-groups", "active-response",
-                  "fast-response", "patrol-active-response"))
+                  "fast-response", "patrol-active-response", "block-history"))
     files.extend(CONF / "known-activity" / n for n in
                  ("activesync.json", "zabbix-dashboard-refresh.json", "zabbix-jsrpc.json", "cryptopto.json",
                   "README.md", "examples.json.example", "template.json.example", "temporary-smartcard.json.example"))

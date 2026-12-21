@@ -607,7 +607,8 @@ class ReleaseTests(unittest.TestCase):
         request = module["request_patrol_decisions"]
         with patch.dict(request.__globals__, {"response_batches": batches}):
             with self.assertRaises(StopIteration) as done:
-                request(SimpleNamespace(clean_report=str), "prompt", groups, {"30m": 1800}, history).send(None)
+                request(SimpleNamespace(clean_report=str), "prompt", groups, {"30m": 1800}, history,
+                        {ip: {"previous_blocks": 0} for ip in ips}).send(None)
         proposals, exposed, assessments = done.exception.value
         self.assertEqual(proposals, [{key: good[key] for key in ("ip", "timeout", "alert_ids", "reason")}])
         self.assertNotIn("from-history", exposed[ips[2]])
@@ -631,6 +632,7 @@ class ReleaseTests(unittest.TestCase):
             (root / "active-response.json").write_text(json.dumps(config), encoding="utf-8")
             (root / "prompts").mkdir()
             (root / "prompts/patrol-active-response.txt").write_text("Prompt", encoding="utf-8")
+            (root / "prompts/block-history.txt").write_text("History", encoding="utf-8")
             soc = SimpleNamespace(CONF=root, LOG=Mock(), clean_report=str)
             review = module["review"]
             with patch.dict(review.__globals__, STATE=root / "active.json", collect=Mock(return_value={ip: {}}),
@@ -649,6 +651,9 @@ class ReleaseTests(unittest.TestCase):
         module = runpy.run_path(str(INSTALL["TREE"]/"opt/wazuh-ai/active_response.py"))
         cfg, timeouts, networks = module["load_config"](INSTALL["TREE"]/"etc/wazuh-ai/active-response.json")
         self.assertFalse(cfg["enabled"])
+        self.assertEqual(timeouts, {"1d": 86400, "7d": 604800, "30d": 2592000})
+        # Exercise alternative configured durations and sub-day expiry boundaries.
+        timeouts = {"30m": 1800, "1h": 3600, "4h": 14400}
         for bad in ("10.1.1.1","172.16.0.5","192.168.3.4","0.0.0.0","0.0.0.0/0","8.8.8.8/32",
                     "224.1.1.1","100.64.10.1","127.0.0.1"):
             self.assertIsNone(module["public_ipv4"](bad))
@@ -737,7 +742,7 @@ class ReleaseTests(unittest.TestCase):
         prune = module["prune_state"]
         row = dict(ip="8.8.8.8", agent_id="008", agent_name="host", rule_id="31168",
                    alert_ids=["a"], alert_id="a", reason="test", duration_seconds=3600)
-        expired = dict(row, created_at=(now - timedelta(days=15, hours=1)).isoformat())
+        expired = dict(row, created_at=(now - timedelta(days=90, hours=1)).isoformat())
         recent = dict(row, created_at=(now - timedelta(days=8)).isoformat())
         active = dict(row, created_at=(now - timedelta(minutes=10)).isoformat())
         with tempfile.TemporaryDirectory() as tmp:

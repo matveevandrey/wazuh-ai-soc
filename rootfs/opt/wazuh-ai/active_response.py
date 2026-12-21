@@ -16,7 +16,7 @@ ROUTEROS_TIMEOUT_SECONDS = 21_474_836
 ROUTEROS_FETCH_BYTES = 64_512
 COMPACT_FIELDS = ("ip", "timeout", "agent_id")
 DECISION_BATCH_SIZE = 20
-DEFAULT_HISTORY_RETENTION_DAYS = 15
+DEFAULT_HISTORY_RETENTION_DAYS = 90
 DEFAULT_OBSERVATION_HISTORY_HOURS = 24
 HTTP_FIELDS = {
     "http_method": ("http.request.method", "data.http_method", "data.method", "data.protocol"),
@@ -359,12 +359,80 @@ def commit_proposals(proposals, groups, timeouts, config, clean):
         return results, added
 
 
-def response_candidates(groups):
-    return [
-        {"ip": ip, "evidence": sorted(rows.values(),
-                                     key=lambda row: utc(row["timestamp"]), reverse=True)[:5]}
-        for ip, rows in sorted(groups.items(), key=lambda entry: (-len(entry[1]), entry[0]))
-    ]
+def decision_prompt(conf, name):
+    directory = conf / "prompts"
+    parts = [(directory / filename).read_text(encoding="utf-8").strip()
+             for filename in ("block-history.txt", name)]
+    if not all(parts):
+        raise ValueError("Empty active response instructions")
+    return "\n\n".join(parts)
+
+
+def duration_label(seconds):
+    for divisor, suffix in ((86400, "d"), (3600, "h"), (60, "m"), (1, "s")):
+        if seconds % divisor == 0:
+            return f"{seconds // divisor}{suffix}"
+
+
+def block_history(groups, entries, now, config):
+    """Summarize prior SOC publications for this batch. Never expose old evidence or free text."""
+    retention = history_retention(config)
+    past = defaultdict(dict)
+    active = {}
+    for row in entries:
+        ip = row["ip"]
+        if ip not in groups:
+            continue
+        end = expires(row)
+        if end > now:
+            active[ip] = max(active.get(ip, end), end)
+        elif now - end < retention:
+            past[ip][(end, utc(row["created_at"]))] = row
+
+    def identifiers(rows, field):
+        # Older records may lack the representative agent or rule.
+        values = (str(row.get(field, "")) for row in rows)
+        return list(dict.fromkeys(v for v in values if re.fullmatch(r"[0-9]{1,16}", v)))
+
+    history = {}
+    for ip in groups:
+        records = past.get(ip, {})
+        summary = {"retention_days": retention.days, "previous_blocks": len(records),
+                   "active_until": active[ip].isoformat() if ip in active else None}
+        if records:
+            keys = sorted(records, reverse=True)
+            end, start = keys[0]
+            rows = [records[key] for key in keys]
+            rules = identifiers(rows, "rule_id")
+            agents = identifiers(rows, "agent_id")
+            summary.update(
+                last_timeout=duration_label(rows[0]["duration_seconds"]),
+                last_blocked_at=start.isoformat(), last_expired_at=end.isoformat(),
+                hours_since_expiration=round((now - end).total_seconds() / 3600, 3),
+                previous_rules=rules[:16], previous_agents=agents[:16],
+                rule_count=len(rules), agent_count=len(agents),
+            )
+        history[ip] = summary
+    return history
+
+
+def history_for_decision(soc, mode, groups, entries, now, config):
+    history = block_history(groups, entries, now, config)
+    counts = [item["previous_blocks"] for item in history.values()]
+    soc.LOG.info("Block history mode=%s candidates=%d previous_ips=%d previous_blocks=%d retention_days=%d",
+                 mode, len(history), sum(n > 0 for n in counts), sum(counts), history_retention(config).days)
+    return history
+
+
+def response_candidates(groups, blocks=None):
+    candidates = []
+    for ip, rows in sorted(groups.items(), key=lambda entry: (-len(entry[1]), entry[0])):
+        item = {"ip": ip, "evidence": sorted(rows.values(),
+                                           key=lambda row: utc(row["timestamp"]), reverse=True)[:5]}
+        if blocks is not None:
+            item["block_history"] = blocks[ip]
+        candidates.append(item)
+    return candidates
 
 
 async def response_batches(soc, prompt, candidates, timeouts):
@@ -391,8 +459,8 @@ def exposed_evidence(candidates):
     return {item["ip"]: {row["alert_id"]: row for row in item["evidence"]} for item in candidates}
 
 
-async def request_decisions(soc, prompt, groups, timeouts):
-    candidates = response_candidates(groups)
+async def request_decisions(soc, prompt, groups, timeouts, *, blocks=None):
+    candidates = response_candidates(groups, blocks)
     proposals = []
     async for batch, decisions in response_batches(soc, prompt, candidates, timeouts):
         batch_ips = {item["ip"] for item in batch}
@@ -427,8 +495,8 @@ def validate_patrol_decision(item, fresh, timeouts, clean):
     return dict(item, reason=reason) if reason else None
 
 
-async def request_patrol_decisions(soc, prompt, groups, timeouts, history):
-    candidates = response_candidates(groups)
+async def request_patrol_decisions(soc, prompt, groups, timeouts, history, blocks):
+    candidates = response_candidates(groups, blocks)
     for candidate in candidates:
         ip = candidate["ip"]
         candidate["fresh_alert_count"] = len(groups[ip])
@@ -451,6 +519,7 @@ async def request_patrol_decisions(soc, prompt, groups, timeouts, history):
                 "confidence": row["confidence"] if row else None,
                 "reason": row["reason"] if row else "Нет единственной корректной оценки источника.",
                 "alert_ids": ids, "history_status": history[ip]["status"],
+                "block_history": blocks[ip],
                 "history_alert_count": history[ip].get("alert_count"),
                 "history_window": {key: history[ip][key] for key in ("start", "end_exclusive")},
                 "scopes": sorted({(event["agent_id"], event["rule_id"]) for event in scope_rows}),
@@ -539,9 +608,11 @@ def review(soc, mode, context, analysis, usage, *, evidence=None):
             usage["active_response"] = {"status": "no_eligible_evidence"}
             return
         import asyncio
-        prompt = (soc.CONF / "prompts/patrol-active-response.txt").read_text(encoding="utf-8")
+        prompt = decision_prompt(soc.CONF, "patrol-active-response.txt")
         history = collect_history(soc, context, cfg, groups)
-        proposals, exposed, assessments = asyncio.run(request_patrol_decisions(soc, prompt, groups, timeouts, history))
+        blocks = history_for_decision(soc, "patrol", groups, load_state(STATE), now, cfg)
+        proposals, exposed, assessments = asyncio.run(
+            request_patrol_decisions(soc, prompt, groups, timeouts, history, blocks))
         results, added = commit_proposals(proposals, exposed, timeouts, cfg, soc.clean_report) if proposals else ([], 0)
         outcomes = {row["ip"]: row for row in results}
         for row in assessments:

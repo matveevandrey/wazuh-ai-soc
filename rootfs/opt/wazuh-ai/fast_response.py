@@ -67,9 +67,9 @@ def announce(soc, results, mode="fast"):
             soc.LOG.warning("Active response Telegram unavailable mode=%s (%s)", mode, type(error).__name__)
 
 
-async def decide(soc, prompt, groups, timeouts):
+async def decide(soc, prompt, groups, timeouts, blocks):
     return await asyncio.wait_for(
-        active_response.request_decisions(soc, prompt, groups, timeouts),
+        active_response.request_decisions(soc, prompt, groups, timeouts, blocks=blocks),
         timeout=DECISION_TIMEOUT_SECONDS,
     )
 
@@ -117,8 +117,9 @@ def run(soc, client, now):
                  len(docs), len(groups), str(bool(groups)).lower())
     if not groups:
         return
-    prompt = (soc.CONF / "prompts/fast-response.txt").read_text(encoding="utf-8")
-    proposals, exposed = asyncio.run(decide(soc, prompt, groups, timeouts))
+    prompt = active_response.decision_prompt(soc.CONF, "fast-response.txt")
+    blocks = active_response.history_for_decision(soc, "fast", groups, old_entries, now, config)
+    proposals, exposed = asyncio.run(decide(soc, prompt, groups, timeouts, blocks))
     results, _ = active_response.commit_proposals(proposals, exposed, timeouts, config, soc.clean_report)
     for alerts in exposed.values():
         seen.update((aid, row["timestamp"]) for aid, row in alerts.items())

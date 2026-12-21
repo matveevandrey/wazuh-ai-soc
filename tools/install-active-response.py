@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Install and verify the scheduled active-response component on a configured SOC host."""
+import argparse
+import contextlib
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import runpy
+import stat
+import tempfile
+import time
+
+TREE = Path(__file__).resolve().parents[1] / "rootfs"
+CONF = Path("/etc/wazuh-ai")
+APP = Path("/opt/wazuh-ai")
+CONFIG = CONF / "active-response.json"
+PROMPTS = CONF / "prompts"
+FILES = (APP / "active_response.py", APP / "fast_response.py",
+         PROMPTS / "fast-response.txt", PROMPTS / "patrol-active-response.txt",
+         PROMPTS / "block-history.txt")
+SETTINGS = ("allowed_timeouts", "history_retention_days")
+
+
+def payload(root=Path("/")):
+    files = {path: (TREE / path.relative_to(root)).read_bytes() for path in FILES}
+    for path, data in files.items():
+        if path.suffix == ".py":
+            compile(data, str(path), "exec")
+        elif not data.decode("utf-8").strip():
+            raise ValueError(f"Empty prompt: {path}")
+    template = json.loads((TREE / CONFIG.relative_to(root)).read_bytes())
+    original = CONFIG.read_bytes()
+    cfg = json.loads(original)
+    updated = {**cfg, **{k: template[k] for k in SETTINGS}}
+    files[CONFIG] = original if updated == cfg else (json.dumps(updated, ensure_ascii=False, indent=2) + "\n").encode()
+    return files
+
+
+def verify(files):
+    for path, data in files.items():
+        if path.read_bytes() != data:
+            raise ValueError(f"Installed file differs: {path}")
+    ar = runpy.run_path(str(APP / "active_response.py"))
+    cfg, ttls, _ = ar["load_config"](CONFIG)
+    for prompt in ("fast-response.txt", "patrol-active-response.txt"):
+        if "block_history" not in ar["decision_prompt"](CONF, prompt):
+            raise ValueError(f"Missing history instructions: {prompt}")
+    rows = ar["load_state"](ar["STATE"])
+    now = datetime.now(timezone.utc)
+    data = ar["block_history"]({row["ip"] for row in rows}, rows, now, cfg)
+    print("Оба промпта и модуля проверены. Активная реакция включена:", cfg["enabled"])
+    print("Разрешённые TTL:", ", ".join(ttls), "| дней хранения:", ar["history_retention"](cfg).days)
+    print("История алертов полного патруля, ч:", ar["observation_history"](cfg).total_seconds() / 3600)
+    print("Активных IP:", sum(bool(v["active_until"]) for v in data.values()),
+          "| завершённых публикаций в истории:", sum(v["previous_blocks"] for v in data.values()),
+          "| IP с завершёнными публикациями:", sum(v["previous_blocks"] > 0 for v in data.values()))
+
+
+def replace(path, data, info):
+    temp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with temp as f:
+            f.write(data)
+            f.flush()
+            os.fchown(f.fileno(), info.st_uid, info.st_gid)
+            os.fchmod(f.fileno(), stat.S_IMODE(info.st_mode))
+            os.fsync(f.fileno())
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+
+
+def install(files):
+    changes = {p: b for p, b in files.items() if not p.exists() or p.read_bytes() != b}
+    if not changes:
+        verify(files)
+        return
+    backup = Path(tempfile.mkdtemp(prefix="soc-response-backup.", dir="/root"))
+    print("Резервная копия:", backup, flush=True)
+    with contextlib.ExitStack() as rollback:
+        for path, data in changes.items():
+            if path.exists():
+                old, info = path.read_bytes(), path.stat()
+                (backup / path.name).write_bytes(old)
+                rollback.callback(replace, path, old, info)
+            else:
+                info = (PROMPTS / "fast-response.txt").stat()
+                rollback.callback(path.unlink, missing_ok=True)
+            replace(path, data, info)
+        verify(files)
+        rollback.pop_all()
+
+
+def main():
+    import fcntl
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="Compare installed files and read history only")
+    args = parser.parse_args()
+    os.umask(0o077)
+    for path in (*FILES, CONFIG):
+        if path.resolve() != path or (not path.is_file() and
+                                     (path.exists() or path != PROMPTS / "block-history.txt")):
+            raise ValueError(f"Unexpected installation path: {path}")
+    lock = Path(json.loads((CONF / "config.json").read_bytes())["data_directory"]) / "state/soc.lock"
+    with lock.open("rb") as stream:
+        print("Ожидание свободного интервала SOC, до 300 секунд", flush=True)
+        deadline = time.monotonic() + 300
+        while True:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise SystemExit("SOC занят. Файлы не изменены.")
+                time.sleep(1)
+        files = payload()
+        if args.check:
+            verify(files)
+        else:
+            install(files)
+
+
+if __name__ == "__main__":
+    main()
