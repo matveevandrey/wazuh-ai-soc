@@ -1084,10 +1084,11 @@ class ReleaseTests(unittest.TestCase):
         client = AsyncMock()
         client.__aenter__.return_value = client
         client.responses.create.side_effect = [
-            SimpleNamespace(output=[SimpleNamespace(type="function_call", name="block_ip",
+            SimpleNamespace(status="completed", output=[SimpleNamespace(type="function_call", name="block_ip",
                                                    call_id="denied", arguments="{}")]),
-            SimpleNamespace(output=[SimpleNamespace(type="function_call", name=allowed,
+            SimpleNamespace(status="completed", output=[SimpleNamespace(type="function_call", name=allowed,
                                                    call_id="allowed", arguments='{"agent_id":"008","package_name":"bash"}')]),
+            SimpleNamespace(output=[], status="completed", output_text="READY"),
             SimpleNamespace(output=[], status="completed", output_text="Узел | ОС | IP"),
         ]
         modules = {
@@ -1108,10 +1109,12 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(done.exception.value, "Узел | ОС | IP")
         session.call_tool.assert_awaited_once_with(allowed, {"agent_id": "008", "package_name": "bash"})
         arguments = client.responses.create.await_args.kwargs
-        self.assertEqual([item["name"] for item in arguments["tools"]], [allowed])
+        first = client.responses.create.await_args_list[0].kwargs
+        self.assertEqual([item["name"] for item in first["tools"]], [allowed])
+        self.assertEqual(arguments["tools"], [])
         self.assertFalse(arguments["store"])
         self.assertTrue(arguments["instructions"].startswith("Локальный промпт\n"))
-        self.assertIn("get_agent_packages", arguments["instructions"])
+        self.assertNotIn("get_agent_packages", first["instructions"])
         outputs = [item["output"] for item in arguments["input"] if isinstance(item, dict)
                    and item.get("type") == "function_call_output"]
         self.assertEqual(outputs, ["Функция недоступна в диалоге.", '{"count": 1}'])

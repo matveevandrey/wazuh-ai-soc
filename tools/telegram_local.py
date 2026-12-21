@@ -46,24 +46,27 @@ def dump(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def tables(obj, path="$", depth=0):
+def tables(obj, path="$", depth=0, incomplete=False):
     if isinstance(obj, list):
         if obj and all(isinstance(row, dict) for row in obj):
-            yield path, obj, None, None
+            yield path, obj, None, incomplete
         return
     if not isinstance(obj, dict) or depth >= 6:
         return
+    incomplete = incomplete or any(obj.get(k) for k in ("truncated", "partial", "error", "total_failed_items", "failed_items"))
     for key, value in obj.items():
-        if isinstance(value, list) and (value or key == "affected_items") and all(isinstance(r, dict) for r in value):
-            total = failed = None
+        if (isinstance(value, list) and (value or key == "affected_items" or
+                (key == "groups" and "total_groups" in obj)) and all(isinstance(r, dict) for r in value)):
+            total = None
             if key == "affected_items":
                 total = obj.get("total_affected_items")
-                failed = obj.get("total_failed_items") or obj.get("failed_items")
+            elif key == "groups":
+                total = obj.get("total_groups")
             elif key in ("items", "results", "events", "alerts", "agents", "vulnerabilities", "packages", "data"):
                 total = obj.get("total_matches", obj.get("total"))
-            yield f"{path}.{key}", value, total, failed
+            yield f"{path}.{key}", value, total, incomplete
         elif isinstance(value, dict):
-            yield from tables(value, f"{path}.{key}", depth + 1)
+            yield from tables(value, f"{path}.{key}", depth + 1, incomplete)
 
 
 def fields(row, prefix="", depth=0):
@@ -116,12 +119,12 @@ def sort_key(value):
         return 1, str(value).casefold()
 
 
-def validate(q, available):
+def validate(q, available, max_rows=MAX_ROWS):
     if not isinstance(q, dict) or q.keys() - TOOL["parameters"]["properties"].keys():
         raise QueryError("Недопустимые параметры")
     for key in ("offset", "limit"):
         n = q.get(key, 1)
-        if type(n) is not int or not (1 <= n <= 500 if key == "limit" else 0 <= n <= MAX_ROWS):
+        if type(n) is not int or not (1 <= n <= 500 if key == "limit" else 0 <= n <= max_rows):
             raise QueryError("Проверь offset и limit (1–500)")
     for key in ("descending", "count_only"):
         if key in q and type(q[key]) is not bool:
@@ -155,24 +158,30 @@ def validate(q, available):
 
 
 class LocalResults:
-    def __init__(self):
+    def __init__(self, *, max_chars=MAX_CHARS, max_rows=MAX_ROWS, max_tables=MAX_TABLES):
+        self.max_chars, self.max_rows, self.max_tables = max_chars, max_rows, max_tables
         self.saved = {}
         self.chars = self.rows = 0
 
+    def summary(self):
+        # Only gateway-generated handles, allowed tool names and counters in instructions.
+        return [{k: meta[k] for k in ("table", "tool", "received", "total", "complete")}
+                for meta, _, _ in self.saved.values()]
+
     def add(self, tool, cleaned, size):
-        if size + self.chars > MAX_CHARS:
+        if size + self.chars > self.max_chars:
             return []
         pending = []
         count = self.rows
         for path, rows, total, failed in tables(cleaned):
             count += len(rows)
-            if count > MAX_ROWS or len(self.saved) + len(pending) >= MAX_TABLES:
+            if count > self.max_rows or len(self.saved) + len(pending) >= self.max_tables:
                 return []
             name = f"t{len(self.saved) + len(pending) + 1}"
             names = {field for row in rows for field in fields(row)}
             total = total if type(total) is int and total >= 0 else None
             complete = total == len(rows) if total is not None else None
-            if failed or (isinstance(cleaned, dict) and cleaned.get("error")):
+            if failed:
                 complete = False
             meta = dict(table=name, tool=tool, path=path[:160], received=len(rows),
                         total=total, complete=complete)
@@ -190,7 +199,7 @@ class LocalResults:
         if not isinstance(q, dict) or not isinstance(q.get("table"), str) or q["table"] not in self.saved:
             raise QueryError("Укажи table из local_tables этого вопроса")
         meta, rows, names = self.saved[q["table"]]
-        validate(q, names)
+        validate(q, names, self.max_rows)
         refs = set(q.get("refs", []))
         matches = []
         for i, row in enumerate(rows):
