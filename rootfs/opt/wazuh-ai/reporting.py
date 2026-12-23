@@ -70,6 +70,7 @@ def parse_ai_report(raw):
                 "summary": summary,
                 "technical_report": technical,
                 "patrol_cases": obj.get("patrol_cases"),
+                **({"daily_actions": obj["daily_actions"]} if "daily_actions" in obj else {}),
                 "structured": True,
             }
     fallback = re.sub(r"^\s*```(?:json|markdown)?\s*", "", raw, flags=re.I)

@@ -682,8 +682,10 @@ def save_report(mode, analysis, context, usage):
             agents[agent] = clean_report(str(name)) if name else agents.get(agent)
         if len(agents) > 1:
             analysis["patrol_agents"] = agents
-    from patrol_notifications import DEFERRED, add_patrol_observations, append_patrol_digest, delivery_threshold, prepare_cases
+    from patrol_notifications import DEFERRED, add_patrol_observations, delivery_threshold, prepare_cases
     raw_cases = analysis.pop("patrol_cases", None)
+    if mode != "daily":
+        analysis.pop("daily_actions", None)
     if mode == "patrol":
         add_patrol_observations(analysis, usage)
         cases = prepare_cases(CFG, analysis, raw_cases, context, usage, clean_report)
@@ -694,7 +696,8 @@ def save_report(mode, analysis, context, usage):
             if minimum:
                 analysis.update(telegram_skip_reason=DEFERRED, telegram_min_priority=minimum)
     elif mode == "daily":
-        append_patrol_digest(analysis, context, REPORTS / "patrol", LOG)
+        from daily_audit import prepare_card
+        prepare_card(analysis, context, usage, clean_report)
     elif mode == "vulnerability":
         analysis["vulnerability_feed_status"] = read_vulnerability_feed_status(
             CONF / "vulnerability-feeds.json", STATE / "vulnerability-feeds.sqlite3", LOG
@@ -802,15 +805,6 @@ def investigate(mode, context, *, report_context=None, evidence=None):
     if not analysis.get("structured"):
         LOG.warning(
             "AI structured report parsing failed; priority/confidence set to undetermined"
-        )
-    if mode == "daily":
-        stats = context["known_activity_statistics"]
-        analysis["technical_report"] += (
-            "\n\n## Известная активность\n\n"
-            f"С контекстом: {stats.get('context_only', 0)}. "
-            f"Исключено из AI: {stats.get('skip_ai', 0)}. "
-            f"Без совпадения: {stats.get('unmatched', 0)}. "
-            f"Попыток неполной проверки групп: {stats.get('incomplete_group_attempts', 0)}."
         )
     if cards:
         analysis["technical_report"] += "\n\n" + cards
@@ -938,16 +932,8 @@ def _run_patrol(client, evidence):
 
 def run_daily(client):
 
-    now = datetime.now(LOCAL_TZ)
-
-    end = now.replace(
-        hour=0,
-        minute=0,
-        second=0,
-        microsecond=0
-    )
-
-    start = end - timedelta(days=1)
+    from daily_audit import window, collect
+    start, end = window(datetime.now(LOCAL_TZ))
 
     period = start.date().isoformat()
 
@@ -962,9 +948,7 @@ def run_daily(client):
 
         return
 
-    context = alert_summary(
-        client, start, end
-    )
+    context = collect(sys.modules[__name__], client, start, end)
 
     try:
         windows = daily_windows(sys.modules[__name__], client, start, end)
@@ -973,8 +957,6 @@ def run_daily(client):
     except Exception as error:
         LOG.warning("Windows evidence unavailable (%s)", type(error).__name__)
         context["windows_evidence_status"] = "Данные Windows для карточек недоступны"
-
-    context["known_activity_statistics"] = load_state("patrol", {}).get("policy_days", {}).get(period, {})
 
     path, report = investigate(
         "daily", context

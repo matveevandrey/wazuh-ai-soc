@@ -264,21 +264,17 @@ def _conclusion(value):
 
 
 def _card_spacing(mode, value):
-    if not value or mode not in {'daily', 'patrol'}:
+    if not value or mode != 'patrol':
         return value
     blocks = value.split('\n\n')
     spacer = '<p>&nbsp;</p>'
     metadata = ('**Узел:**', '**Период:**', '**События:**', '**Источник:**',
                 '**Другие кандидаты:**', '**Кандидаты патруля:**')
-    out = [spacer] if mode == 'patrol' else []
+    out = [spacer]
     for index, block in enumerate(blocks):
         if index:
             previous = blocks[index - 1]
-            if mode == 'daily':
-                separate = (block.startswith(('<table ', '**Случаев патруля в суточной сводке:**'))
-                            or previous.startswith('<table '))
-            else:
-                separate = previous.startswith(metadata) != block.startswith(metadata)
+            separate = previous.startswith(metadata) != block.startswith(metadata)
             if separate and previous != '---' and block != '---':
                 out.append(spacer)
         out.append(block)
@@ -409,6 +405,34 @@ def vulnerability_feed_table(analysis):
     return "\n".join(lines)
 
 
+def daily_message(analysis, now, max_visible, max_total, *, rich=True):
+    card = analysis["daily_card"]
+    priority = " ".join(PRIORITIES.get(analysis.get("priority"), PRIORITIES["undetermined"]))
+    status = " ".join(COMPROMISE.get(analysis.get("compromise_status"), COMPROMISE["undetermined"]))
+    if not rich:
+        return (f"**Приоритет:** {priority}\n**Компрометация:** {status}\n{card['period']}\n\n"
+                + "\n\n".join(card["front"]).replace("## ", "").replace("> ", "")
+                + "\n\n" + card["details"][0])
+    front = (f'*ZIMGUARD | SOC · {now:%d.%m.%Y %H:%M} МСК*\n\n# {LABELS["daily"]}\n\n'
+             f'**Приоритет:** {priority}\n\n**Компрометация:** {status}\n\n'
+             f'**Период:** {card["period"]}\n\n---\n\n')
+    more = []
+    for block in card["front"]:
+        part = _styled_sections(clean_markdown(block))
+        if block == card["front"][0]:
+            part = part.replace("\n&gt; ", "\n> ", 1)
+        if utf16_length(front + part) <= max_visible or block == card["front"][0]:
+            front += part + "\n\n<p>&nbsp;</p>\n\n"
+        else:
+            more.append(block)
+    result = front.removesuffix("<p>&nbsp;</p>\n\n") + "---\n\n<details>\n<summary>Показать ещё</summary>"
+    for block in more + card["details"]:
+        part = _styled_sections(clean_markdown(block), technical=True)
+        if utf16_length(result + part) + 32 <= max_total:
+            result += "\n\n" + part
+    return result + "\n\n</details>"
+
+
 def render_markdown(mode, analysis, cfg=None, now=None):
     if mode == "patrol":
         analysis = patrol_view(analysis)
@@ -420,6 +444,8 @@ def render_markdown(mode, analysis, cfg=None, now=None):
     confidence=CONFIDENCE.get(analysis.get('confidence') if structured else 'undetermined', CONFIDENCE['undetermined'])
     compromise=COMPROMISE.get(analysis.get('compromise_status') if structured else 'undetermined', COMPROMISE['undetermined'])
     now=(now or datetime.now(MSK)).astimezone(MSK)
+    if mode == "daily" and analysis.get("daily_card"):
+        return daily_message(analysis, now, max_visible, max_total)
     head=(f'*ZIMGUARD | SOC*\n\n# {LABELS[mode]}\n\n'
           f'**Приоритет:** **{priority[0]} {priority[1]}**\n\n'
           f'**Уверенность AI:** **{confidence[0]} {confidence[1]}**\n\n'
@@ -544,6 +570,14 @@ def deliver(mode, analysis, cfg, chat_id, request, log, now=None):
         else:
             log.info('Telegram rich delivered mode=%s message_id=%s', mode, sent.get('message_id'))
             return 'rich'
+    if mode == "daily" and analysis.get("daily_card"):
+        text = daily_message(analysis, now, None, None, rich=False)
+        limit = max(500, min(1800, int(cfg.get("telegram_max_chars", 1800))))
+        for part in _safe_fallback_messages(remove_links(text), LABELS[mode], limit):
+            sent = request("sendMessage", {"chat_id": chat_id, "text": part, "parse_mode": "HTML",
+                                           "disable_web_page_preview": True})
+            log.info("Telegram HTML summary delivered mode=daily message_id=%s", sent.get("message_id"))
+        return "html"
     # Preserve 1.2's fallback behavior: summary and serious technical report only.
     safe = patrol_view(analysis) if mode == "patrol" else dict(analysis)
     if not safe.get('structured'):

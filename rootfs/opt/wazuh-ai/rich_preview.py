@@ -19,12 +19,6 @@ def demo(mode):
             '| Сервер | Событий | Rule ID |\n|---|---:|---|\n| mail.example.invalid (агент id 008) | 17 | 61071 |\n| unknow (агент id 251) | 5 | 40101 |',
             '## Хронология\n\n| Время МСК | Событие |\n|---|---|\n| 10:15:01 | Отказ входа |\n| 10:15:30 | Служебный вход |\n\n## Доказательства\n\nСвязь событий не установлена.\n\n## Ограничения\n\nДемонстрация формата, не реальные журналы.'
         ),
-        'daily': (
-            'Демонстрационная оценка: без подтверждённой компрометации.',
-            'Статистика за сутки',
-            '| Показатель | Значение |\n|---|---:|\n| Всего событий | 2 000 000 |\n| Level 13–15 | 2 |\n| Узлов для проверки | 2 |',
-            '## Требуют внимания\n\n| Сервер | Проблема |\n|---|---|\n| web.example.invalid (агент id 222) | Ошибка Apache |\n| unknow (агент id 251) | Ошибки входа |\n\n## Ограничения\n\nВсе значения условные.'
-        ),
         'vulnerability': (
             'Демонстрация: одна критическая и одна высокая уязвимость. Эксплуатация не подтверждена.',
             'Приоритетные уязвимости',
@@ -38,6 +32,22 @@ def demo(mode):
             '## Приоритетные работы\n\n- Проверить web.example.invalid (агент id 222).\n- Уточнить имя unknow (агент id 251).\n\n## Ограничения\n\nВсе числа демонстрационные.'
         ),
     }
+    if mode == "daily":
+        from daily_audit import prepare_card
+        base.update(summary="ТЕСТОВОЕ СООБЩЕНИЕ. Участились отказы доступа к сервису.",
+                    technical_report="Техническая информация для локального архива.",
+                    daily_actions=[{"ref": "G1", "title": "Отказы доступа",
+                                    "action": "Проверить настройки службы и обращения пользователей."}])
+        context = {"start": "2026-12-22T07:30:00+03:00", "end": "2026-12-23T07:30:00+03:00",
+                   "daily": {"current": {"total": 12000, "level10": 113, "level12": 8, "level15": 2},
+                             "previous": {"total": 10000, "level10": 96, "level12": 10, "level15": 0},
+                             "agents": {"total": 12, "active": 11}, "groups_available": True,
+                             "groups": [{"agent": "012", "name": "srv.example.invalid", "rule": "12345",
+                                         "ref": "G1", "count": 80, "previous": 51, "max_level": 10,
+                                         "latest": "2026-12-23T07:28:00+03:00"}],
+                             "repeats": []}}
+        prepare_card(base, context, {"active_response": {"unique_ips": 2, "previous_unique_ips": 1}}, str)
+        return base
     summary, heading, table, technical = rows[mode]
     base.update(summary=('**ТЕСТОВОЕ СООБЩЕНИЕ — демонстрационные данные.**\n\n' + summary + '\n\n## ' + heading + '\n\n' + table + '\n\n## Рекомендации\n\n1. Проверить отображение таблицы.\n2. Раскрыть технический раздел.'), technical_report=technical)
     if mode == 'patrol':

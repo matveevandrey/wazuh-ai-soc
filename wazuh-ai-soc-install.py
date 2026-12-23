@@ -27,7 +27,7 @@ CONNECTION_SETTINGS = ("indexer_url", "mcp_url", "mcp_auth_url", "telegram_chat"
 
 def payload():
     files = [APP / (n + ".py") for n in
-             ("soc", "analyst", "reporting", "rich_reporting", "rich_preview", "telegram_format",
+             ("soc", "analyst", "daily_audit", "reporting", "rich_reporting", "rich_preview", "telegram_format",
               "known_activity", "active_response", "respond_event", "fast_response", "auth_correlation",
               "patrol_notifications", "patrol_evidence", "vulnerability_feeds", "windows_msrc", "package_advisories")]
     files.extend([CLI, CONF / "config.json", CONF / "CONFIG.md", CONF / "policies.json", CONF / "active-response.json",

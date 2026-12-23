@@ -124,30 +124,23 @@ class ReleaseTests(unittest.TestCase):
                       dict(regular, reason="critical"), dict(regular, level=None)):
             self.assertIsNone(threshold(cfg, analysis, dict(context, candidates=[event]), {}))
 
-    def test_daily_digest_contains_only_patrol_reports_deferred_in_period(self):
+    def test_daily_digest_contains_only_repeated_deferred_groups_in_period(self):
         from unittest.mock import Mock
-
-        module = runpy.run_path(str(INSTALL["TREE"]/"opt/wazuh-ai/patrol_notifications.py"))
-        with tempfile.TemporaryDirectory() as tmp:
+        runtime = INSTALL["TREE"] / "opt/wazuh-ai"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, "path", [str(runtime), *sys.path]):
+            from daily_audit import repeats
             reports = Path(tmp)
-            deferred = {"mode": "patrol", "created": "2026-12-07T21:00:59+03:00",
-                        "summary": "На ts1 зафиксированы ошибки КриптоПро.\n\n| Хронология |",
-                        "analysis": {"telegram_skip_reason": "below_min_priority"}}
-            examples = (
-                ("20261207-210059-000001-patrol.json", deferred),
-                ("20261207-215000-000001-patrol.json", dict(deferred, summary="уже отправлен", analysis={})),
-                ("20261207-235900-000001-patrol.json", dict(deferred, created="2026-12-08T00:00:00+03:00",
-                                                           summary="вне периода")),
-            )
-            for name, report in examples:
-                (reports/name).write_text(json.dumps(report), encoding="utf-8")
-            analysis = {"summary": "Суточное заключение.", "technical_report": "Основные детали."}
-            context = {"start": "2026-12-07T00:00:00+03:00", "end": "2026-12-08T00:00:00+03:00"}
-            module["append_patrol_digest"](analysis, context, reports, Mock())
-            self.assertIn("Случаев патруля в суточной сводке:** 1.", analysis["summary"])
-            self.assertIn("- 21:00 На ts1 зафиксированы ошибки КриптоПро.", analysis["technical_report"])
-            for omitted in ("Хронология", "уже отправлен", "вне периода"):
-                self.assertNotIn(omitted, analysis["technical_report"])
+            start = datetime.fromisoformat("2026-12-07T07:30:00+03:00")
+            row = {"agent_id": "002", "rule_id": "1", "agent_name": "ts.example.invalid"}
+            for hours in (-1, 0, 1, 2, 20, 24):
+                at = start + timedelta(hours=hours)
+                entry = {"mode": "patrol", "created": at.isoformat(),
+                         "context": {"candidates": [row, row]},
+                         "analysis": {} if hours == 2 else {"telegram_skip_reason": "below_min_priority"}}
+                (reports/f"{at:%Y%m%d-%H%M}-patrol.json").write_text(json.dumps(entry))
+            result, errors = repeats(reports, start, start + timedelta(days=1), Mock())
+            self.assertEqual(errors, 0)
+            self.assertEqual(result, [{"agent": "002", "rule": "1", "name": "ts.example.invalid", "reports": 3}])
 
     def test_patrol_cases_threshold_and_independent_digest(self):
         from unittest.mock import Mock
@@ -181,18 +174,20 @@ class ReleaseTests(unittest.TestCase):
         rows[1]["level"] = 13
         self.assertNotIn("telegram_skip_reason", prepare(cfg, analysis, raw, context, {}, str)[1])
         self.assertFalse(prepare(cfg, analysis, [dict(raw[0], candidate_refs=["C1", "C2"])], context, {}, str))
-        with tempfile.TemporaryDirectory() as tmp:
+        runtime = INSTALL["TREE"] / "opt/wazuh-ai"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, "path", [str(runtime), *sys.path]):
+            from daily_audit import repeats
             reports = Path(tmp)
-            (reports/"20261208-130100-000001-patrol.json").write_text(json.dumps({
-                "mode": "patrol", "created": "2026-12-08T13:01:00+03:00",
-                "analysis": {"telegram_cases": cards},
-            }))
-            digest = {"summary": "Суточная сводка", "technical_report": ""}
-            period = {"start": "2026-12-08T00:00:00+03:00", "end": "2026-12-09T00:00:00+03:00"}
-            module["append_patrol_digest"](digest, period, reports, Mock())
-            self.assertIn("mail.example", digest["technical_report"])
-            self.assertIn("оценка не завершена", digest["technical_report"])
-            self.assertNotIn("ts2.example", digest["technical_report"])
+            start = datetime.fromisoformat("2026-12-08T07:30:00+03:00")
+            for hour in (13, 14):
+                (reports/f"20261208-{hour}0100-000001-patrol.json").write_text(json.dumps({
+                    "mode": "patrol", "created": f"2026-12-08T{hour}:01:00+03:00",
+                    "context": context, "analysis": {"telegram_cases": cards},
+                }))
+            digest, errors = repeats(reports, start, start + timedelta(days=1), Mock())
+            self.assertEqual(errors, 0)
+            self.assertEqual(digest, [{"agent": "321", "rule": "31533", "name": "mail.example", "reports": 2,
+                                       "last_title": "ActiveSync"}])
 
     def test_mcp_response_sizes_redaction_and_limits(self):
         from unittest.mock import MagicMock
@@ -1407,12 +1402,20 @@ class ReleaseTests(unittest.TestCase):
                     self.assertIn("🟠 ВЫСОКИЙ",rendered)
                     status = "Охват проверки" if mode == "vulnerability" else "⚪ НЕ УСТАНОВЛЕНА"
                     self.assertIn("Охват Wazuh" if mode == "vulnerability" else status, rendered)
-                    self.assertIn(scale,rendered)
+                    if mode == "daily":
+                        self.assertNotIn("Уверенность AI", rendered)
+                    else:
+                        self.assertIn(scale, rendered)
                     sender = Mock(return_value={"message_id":123})
                     rich.deliver(mode,sample,{"telegram_rich_enabled":False},1,sender,Mock())
                     card = sender.call_args_list[0].args[1]["text"]
-                    for label in (heading,scale,status,"🟠 ВЫСОКИЙ"):
+                    for label in (heading,status,"🟠 ВЫСОКИЙ"):
                         self.assertIn(label,card)
+                    if mode == "daily":
+                        self.assertNotIn("Уверенность AI", card)
+                        self.assertIn("Отказы доступа", card)
+                        continue
+                    self.assertIn(scale, card)
                     if mode == "patrol":
                         self.assertIn("Хронология", sender.call_args_list[-1].args[1]["text"])
                         self.assertNotIn("Обоснование", sender.call_args_list[-1].args[1]["text"])
@@ -1436,6 +1439,12 @@ class ReleaseTests(unittest.TestCase):
                     self.assertIn("НЕ ПОДТВЕРЖДЕНА\n\n<p>&nbsp;</p>", front)
                     self.assertIn("## Заключение\n\n> ", front)
                     self.assertIn("Хронология", details)
+                elif mode == "daily":
+                    self.assertIn("Проверить настройки службы", front)
+                    self.assertNotIn("<table", front)
+                    self.assertIn("Динамика за 24 часа", details)
+                    self.assertIn("<table bordered striped compact>", details)
+                    self.assertNotIn("локального архива", message)
                 elif mode == "vulnerability":
                     self.assertIn("Охват Wazuh", front)
                     self.assertIn("Заключение", front)
@@ -1446,19 +1455,8 @@ class ReleaseTests(unittest.TestCase):
                     self.assertIn("<table bordered striped compact>", front)
                 self.assertNotIn("Рекомендации", front)
                 self.assertIn("<summary>Показать ещё</summary>", details)
-                self.assertIn("Сверить время входа" if mode == "patrol" else "Проверить отображение таблицы", details)
-            daily = rich_preview.demo("daily")
-            daily["summary"] = (
-                "Заключение за сутки.\n\n| Показатель | Значение |\n| --- | ---: |\n"
-                "| Всего | 3 |\nПроблемы для внимания: повторные сбои.\n\n"
-                "**Случаев патруля в суточной сводке:** 1."
-            )
-            front, detail = rich_preview.render_markdown("daily", daily, now=instant).split("<details>")
-            self.assertIn("> Заключение за сутки.\n\n<p>&nbsp;</p>\n\n<table", front)
-            self.assertIn("</table>\n\n<p>&nbsp;</p>\n\nПроблемы для внимания:", front)
-            self.assertIn("повторные сбои.\n\n<p>&nbsp;</p>\n\n**Случаев патруля", front)
-            self.assertEqual(front.count("<p>&nbsp;</p>"), 3)
-            self.assertNotIn("<p>&nbsp;</p>", detail)
+                if mode != "daily":
+                    self.assertIn("Сверить время входа" if mode == "patrol" else "Проверить отображение таблицы", details)
             layout = rich_preview.demo("patrol")
             layout["summary"] = "Заключение.\nУзел: сервер (агент 198). Период: 18:13–19:28 МСК.\n- Наблюдение"
             visible = rich_preview.render_markdown("patrol",layout,now=instant).split("<details>")[0]

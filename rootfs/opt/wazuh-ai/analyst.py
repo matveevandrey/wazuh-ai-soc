@@ -395,6 +395,15 @@ async def analyze(
                     selected_tool = SELECTED
                     definitions.append(DEFINITION)
                 LOG.info("Patrol selected evidence %s", json.dumps(usage["selected_events"]))
+            elif mode == "daily" and "daily" in context:
+                from daily_audit import agent_snapshot, initial as daily_initial
+                context["daily"]["agents"] = (
+                    await agent_snapshot(session, usage, cfg, LOG) if "get_wazuh_agents" in allowed else None
+                )
+                initial = daily_initial(context, clean, cfg["max_initial_context_chars"])
+                facts = json.loads(initial)
+                usage["daily_groups"] = {"sent": len(facts["groups"]), "total": facts["group_count"]}
+                LOG.info("Daily groups sent=%d total=%d", len(facts["groups"]), facts["group_count"])
             else:
                 initial = compact(context, cfg["max_initial_context_chars"])
             inputs = [{
@@ -515,6 +524,10 @@ async def analyze(
                                         "Invalid arguments"
                                     )
 
+                                if mode == "daily" and "daily" in context and backend_name in (
+                                        "get_wazuh_alerts", "get_alerts_aggregated"):
+                                    from daily_audit import mcp_arguments
+                                    arguments = mcp_arguments(arguments, context)
                                 page_limit = cfg.get("max_mcp_page_size", 50)
                                 if type(page_limit) is not int or page_limit < 1:
                                     raise ValueError("Invalid max_mcp_page_size")

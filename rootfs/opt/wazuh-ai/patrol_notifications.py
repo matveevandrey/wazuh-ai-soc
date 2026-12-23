@@ -1,6 +1,4 @@
-"""Telegram delivery threshold and the daily digest of deferred patrol reports."""
-
-import json
+"""Telegram delivery threshold and independent patrol cards."""
 import re
 from datetime import datetime
 
@@ -289,43 +287,3 @@ def prepare_cases(config, analysis, raw, context, usage, clean):
             case.update(telegram_skip_reason=INCOMPLETE, telegram_min_priority=config.get("telegram_patrol_min_priority", MINIMUM_PRIORITY))
         cards.append(case)
     return cards if used == by_ref.keys() else []
-
-
-def summary_line(summary):
-    parts = re.split(r"\n\s*\n", summary.strip()) if isinstance(summary, str) else []
-    for part in parts:
-        if part and not part.lstrip().startswith(("#", "|")):
-            line = " ".join(part.lstrip("> ").split())
-            if line:
-                return line if len(line) <= 240 else line[:239].rstrip() + "…"
-    return "Краткое заключение отсутствует."
-
-
-def append_patrol_digest(analysis, context, report_directory, log):
-    start = datetime.fromisoformat(context["start"])
-    end = datetime.fromisoformat(context["end"])
-    lines = []
-    for path in sorted(report_directory.glob(f"{start:%Y%m%d}-*-patrol.json")):
-        try:
-            patrol = json.loads(path.read_bytes())
-            if patrol.get("mode") != "patrol":
-                continue
-            created = datetime.fromisoformat(patrol["created"])
-            if start <= created < end:
-                time = created.astimezone(start.tzinfo).strftime("%H:%M")
-                stored = patrol.get("analysis", {})
-                if stored.get("telegram_skip_reason") == DEFERRED:
-                    lines.append(f"- {time} {summary_line(patrol.get('summary'))}")
-                for case in stored.get("telegram_cases", []):
-                    reason = case.get("telegram_skip_reason")
-                    if reason in DIGEST_REASONS:
-                        status = " · оценка не завершена" if reason == INCOMPLETE else ""
-                        lines.append(f"- {time} {summary_line(case.get('digest_line'))}{status}")
-        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
-            log.warning("Patrol digest skipped unreadable report %s (%s)", path.name, type(error).__name__)
-    if lines:
-        analysis["summary"] += f"\n\n**Случаев патруля в суточной сводке:** {len(lines)}."
-        details = "\n".join(lines)
-        analysis["technical_report"] = (
-            "## Случаи патруля без отдельного уведомления\n\n" + details + "\n\n" + analysis["technical_report"]
-        )

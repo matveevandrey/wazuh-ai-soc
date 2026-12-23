@@ -570,10 +570,20 @@ def attach_section(analysis, details, published, period=False):
 
 def period_summary(context, analysis, usage, path):
     start, end = utc(context["start"]), utc(context["end"])
-    published = [row for row in load_state(path) if start <= utc(row["created_at"]) < end]
+    entries = load_state(path)
+    published = [row for row in entries if start <= utc(row["created_at"]) < end]
     count = len(published)
     unique = len({row["ip"] for row in published})
     usage["active_response"] = {"published": count, "unique_ips": unique}
+    if "daily" in context:
+        before = start - (end - start)
+        usage["active_response"]["previous_unique_ips"] = len({
+            row["ip"] for row in entries if before <= utc(row["created_at"]) < start
+        })
+        analysis["technical_report"] += (
+            f"\n\n## Активная реакция\n\nПубликаций за 24 часа — {count}. Уникальных IP — {unique}."
+        )
+        return
     attach_section(analysis,
                    f"Публикаций за период — {count}. Уникальных адресов — {unique}.",
                    count, period=True)
