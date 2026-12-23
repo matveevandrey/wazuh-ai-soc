@@ -25,7 +25,9 @@ def notification(rows, local_tz):
     lines = [f"🛡 <b>{head}</b>"]
     for row in rows[:5]:
         host = " ".join(str(row["agent_name"]).split())[:100]
-        reason = " ".join(str(row["reason"]).split())[:120]
+        reason = " ".join(str(row["reason"]).split())
+        if len(reason) > 120:
+            reason = (reason[:120].rsplit(" ", 1)[0] or reason[:119])[:119].rstrip(".,;:") + "…"
         timeout = row["timeout"]
         end = active_response.utc(row["expires_at"]).astimezone(local_tz)
         unit = {"s": "сек", "m": "мин", "h": "ч", "d": "дн"}[timeout[-1]]
@@ -44,13 +46,21 @@ def notification(rows, local_tz):
     return "\n".join(lines)
 
 
-def announce(soc, results, mode="fast"):
+def log_publications(soc, results, mode):
     published = [row for row in results if row["status"] == "published"]
-    if not published:
-        return
     for row in published:
         soc.LOG.info("Active response published mode=%s ip=%s timeout=%s agent=%s rule=%s alert=%s",
                      mode, row["ip"], row["timeout"], row["agent_id"], row["rule_id"], row["alert_id"])
+    return published
+
+
+def announce(soc, results):
+    send_publications(soc, log_publications(soc, results, "fast"), "fast")
+
+
+def send_publications(soc, published, mode):
+    if not published:
+        return
     if soc.CFG.get("telegram_enabled") and soc.CFG.get("telegram_active_response", True):
         try:
             message = soc.telegram_request("sendMessage", {

@@ -587,25 +587,45 @@ def telegram_request(method, payload=None):
     return result
 
 def notify(mode, analysis, path):
+    publications = analysis.get("patrol_publications") if mode == "patrol" else None
+    def short_notice(cause):
+        if publications and CFG.get("telegram_enabled") and CFG.get("telegram_active_response", True):
+            from fast_response import send_publications
+            LOG.info("Patrol publication notice reason=%s count=%d", cause, len(publications))
+            send_publications(sys.modules[__name__], publications, "patrol")
+
     if not CFG["telegram_enabled"] or not CFG.get("telegram_" + mode, False):
         LOG.info("Telegram disabled mode=%s", mode)
+        short_notice("patrol_disabled")
         return False
     from patrol_notifications import DIGEST_REASONS
     reason = analysis.get("telegram_skip_reason")
-    if mode == "patrol" and reason in DIGEST_REASONS:
+    if mode == "patrol" and not publications and reason in DIGEST_REASONS:
         LOG.info("Telegram skipped mode=patrol reason=%s priority=%s min_priority=%s report=%s",
                  reason, analysis["priority"], analysis["telegram_min_priority"], path)
         return False
+    delivered = False
+    def send(method, payload):
+        nonlocal delivered
+        result = telegram_request(method, payload)
+        delivered = True
+        return result
+
     try:
         safe = dict(analysis)
         for field in ("summary", "technical_report", "priority_reason", "confidence_reason"):
             safe[field] = clean_report(str(safe.get(field, "")))
-        transport = deliver(mode, safe, CFG, CREDS["telegram_chat"], telegram_request, LOG)
+        transport = deliver(mode, safe, CFG, CREDS["telegram_chat"], send, LOG)
+        if publications:
+            LOG.info("Patrol publications included in card count=%d report=%s", len(publications), path)
         LOG.info("Telegram delivery complete mode=%s transport=%s", mode, transport)
         return True
     except Exception as exc:
         # Do not log request URLs, headers, raw reports or arbitrary exception content.
         LOG.error("Telegram delivery failed mode=%s error=%s", mode, type(exc).__name__)
+        # Never retry uncertain transport failures or a rejected follow-up after the summary.
+        if not delivered and isinstance(exc, TelegramRejected):
+            short_notice("card_rejected")
         return False
 
 

@@ -289,7 +289,7 @@ def apply_proposals(proposals, groups, timeouts, entries, now, clean, *,
     if not isinstance(proposals, list):
         raise ValueError("Expected an array of reactions")
     history = retained_entries(entries, now, retention)
-    active = {row["ip"] for row in history if expires(row) > now}
+    active = {row["ip"]: row for row in history if expires(row) > now}
     seen = {alert for row in history for alert in row["alert_ids"]}
     compact_bytes = len(compact_json(live_view(history, now)))
     previous = {}
@@ -323,7 +323,10 @@ def apply_proposals(proposals, groups, timeouts, entries, now, clean, *,
                       agent_name=row["agent_name"], rule_id=row["rule_id"],
                       alert_id=row["alert_id"], reason=safe_reason)
         if ip in active:
-            results.append(dict(result, status="already_active"))
+            current = active[ip]
+            results.append(dict(result, status="already_active",
+                                timeout=duration_label(current["duration_seconds"]),
+                                expires_at=expires(current).isoformat()))
             continue
         if ip in previous and any(utc(rows[i]["timestamp"]) <= previous[ip] for i in ids):
             continue
@@ -339,7 +342,7 @@ def apply_proposals(proposals, groups, timeouts, entries, now, clean, *,
             results.append(dict(result, status="fetch_limit"))
             continue
         history.append(record)
-        active.add(ip)
+        active[ip] = record
         seen.update(ids)
         compact_bytes = next_size
         added += 1
@@ -635,11 +638,11 @@ def review(soc, mode, context, analysis, usage, *, evidence=None):
         soc.LOG.info("Patrol active response: eligible_ips=%d assessed=%d history_complete=%d published=%d fetch_limit=%d",
                      len(groups), sum(row["status"] != "assessment_unavailable" for row in assessments),
                      sum(item["status"] == "complete" for item in history.values()), added, at_capacity)
-        attach_section(analysis, patrol_assessment_details(assessments), 0)
         if added:
-            from fast_response import announce
+            from fast_response import log_publications
 
-            announce(soc, results, mode="patrol")
+            log_publications(soc, results, "patrol")
+        attach_section(analysis, patrol_assessment_details(assessments), 0)
     except Exception as error:
         soc.LOG.warning("Active response unavailable (%s)", type(error).__name__)
         usage.setdefault("active_response", {"status": "error"})

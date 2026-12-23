@@ -351,9 +351,23 @@ def _vulnerability_summary(summary, technical):
     return '\n\n'.join(visible), technical
 
 
-def patrol_observation_text(analysis):
+def patrol_observation_text(analysis, budget=1500):
     value = clean_markdown(analysis.get("operator_response"))
-    return f'**Активная реакция:** {value}\n\n' if value else ''
+    if not value:
+        return ''
+    label = '**Активная реакция:** '
+    if utf16_length(label + value) > budget:
+        lines = [line for line in value.splitlines() if line]
+        kept = []
+        size = utf16_length(label) + 60
+        for line in lines:
+            size += utf16_length(line) + 2
+            if size > budget:
+                break
+            kept.append(line)
+        kept.append(f'Ещё записей в локальном отчёте — {len(lines)-len(kept)}.')
+        value = '\n\n'.join(kept)
+    return label + value + '\n\n'
 
 
 def patrol_view(analysis):
@@ -596,7 +610,9 @@ def deliver(mode, analysis, cfg, chat_id, request, log, now=None):
         if title:
             safe["summary"] = title + "\n\n" + safe["summary"]
     if mode == 'patrol':
-        safe["summary"] = patrol_observation_text(safe) + safe["summary"]
+        budget = min(450, int(cfg.get('telegram_summary_chars', 950)),
+                     max(210, int(cfg.get('telegram_max_chars', 1800)) - 300))
+        safe["summary"] = patrol_observation_text(safe, budget) + safe["summary"]
         safe["hide_compromise"] = safe.get("compromise_status") == "not_applicable"
     if mode == 'vulnerability':
         safe.setdefault("vulnerability_coverage", "Данные об охвате недоступны.")

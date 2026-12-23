@@ -449,6 +449,23 @@ class Window:
         require(uid in identities,"Group and rate snapshot differ")
         return not in_spans(t,spans)
 
+    def frequency(self, c, after=None, fresh=None):
+        key = {"high_event_rate": "level10_threshold",
+               "repeated_level12": "level12_threshold"}.get(c.get("reason"))
+        if not key:
+            return None
+        threshold = self.soc.CFG.get(key)
+        if after is not None:
+            require(type(threshold) is int, "Missing frequency threshold")
+        decision = ("incomplete_forwarded" if after is None else
+                    "below_threshold" if after < threshold else
+                    "selected" if fresh else "no_new_events")
+        self.soc.LOG.info("Patrol frequency agent=%s rule=%s reason=%s original=%d "
+                          "after_policy=%s threshold=%s new=%s decision=%s",
+                          c["agent_id"], c["rule_id"], c["reason"], c["count"],
+                          after, threshold, fresh, decision)
+        return threshold
+
     def evaluate(self,c,evidence=None):
         if c["rule_id"] == "auth_correlation":
             return c
@@ -467,25 +484,29 @@ class Window:
         changes = {}
         counts = collections.Counter()
         hints = {}
+        after = 0
         for uid,s in docs.items():
             t = instant(s["timestamp"])
             require(self.start<=t<self.end and field(s,"agent.id")==c["agent_id"]
                     and field(s,"rule.id")==c["rule_id"],"Unexpected document in group")
-            if uid in self.ledger:
-                continue
             matched = [p for p in self.ps if matches(p,s,self.special) and self.within_limit(p,uid,t)]
-            context = [p for p in matched if p.get("action","context_only")=="context_only"]
             # A context-only match wins conflicts so the evidence still reaches AI.
             decision = event_profile_decision(matched)
+            # Overlap affects frequency, but never becomes fresh evidence or stats twice.
+            after += decision != "skip_ai"
+            if uid in self.ledger:
+                continue
             changes[uid] = t.isoformat()
             counts[decision] += 1
             if decision!="skip_ai":
                 keep.append(s)
                 kept_ids.append(uid)
-                for p in context:
-                    hints[p["id"]] = p["description"]
+                for p in matched:
+                    if p.get("action","context_only") == "context_only":
+                        hints[p["id"]] = p["description"]
         out = None
-        if keep:
+        threshold = self.frequency(c, after, len(keep))
+        if keep and (threshold is None or after >= threshold):
             latest = max(keep,key=lambda s:instant(s["timestamp"]))
             sample = {k:latest[k] for k in ("timestamp","agent","rule") if k in latest}
             sample["data"] = {k:latest["data"][k] for k in ("srcip","dstip","protocol","id")
@@ -499,6 +520,8 @@ class Window:
             out = dict(c, count=len(keep), level=max(int(s["rule"]["level"]) for s in keep),
                        latest=latest["timestamp"],sample=sample,selected_group_count=c["count"],
                        known_activity=hints,policy_event_counts=dict(counts))
+            if threshold is not None:
+                out.update(window_after_policy=after, frequency_threshold=threshold)
             if c["agent_id"] == "000":
                 breakdown = syslog_breakdown(keep)
                 if breakdown:
@@ -597,6 +620,7 @@ def plan(soc,client,start,end,now,candidates,seen,state,ps,capacity=100,evidence
         except Exception as e:
             soc.LOG.warning("Policy evaluation incomplete, forwarding original group %s (%s)",
                             c["key"],type(e).__name__)
+            window.frequency(c)
             window.counts["incomplete_group_attempts"] += 1
             out = c
         if out is not None:
@@ -1234,7 +1258,8 @@ def selftest():
             self.closed = True
             return SimpleNamespace(raise_for_status=lambda:None)
 
-    soc = SimpleNamespace(CFG={"special_rule_ids":["40112"],"deduplication_minutes":60},
+    soc = SimpleNamespace(CFG={"special_rule_ids":["40112"],"deduplication_minutes":60,
+                               "level10_threshold":6},
                           ALERT_INDEX="alerts",time_filter=lambda a,b:{"range":{}},
                           LOG=logging.getLogger("self-test"),stamp=lambda t:t.isoformat())
     c = dict(agent_id="007",rule_id="31533",count=104,reason="high_event_rate",

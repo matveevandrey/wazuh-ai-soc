@@ -1,6 +1,6 @@
 """Telegram delivery threshold and independent patrol cards."""
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 
 MINIMUM_PRIORITY = "medium"
@@ -96,6 +96,19 @@ def query_counts(query):
     return tuple(display(query.get(key)) for key in ("total_matches", "received", "sent"))
 
 
+def publication_text(row):
+    end = ""
+    if row.get("expires_at"):
+        stamp = datetime.fromisoformat(row["expires_at"]).astimezone(timezone(timedelta(hours=3)))
+        end = f" до {stamp:%d.%m.%Y %H:%M:%S} МСК"
+    if row["status"] == "already_active":
+        return f"{row['ip']} уже в списке SOC{end}. Срок сохранён."
+    ttl = row.get("timeout", "")
+    unit = {"s": "сек", "m": "мин", "h": "ч", "d": "дн"}.get(ttl[-1:])
+    duration = f" на {ttl[:-1]} {unit}" if unit else ""
+    return f"{row['ip']} опубликован в списке SOC{duration}{',' if end else ''}{end}."
+
+
 def add_patrol_observations(analysis, usage, candidates=None):
     scopes = {alert_scope(row) for row in candidates} if candidates is not None else None
     queries = [row for row in usage.get("mcp_coverage", [])
@@ -118,16 +131,23 @@ def add_patrol_observations(analysis, usage, candidates=None):
     analysis["response_observation"] = response_observation(usage.get("active_response", {}), scopes)
     reaction = usage.get("active_response", {})
     notices = []
+    publications = {}
+    existing = {}
     for row in reaction.get("decisions", []):
         if scopes is not None and alert_scope(row) not in scopes:
             continue
         if row.get("status") == "published" and row.get("ip"):
-            notices.append(f"{row['ip']} опубликован в списке SOC на {row.get('timeout', 'заданный срок')}.")
+            publications[row["ip"]] = row
+        elif row.get("status") == "already_active" and row.get("ip"):
+            existing[row["ip"]] = row
         elif row.get("status") == "fetch_limit":
             notices.append("Список SOC заполнен. Требуется проверка публикации.")
     if reaction.get("status") == "error":
         notices.append("Проверьте работу активной реакции.")
-    analysis["operator_response"] = " ".join(dict.fromkeys(notices))
+    analysis["patrol_publications"] = list(publications.values())
+    lines = [publication_text(row) for row in publications.values()]
+    lines.extend(publication_text(row) for ip, row in existing.items() if ip not in publications)
+    analysis["operator_response"] = "\n\n".join([*lines, *dict.fromkeys(notices)])
     details = []
     if queries:
         details = ["| Запрос | Найдено | MCP → AI | Ограничение |", "| --- | ---: | ---: | --- |"]
@@ -215,6 +235,7 @@ def prepare_cases(config, analysis, raw, context, usage, clean):
             or any(pair(row) not in {pair(candidate) for candidate in candidates} for row in published)):
         return []
     used = set()
+    assigned = set()
     cards = []
     for item in raw:
         if not isinstance(item, dict):
@@ -258,6 +279,10 @@ def prepare_cases(config, analysis, raw, context, usage, clean):
             technical = "## Связь между событиями\n\n" + fields["connection_reason"] + "\n\n" + technical
         case_scopes = {pair(row) for row in rows}
         hits = [record for record in published if pair(record) in case_scopes]
+        # If one publication maps to multiple cards, keep the single combined report.
+        if any(record["ip"] in assigned for record in hits):
+            return []
+        assigned.update(record["ip"] for record in hits)
         assessments = case_assessments(reaction, case_scopes)
         if assessments:
             from active_response import patrol_assessment_details
