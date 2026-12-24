@@ -96,6 +96,7 @@ import patrol_evidence, patrol_notifications, rich_preview, rich_reporting, vuln
 assert "get_wazuh_vulnerabilities" in analyst.TOOLS["patrol"]
 cfg = json.loads(Path('/etc/wazuh-ai/config.json').read_bytes())
 print("Разделение событий", vulnerability_events.STATE, "| доставка", cfg.get("telegram_vulnerability"))
+print("Окно объединения, ч", vulnerability_events.merge_window(cfg).total_seconds() / 3600)
 profiles = known_activity.profiles()
 print("SOC", Path("VERSION").read_text().strip(), "| профилей", len(profiles))
 print("Пороги уровней 10 и 12", cfg["level10_threshold"], cfg["level12_threshold"])
@@ -135,13 +136,26 @@ def main():
                 if time.monotonic() >= deadline:
                     raise SystemExit("SOC занят. Файлы не изменены.")
                 time.sleep(1)
+        current = json.loads((CONF / "config.json").read_bytes())
+        if current != config:
+            raise ValueError("Configuration changed while waiting for the SOC lock")
         files = payload(APP, CONF)
         if args.vulnerability_only:
-            keep = {"soc.py", "analyst.py", "known_activity.py", "patrol_evidence.py", "respond_event.py",
-                    "fast_response.py", "active_response.py", "vulnerability_events.py", "patrol.txt", "daily_audit.py", "daily.txt", "VERSION"}
+            keep = {"soc.py", "vulnerability_events.py", "VERSION"}
             files = {path: data for path, data in files.items() if path.name in keep}
             if set(path.name for path in files) != keep:
                 raise ValueError("Incomplete vulnerability update")
+        path = CONF / "config.json"
+        if path.is_symlink() or path.parent.resolve() != path.parent:
+            raise ValueError(f"Unexpected link: {path}")
+        field = "vulnerability_merge_hours"
+        if field not in config:
+            if args.check:
+                raise ValueError("Missing " + field)
+            config[field] = json.loads((ROOT / "rootfs/etc/wazuh-ai/config.json").read_bytes())[field]
+            files[path] = (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode()
+        if type(config[field]) is not int or not 1 <= config[field] <= 24 * config["report_retention_days"]:
+            raise ValueError("Invalid " + field)
         if args.check:
             verify(files)
         else:

@@ -56,6 +56,7 @@
   "telegram_patrol_min_priority": "medium",
   "telegram_daily": true,
   "telegram_vulnerability": true,
+  "vulnerability_merge_hours": 24,
   "telegram_package_advisories": false,
   "telegram_weekly": true,
   "telegram_max_chars": 1800,

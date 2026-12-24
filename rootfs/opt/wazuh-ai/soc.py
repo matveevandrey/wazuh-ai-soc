@@ -738,6 +738,18 @@ def save_report(mode, analysis, context, usage):
                 f" Текущие записи по уровням: Critical {context['critical_count']},"
                 f" High {context['high_count']}."
             )
+        closed = context.get("scanner_closures")
+        if closed is not None:
+            analysis["vulnerability_coverage"] += (
+                f" За 24 ч Wazuh закрыл находок High/Critical: {closed['findings']}"
+                f" (узлов {closed['agents']}, уникальных CVE {closed['cves']})."
+            )
+            if closed["findings"]:
+                analysis["technical_report"] += (
+                    "\n\n### Закрытия сканера\n\n"
+                    f"{closed['start']} — {closed['end']}. Учитываются явные статусы Solved "
+                    "по каждой установке и CVE. Установка исправления требует отдельной проверки."
+                )
         windows = context.get("windows_msrc")
         if windows is not None:
             from windows_msrc import report_parts
@@ -1048,7 +1060,7 @@ def run_weekly(client):
 
     notify("weekly", report, path)
 
-def run_vulnerability(client):
+def run_vulnerability(client, closures=None):
 
     snapshot = vulnerability_snapshot(
         client
@@ -1084,6 +1096,7 @@ def run_vulnerability(client):
 
     critical = sum(item["severity"] == "critical" for item in snapshot.values())
     context = {
+        "scanner_closures": closures,
         "critical_count": critical,
         "high_count": len(snapshot) - critical,
         "initial_snapshot": old is None,
@@ -1113,7 +1126,7 @@ def run_vulnerability(client):
     windows["new_count"] = len(new_keys)
     today = stamp(utcnow())[:10]
     if (old is not None and not added and not removed and not new_keys
-            and (not snapshot or old.get("audit_day") == today)):
+            and (old.get("audit_day") == today or (not snapshot and not (closures or {}).get("findings")))):
         if windows["status"] == "ok" and old_keys != current_keys and 0 < windows["checked"] == windows["inventory"]:
             save_state("vulnerabilities", {**old, "windows_msrc_keys": sorted(current_keys)})
 
@@ -1391,14 +1404,14 @@ def main():
                 handlers = {
                     "patrol": run_patrol,
                     "daily": run_daily,
-                    "vulnerability": run_vulnerability,
                     "weekly": run_weekly
                 }
 
                 if args.mode == "vulnerability":
-                    from vulnerability_events import process
+                    from vulnerability_events import process, morning_closures
                     process(sys.modules[__name__], client, reconcile=True)
-                if args.mode == "scheduled-patrol":
+                    run_vulnerability(client, morning_closures(sys.modules[__name__], client))
+                elif args.mode == "scheduled-patrol":
                     from fast_response import dispatch
 
                     dispatch(sys.modules[__name__], client)
