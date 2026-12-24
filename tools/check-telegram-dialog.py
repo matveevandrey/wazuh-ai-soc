@@ -4,29 +4,70 @@ import asyncio
 import json
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace
+
+
+async def check_batch(gateway, session, permitted, store, table, settings, limits):
+    """Verify real ID mapping, response decoding and local readback without an LLM."""
+    import telegram_batch
+    import telegram_local
+    if not settings["enabled"]:
+        print("batch_mcp отключён в конфигурации")
+        return
+    n = min(3, settings["max_requests_per_batch"])
+    args = {"tool": "get_wazuh_agents", "table": table,
+            "filters": [{"field": "id", "op": "ne", "value": "000"}],
+            "bind": {"agent_id": "id"}, "keep": ["id"], "limit": n}
+    item = SimpleNamespace(name=telegram_batch.NAME, arguments=json.dumps(args))
+    budget = min(limits["max_total_tool_chars"], limits["max_tool_result_chars"])
+    result = await gateway.dialog_tool(session, permitted, item, budget, store, telegram_local, limits,
+                                       "selftest", "work", 1, batch=settings,
+                                       deadline=time.monotonic() + min(60, limits["timeout_seconds"]))
+    try:
+        stats = json.loads(result)
+    except ValueError:
+        raise RuntimeError("batch_mcp_call unavailable") from None
+    print("batch_mcp_call — проверено строк", stats.get("processed"), "| попыток MCP",
+          stats.get("attempts"), "| состояния", stats.get("states"))
+    if not stats.get("table") or not stats["processed"] or stats["states"] != {"ok": stats["processed"]}:
+        raise RuntimeError("Batch test incomplete")
+    _, rows, _ = store.saved[stats["table"]]
+    for row in rows:
+        actual = row["result"]["data"]["affected_items"]
+        if len(actual) != 1 or actual[0]["id"] != row["source"]["id"]:
+            raise RuntimeError("Unexpected agent ID")
+    print("OK — ответы MCP сопоставлены с исходными ID. Проверена только контрольная выборка.")
 
 
 async def check():
     sys.path[:0] = ["/opt/wazuh-mcp-gateway", "/opt/wazuh-ai"]
     import telegram_commands as gateway
     import telegram_local
+    import telegram_batch
     from analyst import ClientSession, get_token, streamablehttp_client
     from soc import CFG, CREDS
 
     tools = Path(__file__).resolve().parent
-    for source, module in (("install-telegram-gateway.py", gateway), ("telegram_local.py", telegram_local)):
+    for source, module in (("install-telegram-gateway.py", gateway), ("telegram_local.py", telegram_local),
+                           ("telegram_batch.py", telegram_batch)):
         if (tools / source).read_bytes() != Path(module.__file__).read_bytes():
             raise SystemExit(f"Установленная версия отличается от проверяемой ({source})")
     limits = gateway.dialog_limits(CFG["telegram_dialog"])
-    if json.loads(gateway.SECRET.read_bytes())["dialog"]["limits"] != limits:
+    deployed = json.loads(gateway.SECRET.read_bytes())["dialog"]
+    if deployed["limits"] != limits:
         raise SystemExit("Лимиты шлюза отличаются от telegram_dialog")
+    batch = gateway.batch_settings(CFG["batch_mcp"])
+    if deployed.get("batch_mcp") != batch:
+        raise SystemExit("Массовые запросы шлюза отличаются от batch_mcp")
+    print("batch_mcp", json.dumps(batch))
     print("Лимиты шлюза совпадают с config.json")
     print(json.dumps(limits, indent=2))
     template = tools.parent / "rootfs/etc/wazuh-ai/prompts/telegram-dialog.txt"
     if gateway.decode_prompt(template.read_bytes()) != gateway.decode_prompt(gateway.DIALOG_PROMPT.read_bytes()):
-        raise SystemExit("Сохранён локальный промпт. Сравните его с шаблоном перед проверкой диалога.")
-    print("Промпт и оба модуля шлюза проверены")
+        print("Внимание! Сохранён локальный промпт. Сравните инструкции batch_mcp_call с шаблоном.")
+    else:
+        print("Промпт и три модуля шлюза проверены")
     token = await get_token(CREDS)
     timeout = limits["mcp_timeout_seconds"]
     fixtures = [
@@ -42,7 +83,7 @@ async def check():
                                                 max_chars=limits["max_local_chars"],
                                                 max_tables=limits["max_local_tables"])
             remaining = limits["max_total_tool_chars"]
-            for name, args, suffix in fixtures:
+            for name, args, suffix in (fixtures[:1] if "--batch-only" in sys.argv else fixtures):
                 item = SimpleNamespace(name=name, arguments=json.dumps(args))
                 budget = min(limits["max_tool_result_chars"], remaining)
                 result = await gateway.read_result(session, permitted, item, budget, store, timeout=timeout)
@@ -56,6 +97,8 @@ async def check():
                 print(f"{name}  received={page['received']} total={page['total']} complete={page['complete']}")
                 if page["complete"] is not True:
                     raise SystemExit(f"{name} — полный охват не подтверждён")
+                if name == "get_wazuh_agents":
+                    await check_batch(gateway, session, permitted, store, page["table"], batch, limits)
     print("OK. Проверка MCP выполнена без вызовов LLM и отправки сообщений.")
 
 

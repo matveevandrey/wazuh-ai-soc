@@ -81,13 +81,15 @@ def fields(row, prefix="", depth=0):
 
 
 def get(row, path):
-    if path in row:
-        return row[path]
-    for part in path.split("."):
+    while True:
         if not isinstance(row, dict):
             return None
+        if path in row:
+            return row[path]
+        part, dot, path = path.partition(".")
+        if not dot:
+            return None
         row = row.get(part)
-    return row
 
 
 def compare(value, op, expected):
@@ -195,7 +197,7 @@ class LocalResults:
             index.append(dict(meta, fields=sorted(names)[:100], field_count=len(names)))
         return index
 
-    def query(self, q, budget):
+    def matching(self, q):
         if not isinstance(q, dict) or not isinstance(q.get("table"), str) or q["table"] not in self.saved:
             raise QueryError("Укажи table из local_tables этого вопроса")
         meta, rows, names = self.saved[q["table"]]
@@ -211,6 +213,12 @@ class LocalResults:
         if any(not re.fullmatch(re.escape(meta["table"]) + r":(0|[1-9]\d{0,5})", ref)
                or int(ref.split(":")[1]) >= len(rows) for ref in refs):
             raise QueryError("Ссылка отсутствует в таблице")
+        checked = {c["field"] for c in q.get("filters", []) if c["op"] != "exists"}
+        missing = sum(any(get(row, k) is None for k in checked) for row in rows) if checked else 0
+        return meta, matches, missing
+
+    def query(self, q, budget):
+        meta, matches, missing = self.matching(q)
         matched = len(matches)
         group = q.get("group_by") or q.get("distinct")
         if group:
@@ -230,8 +238,6 @@ class LocalResults:
             present.sort(key=lambda pair: sort_key(key(pair)), reverse=q.get("descending", False))
             matches = present + [pair for pair in matches if key(pair) is None]
         offset = q.get("offset", 0)
-        checked = {c["field"] for c in q.get("filters", []) if c["op"] != "exists"}
-        missing = sum(any(get(row, k) is None for k in checked) for row in rows) if checked else 0
         info = dict(meta, matched=matched, result_count=len(matches), offset=offset,
                     missing_filter_fields=missing)
         page = []

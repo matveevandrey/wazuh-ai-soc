@@ -30,6 +30,13 @@
   "api_timeout_seconds": 120,
   "report_retention_days": 180,
   "telegram_enabled": true,
+  "batch_mcp": {
+    "enabled": true,
+    "max_requests_per_batch": 300,
+    "max_concurrent_requests": 5,
+    "request_timeout_seconds": 15,
+    "max_retries": 1
+  },
   "telegram_dialog": {
     "max_tool_calls": 12,
     "max_tool_result_chars": 60000,

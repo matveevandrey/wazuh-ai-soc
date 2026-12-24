@@ -51,6 +51,26 @@ PREVIOUS_DEFAULT_PROMPT = "c9e0b1d93d63d77b0daa046dc21022deafbe3b0773314dca13b65
 INVENTORY_PROMPT = "1c77079b76245ad6343d55448da36deb37a9715cafe1d1cfb7d8bf4fb00f3ca2"
 LOCAL_PROMPT = "5d350ef7911aa1ec94f9c5dfa330498effc0d53736f9a28e5464dad69ce3a8ee"
 BUDGET_PROMPT = "a86d8b6024010a4da6311b5cf2e696bd2bbf2b2aebb3ff1d0dd639bcaafe651b"
+REVIEW_PROMPT = "894864d7c3fc5ac6c83a61f56da8dec73408e5104735bba0213275ae8b66dce0"
+DEFAULT_BATCH = {
+    "enabled": True, "max_requests_per_batch": 300, "max_concurrent_requests": 5,
+    "request_timeout_seconds": 15, "max_retries": 1,
+}
+
+
+def batch_settings(overrides):
+    if not isinstance(overrides, dict) or overrides.keys() - DEFAULT_BATCH.keys():
+        raise ValueError("Invalid batch_mcp settings")
+    values = {**DEFAULT_BATCH, **overrides}
+    if type(values["enabled"]) is not bool:
+        raise ValueError("batch_mcp.enabled must be boolean")
+    for key, low, high in (("max_requests_per_batch", 1, 25000), ("max_concurrent_requests", 1, 32),
+                           ("request_timeout_seconds", 1, 240), ("max_retries", 0, 3)):
+        if type(values[key]) is not int or not low <= values[key] <= high:
+            raise ValueError(f"batch_mcp.{key} must be an integer in {low}..{high}")
+    return values
+
+
 DEFAULT_LIMITS = {
     "max_tool_calls": 12, "max_tool_result_chars": 60000, "max_total_tool_chars": 120000,
     "max_output_tokens": 3500, "final_max_output_tokens": 16000,
@@ -263,6 +283,13 @@ def decode_evidence(text):
     return json.loads(text)
 
 
+def batch_evidence(reply):
+    evidence = getattr(reply, "structuredContent", None)
+    if evidence is None:
+        evidence = decode_evidence("\n".join(part.text for part in reply.content if part.type == "text"))
+    return clean_evidence(evidence)
+
+
 async def read_result(session, permitted, item, remaining, local=None, *,
                       timeout=DEFAULT_LIMITS["mcp_timeout_seconds"], dialog_id="-"):
     if item.name not in permitted:
@@ -448,7 +475,24 @@ def local_parameters(query):
     return json.dumps(params, ensure_ascii=False, separators=(",", ":"))
 
 
-async def dialog_tool(session, permitted, item, budget, local, local_api, limits, dialog_id, phase, number):
+async def dialog_tool(session, permitted, item, budget, local, local_api, limits, dialog_id, phase, number,
+                      *, batch=None, deadline=None):
+    if item.name == "batch_mcp_call":
+        import telegram_batch
+        try:
+            if not batch or not batch["enabled"] or deadline is None:
+                return "Серии запросов отключены."
+            q = json.loads(item.arguments)
+            return await telegram_batch.execute(
+                session, dialog_tools(permitted), q, local, batch, budget, batch_evidence,
+                deadline, LOG, dialog_id, phase, number)
+        except local_api.QueryError as error:
+            LOG.info("Telegram batch rejected dialog=%s phase=%s round=%s reason=query_error",
+                     dialog_id, phase, number)
+            return str(error)
+        except Exception as error:
+            LOG.warning("Telegram batch failed dialog=%s type=%s", dialog_id, type(error).__name__)
+            return "Серия не завершена. Проверь параметры и охват."
     if item.name != local_api.NAME:
         return await read_result(session, permitted, item, budget, local,
                                  timeout=limits["mcp_timeout_seconds"], dialog_id=dialog_id)
@@ -485,8 +529,10 @@ DIALOG_ERRORS = {
 async def answer_dialog(upstream, token_provider, settings, question, context):
     from openai import AsyncOpenAI
     import telegram_local as local_api
+    import telegram_batch
 
     limits = dialog_limits(settings.get("limits", {}))
+    batch = batch_settings(settings.get("batch_mcp", {}))
     local = local_api.LocalResults(max_chars=limits["max_local_chars"], max_rows=limits["max_local_rows"],
                                    max_tables=limits["max_local_tables"])
     dialog_id = os.urandom(6).hex()
@@ -510,9 +556,13 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
             "output_tokens_available": limits["final_max_output_tokens" if final else "max_output_tokens"],
             "request_timeout_seconds": min(limits["api_timeout_seconds"], seconds),
             "seconds_remaining": round(seconds, 2), "available_datasets": local.summary(),
+            "batch_mcp": batch,
         }
 
-    async with open_mcp(upstream, token_provider, limits["mcp_timeout_seconds"]) as (session, _):
+    transport_timeout = limits["mcp_timeout_seconds"]
+    if batch["enabled"]:
+        transport_timeout = max(transport_timeout, batch["request_timeout_seconds"])
+    async with open_mcp(upstream, token_provider, transport_timeout) as (session, _):
         entries = await catalog(session)
         permitted = dialog_tools(entries)
         definitions = [
@@ -534,6 +584,8 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
                 phase_end = work_deadline if phase == "work" else review_deadline
                 while True:
                     available = definitions + ([local_api.TOOL] if local.saved else [])
+                    if local.saved and batch["enabled"] and permitted and len(local.saved) < local.max_tables:
+                        available.append(telegram_batch.TOOL)
                     seconds = phase_end - time.monotonic()
                     if seconds <= 0:
                         stop = stop or "time_reserved"
@@ -578,7 +630,7 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
                     try:
                         result = await asyncio.wait_for(
                             dialog_tool(session, permitted, item, budget, local, local_api, limits,
-                                        dialog_id, phase, number),
+                                        dialog_id, phase, number, batch=batch, deadline=phase_end - 0.5),
                             timeout=max(0, phase_end - time.monotonic()))
                     except asyncio.TimeoutError:
                         stop = "time_reserved"
@@ -852,6 +904,7 @@ async def receive(upstream, token_provider):
         settings = config.get("dialog")
         limits = dialog_limits((settings or {}).get("limits", {}))
         if settings:
+            batch_settings(settings.get("batch_mcp", {}))
             settings["instructions"] = decode_prompt((directory / DIALOG_PROMPT.name).read_bytes())
         dialog = partial(answer_dialog, upstream, token_provider, settings) if settings else None
         allowed_users = frozenset(settings.get("allowed_users", [])) if settings else frozenset()
@@ -954,7 +1007,8 @@ def prompt_to_install(target, installer):
         current = target.read_bytes()
         decode_prompt(current)
         normalized = current.replace(b"\r\n", b"\n")
-        if sha256(normalized).hexdigest() not in {PREVIOUS_DEFAULT_PROMPT, INVENTORY_PROMPT, LOCAL_PROMPT, BUDGET_PROMPT}:
+        if sha256(normalized).hexdigest() not in {PREVIOUS_DEFAULT_PROMPT, INVENTORY_PROMPT, LOCAL_PROMPT,
+                                                  BUDGET_PROMPT, REVIEW_PROMPT}:
             return None
     source = installer.with_name(target.name)
     if not source.is_file():
@@ -1004,6 +1058,7 @@ def deploy():
     conf = Path("/etc/wazuh-ai/config.json")
     config = json.loads(conf.read_bytes())
     limits = dialog_limits(config.get("telegram_dialog", {}))
+    batch = batch_settings(config.get("batch_mcp", {}))
     creds = json.loads((conf.parent / config["credentials_file"]).read_bytes())
     token = creds.get("telegram_token", "")
     chat_id = str(config["telegram_chat"])
@@ -1023,7 +1078,7 @@ def deploy():
     openai_key = creds.get("openai_api_key")
     if not isinstance(model, str) or not model.strip() or not isinstance(openai_key, str) or not openai_key.strip():
         raise ValueError("Configure the SOC OpenAI model and credentials first")
-    dialog_settings = {"openai_api_key": openai_key, "model": model, "limits": limits,
+    dialog_settings = {"openai_api_key": openai_key, "model": model, "limits": limits, "batch_mcp": batch,
                        "reasoning_effort": config.get("reasoning_effort"),
                        "allowed_users": allowed_users, "rich_enabled": config.get("telegram_rich_enabled", True)}
     source = GATEWAY.read_text(encoding="utf-8")
@@ -1038,6 +1093,8 @@ def deploy():
     compile(runtime, "telegram_commands.py", "exec")
     local_source = Path(__file__).with_name("telegram_local.py").read_bytes()
     compile(local_source, "telegram_local.py", "exec")
+    batch_source = Path(__file__).with_name("telegram_batch.py").read_bytes()
+    compile(batch_source, "telegram_batch.py", "exec")
     prompt = prompt_to_install(DIALOG_PROMPT, Path(__file__).resolve())
     files = {
         SECRET: (json.dumps({"token": token, "chat_id": int(chat_id), "dialog": dialog_settings}) + "\n", 0o600),
@@ -1045,12 +1102,14 @@ def deploy():
                  f"LoadCredential={DIALOG_PROMPT.name}:{DIALOG_PROMPT}\n", 0o644),
         GATEWAY.parent / "telegram_commands.py": (runtime, 0o644),
         GATEWAY.parent / "telegram_local.py": (local_source, 0o644),
+        GATEWAY.parent / "telegram_batch.py": (batch_source, 0o644),
         GATEWAY: (source, 0o644),
     }
     if prompt is not None:
         files[DIALOG_PROMPT] = (prompt, 0o600)
-    if config.get("telegram_dialog") != limits:
+    if config.get("telegram_dialog") != limits or config.get("batch_mcp") != batch:
         config["telegram_dialog"] = limits
+        config["batch_mcp"] = batch
         files[conf] = ((json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode(),
                        stat.S_IMODE(conf.stat().st_mode))
     run("systemctl", "is-active", "--quiet", UNIT)

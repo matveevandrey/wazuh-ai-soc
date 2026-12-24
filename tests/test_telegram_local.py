@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 with patch.object(sys, "path", [str(TOOLS), *sys.path]):
     import telegram_local as local
+    import telegram_batch
 
 gateway = runpy.run_path(str(TOOLS / "install-telegram-gateway.py"))
 
