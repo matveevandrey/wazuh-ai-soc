@@ -321,11 +321,12 @@ def alert_summary(client, start, end):
     }
 
 def patrol_candidates(client, start, end):
+    from vulnerability_events import INCIDENT
 
     query = {
         "bool": {
             "filter": [
-                time_filter(start, end)
+                time_filter(start, end), INCIDENT
             ],
             "should": [
                 {
@@ -732,6 +733,11 @@ def save_report(mode, analysis, context, usage):
                 f"Первичный снимок: {context['total']} записей. "
                 f"Выборка: {len(context['added_sample'])} записей."
             )
+        if "critical_count" in context:
+            analysis["vulnerability_coverage"] += (
+                f" Текущие записи по уровням: Critical {context['critical_count']},"
+                f" High {context['high_count']}."
+            )
         windows = context.get("windows_msrc")
         if windows is not None:
             from windows_msrc import report_parts
@@ -835,6 +841,8 @@ def investigate(mode, context, *, report_context=None, evidence=None):
 
 def run_patrol(client):
     from patrol_evidence import SelectedEvents
+    from vulnerability_events import process
+    process(sys.modules[__name__], client)
     with SelectedEvents(clean) as evidence:
         return _run_patrol(client, evidence)
 
@@ -1074,7 +1082,10 @@ def run_vulnerability(client):
         )
     )
 
+    critical = sum(item["severity"] == "critical" for item in snapshot.values())
     context = {
+        "critical_count": critical,
+        "high_count": len(snapshot) - critical,
         "initial_snapshot": old is None,
         "total": len(snapshot),
         "previous_total": len(previous),
@@ -1100,7 +1111,9 @@ def run_vulnerability(client):
     current_keys = {finding_key(row) for row in windows["matches"]}
     new_keys = current_keys - old_keys
     windows["new_count"] = len(new_keys)
-    if old is not None and not added and not removed and not new_keys:
+    today = stamp(utcnow())[:10]
+    if (old is not None and not added and not removed and not new_keys
+            and (not snapshot or old.get("audit_day") == today)):
         if windows["status"] == "ok" and old_keys != current_keys and 0 < windows["checked"] == windows["inventory"]:
             save_state("vulnerabilities", {**old, "windows_msrc_keys": sorted(current_keys)})
 
@@ -1167,6 +1180,7 @@ def run_vulnerability(client):
             old_keys |= current_keys
     save_state("vulnerabilities", {
         "updated": stamp(utcnow()), "items": snapshot, "windows_msrc_keys": sorted(old_keys),
+        "audit_day": today if delivered else (old or {}).get("audit_day"),
     })
 
 def maintenance():
@@ -1319,6 +1333,7 @@ def main():
             "patrol",
             "scheduled-patrol",
             "auth-preview",
+            "vulnerability-preview",
             "daily",
             "vulnerability",
             "weekly",
@@ -1328,6 +1343,12 @@ def main():
 
     parser.add_argument("--hours", type=int, choices=range(1, 25), default=1)
     args = parser.parse_args()
+
+    if args.mode == "vulnerability-preview":
+        from vulnerability_events import preview
+        with index_client() as client:
+            preview(sys.modules[__name__], client, args.hours)
+        return
 
     if args.mode == "auth-preview":
         from auth_correlation import scan
@@ -1374,6 +1395,9 @@ def main():
                     "weekly": run_weekly
                 }
 
+                if args.mode == "vulnerability":
+                    from vulnerability_events import process
+                    process(sys.modules[__name__], client, reconcile=True)
                 if args.mode == "scheduled-patrol":
                     from fast_response import dispatch
 

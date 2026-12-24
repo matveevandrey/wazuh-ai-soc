@@ -16,6 +16,7 @@ with patch.object(sys, "path", [str(RUNTIME), *sys.path]):
     import rich_reporting as rich
     import rich_preview
     import reporting
+    import vulnerability_events
     import active_response
     import patrol_notifications
 

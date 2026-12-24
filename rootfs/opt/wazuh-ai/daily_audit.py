@@ -60,7 +60,8 @@ def metrics(summary):
 
 def groups(soc, client, start, end):
     # Exact per-agent/rule counts. No sample event, user, path or log is sent here.
-    query = {"bool": {"filter": [soc.time_filter(start, end), {"range": {"rule.level": {"gte": 10}}}]}}
+    from vulnerability_events import INCIDENT
+    query = {"bool": {"filter": [soc.time_filter(start, end), INCIDENT, {"range": {"rule.level": {"gte": 10}}}]}}
     keys = [{"agent": {"terms": {"field": "agent.id"}}}, {"rule": {"terms": {"field": "rule.id"}}}]
     fields = {"level": {"max": {"field": "rule.level"}},
               "latest": {"max": {"field": "timestamp"}},

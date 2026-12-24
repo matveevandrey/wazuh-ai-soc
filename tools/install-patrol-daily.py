@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = Path("/opt/wazuh-ai")
 CONF = Path("/etc/wazuh-ai")
 MODULES = ("active_response", "analyst", "daily_audit", "fast_response", "known_activity",
-           "patrol_notifications", "reporting", "rich_preview", "rich_reporting", "soc")
+           "patrol_notifications", "reporting", "rich_preview", "rich_reporting", "soc",
+           "patrol_evidence", "respond_event", "vulnerability_events")
 
 
 def payload(app, conf):
@@ -34,7 +35,7 @@ def payload(app, conf):
     for path in files:
         if path.is_symlink() or path.parent.resolve() != path.parent:
             raise ValueError(f"Unexpected link: {path}")
-        if not path.is_file() and (path.exists() or path not in (app / "daily_audit.py", app / "VERSION")):
+        if not path.is_file() and (path.exists() or path not in (app / "daily_audit.py", app / "vulnerability_events.py", app / "VERSION")):
             raise ValueError(f"Unexpected installation path: {path}")
     return files
 
@@ -91,8 +92,10 @@ def verify(files):
 from pathlib import Path
 import json
 import active_response, analyst, daily_audit, fast_response, known_activity
-import patrol_evidence, patrol_notifications, rich_preview, rich_reporting
+import patrol_evidence, patrol_notifications, rich_preview, rich_reporting, vulnerability_events
+assert "get_wazuh_vulnerabilities" in analyst.TOOLS["patrol"]
 cfg = json.loads(Path('/etc/wazuh-ai/config.json').read_bytes())
+print("Разделение событий", vulnerability_events.STATE, "| доставка", cfg.get("telegram_vulnerability"))
 profiles = known_activity.profiles()
 print("SOC", Path("VERSION").read_text().strip(), "| профилей", len(profiles))
 print("Пороги уровней 10 и 12", cfg["level10_threshold"], cfg["level12_threshold"])
@@ -116,6 +119,7 @@ def main():
     import fcntl
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Verify without changes")
+    parser.add_argument("--vulnerability-only", action="store_true", help="Update only inventory and patrol integration")
     args = parser.parse_args()
     os.umask(0o077)
     config = json.loads((CONF / "config.json").read_bytes())
@@ -132,6 +136,12 @@ def main():
                     raise SystemExit("SOC занят. Файлы не изменены.")
                 time.sleep(1)
         files = payload(APP, CONF)
+        if args.vulnerability_only:
+            keep = {"soc.py", "analyst.py", "known_activity.py", "patrol_evidence.py", "respond_event.py",
+                    "fast_response.py", "active_response.py", "vulnerability_events.py", "patrol.txt", "daily_audit.py", "daily.txt", "VERSION"}
+            files = {path: data for path, data in files.items() if path.name in keep}
+            if set(path.name for path in files) != keep:
+                raise ValueError("Incomplete vulnerability update")
         if args.check:
             verify(files)
         else:

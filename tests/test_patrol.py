@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 RUNTIME = Path(__file__).resolve().parents[1] / "rootfs/opt/wazuh-ai"
 with patch.object(sys, "path", [str(RUNTIME), *sys.path]):
     import known_activity as ka
+    import vulnerability_events
     import active_response
     import patrol_notifications as pn
     import rich_reporting as rich

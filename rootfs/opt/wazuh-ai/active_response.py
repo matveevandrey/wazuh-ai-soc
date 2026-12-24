@@ -184,6 +184,7 @@ def http_evidence(soc, field, event):
 
 
 def collect(soc, context, cfg, networks, now, evidence=None):
+    from vulnerability_events import INCIDENT
     from known_activity import documents, field, matches, profiles
     lower = utc(context["start"])
     upper = min(utc(context["end"]), now)
@@ -202,7 +203,7 @@ def collect(soc, context, cfg, networks, now, evidence=None):
     with soc.index_client() as client:
         for agent, rule in sorted(scopes):
             docs = documents(client, soc.ALERT_INDEX, [
-                soc.time_filter(lower, upper), {"term": {"agent.id": agent}},
+                soc.time_filter(lower, upper), {"term": {"agent.id": agent}}, INCIDENT,
                 {"term": {"rule.id": rule}}, {"exists": {"field": "data.srcip"}}
             ], extra_source=HTTP_FIELDS_SOURCE, include_windows_signatures=True)
             for uid, row in docs.items():
@@ -229,6 +230,7 @@ def collect_history(soc, context, cfg, groups):
     """Read prior alert observations for the IPs and rules in the fresh evidence."""
     from known_activity import documents, field, matches, profiles
 
+    from vulnerability_events import INCIDENT
     end = utc(context["start"])
     start = end - observation_history(cfg)
     bounds = {"start": start.isoformat(), "end_exclusive": end.isoformat()}
@@ -243,7 +245,7 @@ def collect_history(soc, context, cfg, groups):
             batch = addresses[offset:offset + DECISION_BATCH_SIZE]
             try:
                 docs = documents(client, soc.ALERT_INDEX, [
-                    soc.time_filter(start, end), {"terms": {"data.srcip": batch}},
+                    soc.time_filter(start, end), INCIDENT, {"terms": {"data.srcip": batch}},
                     {"terms": {"rule.id": sorted(set().union(*(ip_rules[ip] for ip in batch)))}},
                 ], extra_source=HTTP_FIELDS_SOURCE)
             except Exception as error:

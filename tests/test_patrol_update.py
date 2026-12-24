@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, Mock, patch
 APP = Path(__file__).resolve().parents[1] / "rootfs/opt/wazuh-ai"
 with patch.object(sys, "path", [str(APP), *sys.path]):
     import known_activity as ka
+    import vulnerability_events
     import active_response as ar
     import fast_response as fast
     import patrol_notifications as pn

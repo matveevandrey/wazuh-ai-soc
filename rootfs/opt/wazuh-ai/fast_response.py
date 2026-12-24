@@ -97,8 +97,9 @@ def run(soc, client, now):
     if end <= start:
         soc.LOG.info("Fast response: no interval after indexing delay")
         return
+    from vulnerability_events import INCIDENT
     docs = documents(client, soc.ALERT_INDEX, [
-        soc.time_filter(start, end),
+        soc.time_filter(start, end), INCIDENT,
         {"range": {"rule.level": {"gte": 12, "lte": 15}}},
         {"exists": {"field": "data.srcip"}},
     ], extra_source=("full_log", "decoder.name", "data.id", "data.protocol"))

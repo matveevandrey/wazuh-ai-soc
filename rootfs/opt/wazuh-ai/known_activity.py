@@ -354,7 +354,8 @@ def daily_windows(soc, client, start, end):
             evidence[name] = {"alert_count":bucket["doc_count"], "latest_examples":[c for c in cards if c]}
     return evidence
 
-def documents(client,index,filters,expected=None, *, include_windows_signatures=False, extra_source=()):
+def documents(client,index,filters,expected=None, *, include_windows_signatures=False, extra_source=(),
+              max_documents=20000):
     # Scroll fixes the search snapshot, including ties on timestamp across shards.
     result = {}
     cursor = None
@@ -381,7 +382,7 @@ def documents(client,index,filters,expected=None, *, include_windows_signatures=
                     and shards["failed"]==0 and shards["successful"]==shards["total"], "Incomplete shards")
             hits = page["hits"]
             n = hits["total"]
-            require(n["relation"]=="eq" and 0<=n["value"]<=20000, "Incomplete or oversized group")
+            require(n["relation"]=="eq" and 0<=n["value"]<=max_documents, "Incomplete or oversized group")
             if total is None:
                 total = n["value"]
             require(total==n["value"] and (expected is None or total==expected), "Group count changed")
@@ -469,7 +470,8 @@ class Window:
     def evaluate(self,c,evidence=None):
         if c["rule_id"] == "auth_correlation":
             return c
-        filters = [self.soc.time_filter(self.start,self.end),{"term":{"agent.id":c["agent_id"]}},
+        from vulnerability_events import INCIDENT, CONTEXT
+        filters = [self.soc.time_filter(self.start,self.end), INCIDENT,{"term":{"agent.id":c["agent_id"]}},
                    {"term":{"rule.id":c["rule_id"]}},
                    {"bool":{"should":[{"range":{"rule.level":{"gte":10}}},
                      {"terms":{"rule.id":self.soc.CFG["special_rule_ids"]}}],"minimum_should_match":1}}]
@@ -478,7 +480,8 @@ class Window:
             and c["rule_id"] in map(str, p["match"]["rule_ids"]) for p in self.ps
         )
         docs = documents(self.client, self.soc.ALERT_INDEX, filters, c["count"],
-                         include_windows_signatures=needs_signatures or evidence is not None)
+                         include_windows_signatures=needs_signatures or evidence is not None,
+                         extra_source=CONTEXT)
         keep = []
         kept_ids = []
         changes = {}

@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[1]
 INSTALL = runpy.run_path(str(REPO / "wazuh-ai-soc-install.py"))
+sys.path.insert(0, str(INSTALL["TREE"] / "opt/wazuh-ai"))
 POLICIES = runpy.run_path(str(INSTALL["TREE"] / "opt/wazuh-ai/known_activity.py"))
 
 
@@ -493,7 +494,8 @@ class ReleaseTests(unittest.TestCase):
         soc = SimpleNamespace(CFG={"special_rule_ids":[]}, ALERT_INDEX="alerts", time_filter=lambda *a:{})
         window = window_type(soc,None,instant("2026-12-07T09:59:00Z"),instant("2026-12-07T10:01:00Z"),
                              {"cryptopto":profile},{})
-        def fetch(client, index, filters, count, *, include_windows_signatures):
+        def fetch(client, index, filters, count, *, include_windows_signatures, extra_source):
+            self.assertIn("data.vulnerability.cve", extra_source)
             self.assertTrue(include_windows_signatures)
             return {"yes":good[0],"no":event("_CryptGetProvParam 0x80090017")}
         with patch.dict(window_type.evaluate.__globals__, documents=fetch):

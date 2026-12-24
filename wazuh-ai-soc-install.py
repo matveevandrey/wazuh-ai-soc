@@ -29,7 +29,7 @@ def payload():
     files = [APP / (n + ".py") for n in
              ("soc", "analyst", "daily_audit", "reporting", "rich_reporting", "rich_preview", "telegram_format",
               "known_activity", "active_response", "respond_event", "fast_response", "auth_correlation",
-              "patrol_notifications", "patrol_evidence", "vulnerability_feeds", "windows_msrc", "package_advisories")]
+              "patrol_notifications", "patrol_evidence", "vulnerability_events", "vulnerability_feeds", "windows_msrc", "package_advisories")]
     files.extend([CLI, CONF / "config.json", CONF / "CONFIG.md", CONF / "policies.json", CONF / "active-response.json",
                   CONF / "vulnerability-feeds.json", CONF / "feed-ca/bdu.pem"])
     files.extend(CONF / "prompts" / (n + ".txt") for n in

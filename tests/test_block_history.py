@@ -17,6 +17,7 @@ from io import StringIO
 ROOT = Path(__file__).resolve().parents[1] / "rootfs"
 CONF = ROOT / "etc/wazuh-ai"
 APP = ROOT / "opt/wazuh-ai"
+sys.path.insert(0, str(APP))
 
 
 def load(name):

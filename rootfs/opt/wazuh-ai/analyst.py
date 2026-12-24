@@ -20,6 +20,7 @@ TOOLS = {
         "search_security_events",
         "get_wazuh_agents",
         "get_agent_packages",
+        "get_wazuh_vulnerabilities",
         "check_agent_health"
     },
     "daily": {

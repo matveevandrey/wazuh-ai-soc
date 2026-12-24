@@ -24,6 +24,9 @@ def card(event):
         "data_id": "data.id", "channel": "data.win.system.channel",
         "provider": "data.win.system.providerName", "event": "data.win.system.eventID",
         "record": "data.win.system.eventRecordID", "process": "data.win.eventdata.image",
+        "cve": "data.vulnerability.cve", "vulnerability_status": "data.vulnerability.status",
+        "package": "data.vulnerability.package.name", "version": "data.vulnerability.package.version",
+        "condition": "data.vulnerability.package.condition",
     }
     out = {k: v[:200] for k, path in fields.items() if (v := field(event, path))}
     if pair := windows_error_pair(event):

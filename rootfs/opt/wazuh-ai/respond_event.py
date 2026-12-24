@@ -22,6 +22,9 @@ def candidate(soc, event, config, networks, now, *, known_profiles=None):
 
     if not isinstance(event, dict):
         raise ValueError("Expected one Wazuh alert object")
+    from vulnerability_events import is_inventory
+    if is_inventory(event):
+        return "vulnerability_inventory", {}
     level = field(event, "rule.level")
     if level not in {"12", "13", "14", "15"}:
         return "outside_levels", {}
