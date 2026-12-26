@@ -126,6 +126,7 @@ class BlockHistory(unittest.TestCase):
                                   load_state=lambda *a: {}, save_state=Mock(), clean_report=str)
             with patch.object(ar, "STATE", state), patch.object(ar, "load_config", return_value=(self.cfg, self.ttls, [])), \
                     patch.object(ar, "collect", return_value=self.groups), \
+                    patch.object(ar, "patrol_related", return_value={IP: {"status": "ok"}}), \
                     patch.object(ar, "collect_history", return_value=previous), \
                     patch.object(ar, "commit_proposals", return_value=([], 0)) as commit, \
                     patch.object(ar, "datetime", Mock(now=lambda tz: NOW, fromisoformat=datetime.fromisoformat)):
@@ -160,6 +161,9 @@ class Installer(unittest.TestCase):
             config = conf / "active-response.json"
             targets = tuple(dest / p.relative_to("/") for p in installer["FILES"])
             old = json.loads((CONF / config.name).read_bytes())
+            old.pop("source_ip_fields")
+            old.pop("evidence_max_events")
+            old["evidence_history_minutes"] = 35
             old.update(enabled=True, history_retention_days=15, observation_history_hours=36,
                        trusted_sources={"017": ["1234"]}, allowed_timeouts=["30m"])
             config.write_text(json.dumps(old))
@@ -173,7 +177,8 @@ class Installer(unittest.TestCase):
                     stack.enter_context(patch.object(os, method, create=True))
             files = installer["payload"](dest)
             patched = json.loads(files[config])
-            self.assertEqual(patched, dict(old, history_retention_days=90, allowed_timeouts=["1d", "7d", "30d"]))
+            self.assertEqual(patched, dict(old, source_ip_fields=["data.srcip", "data.win.eventdata.ipAddress"],
+                                           evidence_max_events=50))
             dirs = [dest / "backup", dest / "retry"]
             for folder in dirs:
                 folder.mkdir()

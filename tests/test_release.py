@@ -633,6 +633,7 @@ class ReleaseTests(unittest.TestCase):
             soc = SimpleNamespace(CONF=root, LOG=Mock(), clean_report=str)
             review = module["review"]
             with patch.dict(review.__globals__, STATE=root / "active.json", collect=Mock(return_value={ip: {}}),
+                            patrol_related=Mock(return_value={ip: {"status": "ok"}}),
                             collect_history=Mock(return_value={ip: {"status": "complete"}}),
                             request_patrol_decisions=request, commit_proposals=write):
                 analysis = {"structured": True, "priority": "medium", "confidence": "medium",
@@ -816,6 +817,7 @@ class ReleaseTests(unittest.TestCase):
 
         modules = {
             "active_response": SimpleNamespace(
+                source_query=lambda cfg: {}, evidence_fields=lambda: (),
                 utc=lambda value: datetime.fromisoformat(value).astimezone(timezone.utc)),
             "known_activity": SimpleNamespace(documents=lambda *a, **k: {}, profiles=lambda: {}),
             "respond_event": SimpleNamespace(candidate=None, MAX_EVENT_AGE=timedelta(minutes=10)),

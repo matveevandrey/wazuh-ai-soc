@@ -2,14 +2,13 @@
 
 import argparse
 import asyncio
-import ipaddress
 import json
 import re
 import sys
 from datetime import datetime, timedelta, timezone
 
 from active_response import (
-    STATE, commit_proposals, expires, load_config, load_state, public_ipv4,
+    STATE, commit_proposals, expires, load_config, load_state, source_ip, event_details, policy_event, http_evidence,
     request_decisions, utc,
 )
 
@@ -39,27 +38,25 @@ def candidate(soc, event, config, networks, now, *, known_profiles=None):
     age = now - utc(timestamp)
     if not -timedelta(seconds=30) <= age <= MAX_EVENT_AGE:
         return "outside_event_age", {}
-    ip = public_ipv4(field(event, "data.srcip"))
-    if not ip or any(ipaddress.IPv4Address(ip) in network for network in networks):
+    ip = source_ip(event, config, networks, getattr(soc, "LOG", None))
+    if not ip:
         return "excluded_source", {}
     trusted = config["trusted_sources"]
+    if hasattr(soc, "excluded") and soc.excluded(agent, rule):
+        return "excluded_scope", {}
     if trusted and rule not in trusted.get(agent, []):
         return "untrusted_source", {}
     special = set(map(str, soc.CFG["special_rule_ids"]))
     if known_profiles is None:
         known_profiles = profiles().values()
-    if any(matches(profile, event, special) for profile in known_profiles):
+    canonical = policy_event(event, ip)
+    if any(matches(profile, canonical, special) for profile in known_profiles):
         return "known_activity", {}
 
     def cleaned(path, limit, fallback=""):
         value = field(event, path)
         return soc.clean_report(value)[:limit] if isinstance(value, str) else fallback
 
-    path = cleaned("data.url", 1000).split("?", 1)[0][:256]
-    log = cleaned("full_log", 8192)
-    log = re.sub(r"(?i)\b(?:authorization|cookie|set-cookie)\s*:[^\r\n]*",
-                 "[REDACTED]", log)
-    log = re.sub(r"\?[^\s\"']*", "?[REDACTED]", log)
     return "eligible", {ip: {alert_id: {
         "alert_id": alert_id,
         "timestamp": timestamp,
@@ -67,11 +64,9 @@ def candidate(soc, event, config, networks, now, *, known_profiles=None):
         "rule_id": rule,
         "agent_name": cleaned("agent.name", 160, agent),
         "summary": cleaned("rule.description", 240),
-        "request_path": path,
         "decoder": cleaned("decoder.name", 120),
-        "http_method": cleaned("data.protocol", 24),
-        "http_status": cleaned("data.id", 8),
-        "wazuh_log_excerpt": log[:1200],
+        **http_evidence(soc, field, event),
+        **event_details(soc, event, config),
     }}}
 
 

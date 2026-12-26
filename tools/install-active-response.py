@@ -16,14 +16,15 @@ CONF = Path("/etc/wazuh-ai")
 APP = Path("/opt/wazuh-ai")
 CONFIG = CONF / "active-response.json"
 PROMPTS = CONF / "prompts"
-FILES = (APP / "active_response.py", APP / "fast_response.py",
+FILES = (APP / "active_response.py", APP / "fast_response.py", APP / "respond_event.py", APP / "VERSION",
          PROMPTS / "fast-response.txt", PROMPTS / "patrol-active-response.txt",
          PROMPTS / "block-history.txt")
-SETTINGS = ("allowed_timeouts", "history_retention_days")
+SETTINGS = ("source_ip_fields", "evidence_history_minutes", "evidence_max_events", "evidence_excerpt_chars")
 
 
 def payload(root=Path("/")):
-    files = {path: (TREE / path.relative_to(root)).read_bytes() for path in FILES}
+    files = {path: (TREE.parent / "VERSION" if path.name == "VERSION" else
+                    TREE / path.relative_to(root)).read_bytes() for path in FILES}
     for path, data in files.items():
         if path.suffix == ".py":
             compile(data, str(path), "exec")
@@ -32,7 +33,7 @@ def payload(root=Path("/")):
     template = json.loads((TREE / CONFIG.relative_to(root)).read_bytes())
     original = CONFIG.read_bytes()
     cfg = json.loads(original)
-    updated = {**cfg, **{k: template[k] for k in SETTINGS}}
+    updated = {**{k: template[k] for k in SETTINGS}, **cfg}
     files[CONFIG] = original if updated == cfg else (json.dumps(updated, ensure_ascii=False, indent=2) + "\n").encode()
     return files
 
@@ -49,7 +50,10 @@ def verify(files):
     rows = ar["load_state"](ar["STATE"])
     now = datetime.now(timezone.utc)
     data = ar["block_history"]({row["ip"] for row in rows}, rows, now, cfg)
-    print("Оба промпта и модуля проверены. Активная реакция включена:", cfg["enabled"])
+    print("SOC", (APP / "VERSION").read_text().strip(), "| активная реакция включена", cfg["enabled"])
+    print("Поля IP", ", ".join(cfg["source_ip_fields"]))
+    print("Контекст, минут", cfg["evidence_history_minutes"], "| алертов на IP", cfg["evidence_max_events"],
+          "| символов на фрагмент", cfg["evidence_excerpt_chars"])
     print("Разрешённые TTL:", ", ".join(ttls), "| дней хранения:", ar["history_retention"](cfg).days)
     print("История алертов полного патруля, ч:", ar["observation_history"](cfg).total_seconds() / 3600)
     print("Активных IP:", sum(bool(v["active_until"]) for v in data.values()),

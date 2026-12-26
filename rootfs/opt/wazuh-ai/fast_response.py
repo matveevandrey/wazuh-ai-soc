@@ -77,9 +77,9 @@ def send_publications(soc, published, mode):
             soc.LOG.warning("Active response Telegram unavailable mode=%s (%s)", mode, type(error).__name__)
 
 
-async def decide(soc, prompt, groups, timeouts, blocks):
+async def decide(soc, prompt, groups, timeouts, blocks, related):
     return await asyncio.wait_for(
-        active_response.request_decisions(soc, prompt, groups, timeouts, blocks=blocks),
+        active_response.request_decisions(soc, prompt, groups, timeouts, blocks=blocks, related=related),
         timeout=DECISION_TIMEOUT_SECONDS,
     )
 
@@ -101,8 +101,8 @@ def run(soc, client, now):
     docs = documents(client, soc.ALERT_INDEX, [
         soc.time_filter(start, end), INCIDENT,
         {"range": {"rule.level": {"gte": 12, "lte": 15}}},
-        {"exists": {"field": "data.srcip"}},
-    ], extra_source=("full_log", "decoder.name", "data.id", "data.protocol"))
+        active_response.source_query(config),
+    ], extra_source=active_response.evidence_fields(), include_windows_signatures=True)
     if not docs:
         soc.LOG.info("Fast response: alerts=0 candidates=0 llm=false")
         return
@@ -130,7 +130,8 @@ def run(soc, client, now):
         return
     prompt = active_response.decision_prompt(soc.CONF, "fast-response.txt")
     blocks = active_response.history_for_decision(soc, "fast", groups, old_entries, now, config)
-    proposals, exposed = asyncio.run(decide(soc, prompt, groups, timeouts, blocks))
+    related = active_response.related_events(soc, client, config, networks, groups, "fast")
+    proposals, exposed = asyncio.run(decide(soc, prompt, groups, timeouts, blocks, related))
     results, _ = active_response.commit_proposals(proposals, exposed, timeouts, config, soc.clean_report)
     for alerts in exposed.values():
         seen.update((aid, row["timestamp"]) for aid, row in alerts.items())

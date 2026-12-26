@@ -20,6 +20,10 @@
     }
   ],
   "trusted_sources": {},
+  "source_ip_fields": ["data.srcip", "data.win.eventdata.ipAddress"],
+  "evidence_history_minutes": 60,
+  "evidence_max_events": 50,
+  "evidence_excerpt_chars": 1200,
   "history_retention_days": 90,
   "observation_history_hours": 24
 }

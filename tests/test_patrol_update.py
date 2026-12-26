@@ -152,6 +152,7 @@ class Delivery(unittest.TestCase):
                  patch.object(ar, "load_config", return_value=({"enabled":True},{},[])), \
                  patch.object(ar, "collect", return_value={"ip":{}}), \
                  patch.object(ar, "decision_prompt", return_value=""), \
+                 patch.object(ar, "patrol_related", return_value={}), \
                  patch.object(ar, "collect_history", return_value={}), \
                  patch.object(ar, "history_for_decision", return_value={}), \
                  patch.object(ar, "request_patrol_decisions", AsyncMock(return_value=([{}],{},[]))), \

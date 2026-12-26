@@ -18,6 +18,7 @@ COMPACT_FIELDS = ("ip", "timeout", "agent_id")
 DECISION_BATCH_SIZE = 20
 DEFAULT_HISTORY_RETENTION_DAYS = 90
 DEFAULT_OBSERVATION_HISTORY_HOURS = 24
+SPECIAL_IPV4 = (ipaddress.IPv4Network("192.0.0.0/24"), ipaddress.IPv4Network("192.88.99.0/24"))
 HTTP_FIELDS = {
     "http_method": ("http.request.method", "data.http_method", "data.method", "data.protocol"),
     "http_status": ("http.response.status_code", "data.status", "data.status_code", "data.id"),
@@ -33,12 +34,136 @@ def public_ipv4(value):
         ip = ipaddress.IPv4Address(value)
     except ValueError:
         return None
+    # Older Python releases can classify parts of the IETF protocol assignments
+    # and the deprecated 6to4 relay prefix as public.
+    if any(ip in net for net in SPECIAL_IPV4) and str(ip) not in ("192.0.0.9", "192.0.0.10"):
+        return None
     return str(ip) if ip.is_global and not ip.is_multicast and not ip.is_reserved else None
+
+
+SOURCE_FIELDS = ("data.srcip", "data.win.eventdata.ipAddress")
+EVIDENCE_FIELDS = (
+    "rule.frequency", "rule.groups", "rule.mitre.id", "data.username", "data.user", "data.srcuser",
+    "data.dstuser", "data.win.eventdata.targetUserName", "data.win.eventdata.logonType",
+    "data.win.system.eventID", "predecoder.hostname", "location", "decoder.name",
+)
+
+
+def source_fields(cfg):
+    fields = cfg.get("source_ip_fields", list(SOURCE_FIELDS))
+    if (not isinstance(fields, list) or not fields or
+            not all(k in SOURCE_FIELDS for k in fields) or len(set(fields)) != len(fields)):
+        raise ValueError("Invalid source_ip_fields")
+    return fields
+
+
+def evidence_fields():
+    # Even a disabled native source field must veto a conflicting address.
+    return (*SOURCE_FIELDS, *EVIDENCE_FIELDS, *HTTP_FIELDS_SOURCE,
+            "full_log", "previous_output")
+
+
+def source_query(cfg, ips=None):
+    if ips is not None:
+        variants = sorted({v for ip in ips for v in (ip, "::ffff:" + ip, "::FFFF:" + ip,
+                            str(ipaddress.IPv6Address("::ffff:" + ip)))})
+    return {"bool": {"minimum_should_match": 1, "should": [
+        {"exists": {"field": key}} if ips is None else {"terms": {key: variants}}
+        for key in source_fields(cfg)]}}
+
+
+def raw_field(event, path):
+    if path in event:
+        return event[path]
+    return nested_field(event, path)
+
+
+def nested_field(event, path):
+    for part in path.split("."):
+        if not isinstance(event, dict):
+            return None
+        event = event.get(part)
+    return event
+
+
+def source_ip(event, cfg, networks, log=None):
+    configured = source_fields(cfg)
+    values = set()
+    enabled = False
+    for path in SOURCE_FIELDS:
+        value = raw_field(event, path)
+        if path in event and nested_field(event, path) not in (None, value):
+            return None
+        if value is None or value == "" or value == "-":
+            continue
+        if not isinstance(value, str) or "%" in value:
+            return None
+        try:
+            address = ipaddress.ip_address(value.strip())
+        except ValueError:
+            return None
+        if address.version == 6:
+            address = address.ipv4_mapped
+            if address is None:
+                return None
+        values.add(address)
+        enabled |= path in configured
+    if len(values) > 1 and log:
+        log.warning("Active response skipped reason=source_ip_conflict")
+    if not enabled or len(values) != 1:
+        return None
+    address = values.pop()
+    if any(address in net for net in networks):
+        return None
+    return public_ipv4(str(address))
+
+
+def clean_excerpt(soc, value, limit):
+    if not isinstance(value, str) or not limit:
+        return ""
+    text = soc.clean_report(value[:8192])
+    text = re.sub(r"(?im)^.*(?:authorization|cookie|password|passwd|secret|token|api[_-]?key)"
+                  r"""["']?\s*[:=].*$""", "[REDACTED]", text)
+    text = re.sub(r"(?<=://)[^/\s@]+@", "", text)
+    return re.sub(r"\?[^\s\"']*", "?[REDACTED]", text)[:limit]
+
+
+def policy_event(event, ip):
+    # Profiles should see the canonical source even for IPv4-mapped aliases.
+    data = event.get("data") or {}
+    return dict(event, data=dict(data, srcip=ip)) if isinstance(data, dict) else event
+
+
+def event_details(soc, event, cfg, *, excerpts=True):
+    result = {}
+    for path in EVIDENCE_FIELDS:
+        value = raw_field(event, path)
+        if isinstance(value, list):
+            value = [soc.clean_report(str(x))[:80] for x in value[:16] if type(x) in (str, int)]
+        elif type(value) in (str, int):
+            value = soc.clean_report(str(value))[:160]
+        else:
+            continue
+        if value and value != "-":
+            result[path] = value
+    if excerpts:
+        for path, key in (("full_log", "wazuh_log_excerpt"), ("previous_output", "previous_output")):
+            text = clean_excerpt(soc, raw_field(event, path), cfg.get("evidence_excerpt_chars", 1200))
+            if text:
+                result[key] = text
+    return result
 
 
 def load_config(path):
     cfg = json.loads(path.read_bytes())
     history_retention(cfg)
+    source_fields(cfg)
+    for key, default, upper in (("evidence_history_minutes", 60, 1440),
+                                ("evidence_max_events", 50, 100),
+                                ("evidence_excerpt_chars", 1200, 8192)):
+        value = cfg.get(key, default)
+        if type(value) is not int or not (0 if key == "evidence_excerpt_chars" else 1) <= value <= upper:
+            raise ValueError("Invalid " + key)
     if type(cfg["enabled"]) is not bool:
         raise ValueError("Invalid active-response enabled flag")
     timeouts = {}
@@ -204,26 +329,127 @@ def collect(soc, context, cfg, networks, now, evidence=None):
         for agent, rule in sorted(scopes):
             docs = documents(client, soc.ALERT_INDEX, [
                 soc.time_filter(lower, upper), {"term": {"agent.id": agent}}, INCIDENT,
-                {"term": {"rule.id": rule}}, {"exists": {"field": "data.srcip"}}
-            ], extra_source=HTTP_FIELDS_SOURCE, include_windows_signatures=True)
+                {"term": {"rule.id": rule}}, source_query(cfg)
+            ], extra_source=evidence_fields(), include_windows_signatures=True)
             for uid, row in docs.items():
                 if evidence is not None and uid not in evidence.kept_ids:
                     continue
                 # Known activity is insufficient evidence for a shared firewall action.
-                if any(matches(profile, row, special) for profile in known_profiles):
+                ip = source_ip(row, cfg, networks, getattr(soc, "LOG", None))
+                if not ip or any(matches(profile, policy_event(row, ip), special) for profile in known_profiles):
                     continue
-                ip = public_ipv4(field(row, "data.srcip"))
                 aid = field(row, "id")
                 at = field(row, "timestamp")
-                if not ip or not aid or not at or any(ipaddress.IPv4Address(ip) in net for net in networks):
+                if not aid or not at or (hasattr(soc, "excluded") and soc.excluded(agent, rule)):
                     continue
                 groups[ip][aid] = dict(
                     alert_id=aid, timestamp=at, agent_id=agent, rule_id=rule,
                     agent_name=field(row, "agent.name") or agent,
                     summary=soc.clean_report(field(row, "rule.description") or "")[:160],
-                    **http_evidence(soc, field, row),
+                    **event_details(soc, row, cfg), **http_evidence(soc, field, row),
                 )
     return dict(groups)
+
+
+def related_summary(soc, cfg, networks, ip, fresh, bucket, start, end, known_profiles):
+    from known_activity import field, matches
+    from vulnerability_events import is_inventory
+
+    trusted = cfg["trusted_sources"]
+    special = set(map(str, soc.CFG["special_rule_ids"]))
+    hits = bucket["events"]["hits"]["hits"]
+    items, seen = [], set(fresh)
+    for hit in hits:
+        event = hit["_source"]
+        aid = field(event, "id")
+        agent, rule = field(event, "agent.id"), field(event, "rule.id")
+        if (not aid or aid in seen or not agent or not rule or is_inventory(event)
+                or source_ip(event, cfg, networks) != ip
+                or (trusted and rule not in trusted.get(agent, []))
+                or soc.excluded(agent, rule)):
+            continue
+        at = field(event, "timestamp")
+        if not at or not start <= utc(at) < end:
+            continue
+        canonical = policy_event(event, ip)
+        if any(matches(profile, canonical, special) for profile in known_profiles):
+            continue
+        seen.add(aid)
+        item = dict(timestamp=at, agent_id=agent, rule_id=rule, level=field(event, "rule.level"),
+                    agent_name=soc.clean_report(field(event, "agent.name") or agent)[:160],
+                    summary=soc.clean_report(field(event, "rule.description") or "")[:160],
+                    **event_details(soc, event, cfg, excerpts=False))
+        item.update({k:v for k,v in http_evidence(soc, field, event).items() if v})
+        items.append(item)
+    # Separate observations from the fresh evidence. Never expose a historical
+    # ID as a candidate for publication or turn a correlation into N attempts.
+    devices, users = set(), set()
+    for item in items:
+        device = item["agent_id"]
+        if device == "000":
+            device = item.get("predecoder.hostname") or item.get("location")
+        if device and isinstance(device, str):
+            devices.add(device)
+        for key in ("data.username", "data.user", "data.srcuser", "data.dstuser", "data.win.eventdata.targetUserName"):
+            if isinstance(item.get(key), str):
+                users.add(item[key])
+    return dict(status="limited" if bucket["doc_count"] > len(hits) else "ok",
+                start=start.isoformat(), end_exclusive=end.isoformat(), inspected=len(hits),
+                excluded_or_duplicate=len(hits)-len(items), alert_count=len(items),
+                unique_devices=len(devices), unique_users=len(users), events=items)
+
+
+def related_events(soc, client, cfg, networks, groups, mode):
+    """Bounded timeline before the latest fresh alert per IP, across levels and devices."""
+    import known_activity as ka
+    from vulnerability_events import INCIDENT
+
+    if not groups:
+        return {}
+    minutes = cfg.get("evidence_history_minutes", 60)
+    limit = cfg.get("evidence_max_events", 50)
+    output = {}
+    addresses = sorted(groups)
+    for offset in range(0, len(addresses), DECISION_BATCH_SIZE):
+        batch = addresses[offset:offset + DECISION_BATCH_SIZE]
+        try:
+            fields = set(evidence_fields()) - {"full_log", "previous_output"}
+            fields.update(("id", "timestamp", "agent.id", "agent.name", "rule.id", "rule.level",
+                           "rule.description", *ka.WINDOWS_FIELDS, *ka.WINDOWS_MESSAGE_FIELDS))
+            for paths in ka.FIELDS.values():
+                fields.update(paths)
+            known_profiles = tuple(ka.profiles().values())
+            bounds, filters = {}, {}
+            for ip in batch:
+                end = max(utc(row["timestamp"]) for row in groups[ip].values())
+                start = end - timedelta(minutes=minutes)
+                bounds[ip] = start, end
+                filters[ip] = {"bool": {"filter": [source_query(cfg, [ip]), soc.time_filter(start, end)]}}
+            query = {"size": 0, "query": {"bool": {"filter": [
+                INCIDENT, source_query(cfg, batch),
+                soc.time_filter(min(a for a,b in bounds.values()), max(b for a,b in bounds.values()))]}},
+                "aggs": {"sources": {"filters": {"filters": filters}, "aggs": {
+                    "events": {"top_hits": {"size": limit, "sort": [{"timestamp": "desc"}],
+                                              "_source": sorted(fields)}}}}}}
+            result = soc.search(client, soc.ALERT_INDEX, query)
+            buckets = result["aggregations"]["sources"]["buckets"]
+            for ip in batch:
+                output[ip] = related_summary(soc, cfg, networks, ip, groups[ip], buckets[ip],
+                                             *bounds[ip], known_profiles)
+        except Exception as error:
+            soc.LOG.warning("Response evidence unavailable mode=%s (%s)", mode, type(error).__name__)
+            for ip in batch:
+                output.setdefault(ip, {"status": "unavailable"})
+    counts = Counter(item["status"] for item in output.values())
+    soc.LOG.info("Response evidence mode=%s ips=%d minutes=%d limit=%d related=%d limited=%d unavailable=%d",
+                 mode, len(output), minutes, limit, sum(item.get("alert_count", 0) for item in output.values()),
+                 counts["limited"], counts["unavailable"])
+    return output
+
+
+def patrol_related(soc, cfg, networks, groups):
+    with soc.index_client() as client:
+        return related_events(soc, client, cfg, networks, groups, "patrol")
 
 
 def collect_history(soc, context, cfg, groups):
@@ -245,24 +471,25 @@ def collect_history(soc, context, cfg, groups):
             batch = addresses[offset:offset + DECISION_BATCH_SIZE]
             try:
                 docs = documents(client, soc.ALERT_INDEX, [
-                    soc.time_filter(start, end), INCIDENT, {"terms": {"data.srcip": batch}},
+                    soc.time_filter(start, end), INCIDENT, source_query(cfg, batch),
                     {"terms": {"rule.id": sorted(set().union(*(ip_rules[ip] for ip in batch)))}},
-                ], extra_source=HTTP_FIELDS_SOURCE)
+                ], extra_source=(*HTTP_FIELDS_SOURCE, *SOURCE_FIELDS), include_windows_signatures=True)
             except Exception as error:
                 soc.LOG.warning("Patrol response history unavailable (%s)", type(error).__name__)
                 history.update((ip, dict(bounds, status="unavailable")) for ip in batch)
                 continue
             observed = {ip: {} for ip in batch}
             for event in docs.values():
-                ip = field(event, "data.srcip")
+                ip = source_ip(event, cfg, ())
                 rule = str(field(event, "rule.id") or "")
                 agent = str(field(event, "agent.id") or "")
                 alert_id = field(event, "id")
                 if (not isinstance(ip, str) or ip not in observed or rule not in ip_rules[ip]
                         or not agent or not isinstance(alert_id, str) or not alert_id
                         or (sources and rule not in sources.get(agent, []))
+                        or (hasattr(soc, "excluded") and soc.excluded(agent, rule))
                         or alert_id in groups[ip] or alert_id in observed[ip]
-                        or any(matches(profile, event, special) for profile in known_profiles)):
+                        or any(matches(profile, policy_event(event, ip), special) for profile in known_profiles)):
                     continue
                 try:
                     at = utc(field(event, "timestamp"))
@@ -355,6 +582,12 @@ def apply_proposals(proposals, groups, timeouts, entries, now, clean, *,
 def commit_proposals(proposals, groups, timeouts, config, clean):
     with blocklist_lock(STATE):
         now = datetime.now(timezone.utc)
+        # Recheck the exclusion list at the publication boundary, including manual calls.
+        if not config["enabled"]:
+            return [], 0
+        protected = [ipaddress.IPv4Network(item["address"]) for item in config["allowlist"]]
+        groups = {ip: rows for ip, rows in groups.items()
+                  if public_ipv4(ip) and not any(ipaddress.IPv4Address(ip) in net for net in protected)}
         rows, results, added = apply_proposals(
             proposals, groups, timeouts, load_state(STATE), now, clean,
             retention=history_retention(config),
@@ -429,15 +662,31 @@ def history_for_decision(soc, mode, groups, entries, now, config):
     return history
 
 
-def response_candidates(groups, blocks=None):
+def response_candidates(groups, blocks=None, related=None):
     candidates = []
     for ip, rows in sorted(groups.items(), key=lambda entry: (-len(entry[1]), entry[0])):
         item = {"ip": ip, "evidence": sorted(rows.values(),
                                            key=lambda row: utc(row["timestamp"]), reverse=True)[:5]}
         if blocks is not None:
             item["block_history"] = blocks[ip]
+        if related is not None:
+            item["related_events"] = related[ip]
         candidates.append(item)
     return candidates
+
+
+def decision_batches(candidates):
+    # Bound aggregate input even when many IPs each have a full timeline.
+    batch, size = [], 0
+    for item in candidates:
+        length = len(json.dumps(item, ensure_ascii=False))
+        if batch and (len(batch) == DECISION_BATCH_SIZE or size + length > 120000):
+            yield batch
+            batch, size = [], 0
+        batch.append(item)
+        size += length
+    if batch:
+        yield batch
 
 
 async def response_batches(soc, prompt, candidates, timeouts):
@@ -445,8 +694,7 @@ async def response_batches(soc, prompt, candidates, timeouts):
 
     async with AsyncOpenAI(api_key=soc.CREDS["openai_api_key"],
                            timeout=soc.CFG["api_timeout_seconds"], max_retries=0) as client:
-        for offset in range(0, len(candidates), DECISION_BATCH_SIZE):
-            batch = candidates[offset:offset + DECISION_BATCH_SIZE]
+        for batch in decision_batches(candidates):
             response = await client.responses.create(
                 model=soc.CREDS["model"], instructions=prompt, store=False,
                 input=json.dumps({"allowed_timeouts": list(timeouts), "candidates": batch}, ensure_ascii=False),
@@ -464,8 +712,8 @@ def exposed_evidence(candidates):
     return {item["ip"]: {row["alert_id"]: row for row in item["evidence"]} for item in candidates}
 
 
-async def request_decisions(soc, prompt, groups, timeouts, *, blocks=None):
-    candidates = response_candidates(groups, blocks)
+async def request_decisions(soc, prompt, groups, timeouts, *, blocks=None, related=None):
+    candidates = response_candidates(groups, blocks, related)
     proposals = []
     async for batch, decisions in response_batches(soc, prompt, candidates, timeouts):
         batch_ips = {item["ip"] for item in batch}
@@ -500,8 +748,8 @@ def validate_patrol_decision(item, fresh, timeouts, clean):
     return dict(item, reason=reason) if reason else None
 
 
-async def request_patrol_decisions(soc, prompt, groups, timeouts, history, blocks):
-    candidates = response_candidates(groups, blocks)
+async def request_patrol_decisions(soc, prompt, groups, timeouts, history, blocks, related=None):
+    candidates = response_candidates(groups, blocks, related)
     for candidate in candidates:
         ip = candidate["ip"]
         candidate["fresh_alert_count"] = len(groups[ip])
@@ -626,8 +874,9 @@ def review(soc, mode, context, analysis, usage, *, evidence=None):
         prompt = decision_prompt(soc.CONF, "patrol-active-response.txt")
         history = collect_history(soc, context, cfg, groups)
         blocks = history_for_decision(soc, "patrol", groups, load_state(STATE), now, cfg)
+        related = patrol_related(soc, cfg, networks, groups)
         proposals, exposed, assessments = asyncio.run(
-            request_patrol_decisions(soc, prompt, groups, timeouts, history, blocks))
+            request_patrol_decisions(soc, prompt, groups, timeouts, history, blocks, related))
         results, added = commit_proposals(proposals, exposed, timeouts, cfg, soc.clean_report) if proposals else ([], 0)
         outcomes = {row["ip"]: row for row in results}
         for row in assessments:
