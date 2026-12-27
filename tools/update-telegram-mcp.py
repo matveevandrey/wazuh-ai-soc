@@ -65,8 +65,15 @@ def verify_settings(values):
         print(key, value, flush=True)
 
 
+def check_services():
+    # systemctl is-active with multiple units succeeds if ANY one is active.
+    for service in (SERVER, UNIT):
+        run("systemctl", "is-active", "--quiet", service)
+    gw["ready"]()
+
+
 def apply(values):
-    run("systemctl","is-active",SERVER,UNIT)
+    run("systemctl", "is-active", "--quiet", SERVER)
     version = ready()
     if version not in ("5.2.0","5.2.2"):
         raise RuntimeError("Check MCP server version before changing its settings")
@@ -100,17 +107,22 @@ def apply(values):
     deploy_started = False
     try:
         if restart:
+            # Requires= can stop the gateway when the upstream restarts.
+            # Do not let the gateway request its token before MCP is ready.
+            print("Останавливаю шлюз на время перезапуска MCP", flush=True)
+            run("systemctl", "stop", UNIT)
             replace(ENV, updated)
-            run("systemctl","restart",SERVER)
+            run("systemctl", "restart", SERVER)
             ready(version)
+        else:
+            run("systemctl", "start", UNIT)
         verify_settings(values)
         deploy_started = True
-        gw["deploy"]()
+        gw["deploy"](gateway_stopped=restart)
         if json.loads(CONFIG.read_bytes())["telegram_dialog"] != llm:
             raise RuntimeError("LLM settings changed")
         run(PY,"-B",str(TOOLS/"check-telegram-dialog.py"),"--batch-only")
-        gw["ready"]()
-        run("systemctl","is-active",SERVER,UNIT)
+        check_services()
         print("OK. Telegram готов, лимиты LLM сохранены. Версия MCP",version)
     except BaseException:
         print("Проверка не прошла, восстанавливаю резервную копию",backups,file=sys.stderr)
@@ -122,13 +134,15 @@ def apply(values):
             elif not path.exists() or path.read_bytes() != state[0].read_bytes() or (
                     stat.S_IMODE(path.stat().st_mode) != stat.S_IMODE(state[1].st_mode)):
                 replace(path,state[0].read_bytes())
-        if restart:
-            run("systemctl","restart",SERVER)
         if deploy_started:
-            run("systemctl","daemon-reload")
-            run("systemctl","restart",UNIT)
+            run("systemctl", "daemon-reload")
         if restart:
+            run("systemctl", "restart", SERVER)
             ready(version)
+        # An upstream failure before deploy() can already have stopped UNIT.
+        run("systemctl", "restart" if deploy_started else "start", UNIT)
+        check_services()
+        print("Откат проверен. MCP, шлюз и приём команд Telegram работают.", flush=True)
         raise
 
 

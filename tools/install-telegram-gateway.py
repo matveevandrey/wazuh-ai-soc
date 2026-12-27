@@ -1109,7 +1109,8 @@ def ready():
     raise ValueError("Telegram polling did not start. Stop any other poller and retry.")
 
 
-def deploy():
+def deploy(*, gateway_stopped=False):
+    """The combined updater can stage files with the gateway explicitly stopped."""
     import signal
 
     conf = Path("/etc/wazuh-ai/config.json")
@@ -1172,7 +1173,8 @@ def deploy():
         config["batch_mcp"] = batch
         files[conf] = ((json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode(),
                        stat.S_IMODE(conf.stat().st_mode))
-    run("systemctl", "is-active", "--quiet", UNIT)
+    if not gateway_stopped:
+        run("systemctl", "is-active", "--quiet", UNIT)
     for path in files:
         if (path.resolve() != path or (path.exists() and not path.is_file())
                 or (path == SECRET and path.exists() and path.stat().st_uid != 0)):
@@ -1185,6 +1187,8 @@ def deploy():
         ):
             changes[path] = (content, mode)
     if not changes:
+        if gateway_stopped:
+            run("systemctl", "start", UNIT)
         ready()
         print("Telegram commands already running in MCP gateway")
         return
@@ -1204,7 +1208,7 @@ def deploy():
     def reload_previous():
         run("systemctl", "daemon-reload")
         try:
-            if restart_started:
+            if restart_started and not gateway_stopped:
                 run("systemctl", "restart", UNIT)
         finally:
             if stopped and previous_listener() is None:
@@ -1234,7 +1238,7 @@ def deploy():
             else:
                 raise ValueError("Previous Telegram poller did not stop")
         restart_started = True
-        run("systemctl", "restart", UNIT)
+        run("systemctl", "start" if gateway_stopped else "restart", UNIT)
         ready()
         run("systemctl", "is-active", "--quiet", UNIT)
         undo.pop_all()

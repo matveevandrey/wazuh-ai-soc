@@ -140,7 +140,58 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             edit(source+source,settings)
 
+    def test_installer_stages_stopped_gateway(self):
+        # Exercise the actual deploy() code, including its preflight and startup order.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            conf, gateway = root/"config.json", root/"gateway.py"
+            backup = root/"backup"
+            backup.mkdir()
+            conf.write_text(json.dumps(dict(model="mock",credentials_file="credentials.json",
+                                            telegram_chat="-1")), encoding="utf-8")
+            (root/"credentials.json").write_text(json.dumps({
+                "telegram_token":str(gw["BOT_ID"])+":"+"a"*32, "openai_api_key":"test"
+            }), encoding="utf-8")
+            gateway.write_text("async def internal_token(): pass\napp = Starlette(lifespan=lifespan)\n",
+                               encoding="utf-8")
+            commands = []
+
+            def run(*cmd):
+                if cmd[:2] == ("systemctl","start"):
+                    self.assertTrue((root/"telegram_transport.py").is_file())
+                commands.append(cmd)
+
+            def path(value):
+                return conf if str(value) == "/etc/wazuh-ai/config.json" else Path(value)
+
+            def atomic(dest, data, *args):
+                self.assertEqual(root, dest.parent)
+                dest.write_bytes(data)
+
+            with patch.dict(gw["deploy"].__globals__, Path=path, GATEWAY=gateway,
+                            SECRET=root/"secret.json", DROPIN=root/"gateway.conf",
+                            DIALOG_PROMPT=root/"telegram-dialog.txt", previous_listener=lambda:None,
+                            atomic=atomic, run=run, ready=lambda:commands.append(("ready",))), \
+                 patch.object(tempfile,"mkdtemp",return_value=str(backup)), \
+                 patch.dict("os.environ",{"SOC_TELEGRAM_ALLOWED_USER_IDS":""}):
+                gw["deploy"](gateway_stopped=True)
+            self.assertEqual([cmd for cmd in commands if cmd[0] != "systemd-analyze"],
+                             [("systemctl","daemon-reload"), ("systemctl","start",gw["UNIT"]),
+                              ("ready",), ("systemctl","is-active","--quiet",gw["UNIT"])])
+
     def test_roll_back_on_failed_live_check(self):
+        self.simulate_update("live")
+
+    def test_roll_back_before_deploy(self):
+        self.simulate_update("upstream")
+
+    def test_gateway_stopped_during_mcp_restart(self):
+        self.simulate_update("success")
+
+    def test_repeat_without_mcp_restart(self):
+        self.simulate_update("repeat")
+
+    def simulate_update(self, scenario):
         update = runpy.run_path(str(TOOLS / "update-telegram-mcp.py"))
         apply = update["apply"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -148,28 +199,72 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             backup = root / "backup"
             backup.mkdir()
             env, config = root / "server.env", root / "config.json"
-            original = b'OTHER="preserved"\\n'
+            values = dict(MAX_TOOL_RESPONSE_CHARS=2000000,RATE_LIMIT_REQUESTS=600,RATE_LIMIT_WINDOW=60)
+            original = b'OTHER="preserved"\n'
+            if scenario == "repeat":
+                original = update["edit"](original,values)
             env.write_bytes(original)
             config.write_text('{"telegram_dialog":{}}')
             gwcopy = dict(update["gw"])
             for key in ("GATEWAY","SECRET","DIALOG_PROMPT","DROPIN"):
                 gwcopy[key] = root/key
             commands = []
+            unit, server = update["UNIT"], update["SERVER"]
+            active = {unit,server}
+            mcp_ready = True
+            staged = root/"telegram_transport.py"
+
             def run(*cmd):
+                nonlocal mcp_ready
                 commands.append(cmd)
-                if "--batch-only" in cmd:
+                if cmd == ("systemctl","restart",server):
+                    active.discard(unit)
+                    mcp_ready = False
+                elif cmd == ("systemctl","stop",unit):
+                    active.discard(unit)
+                elif cmd[:2] in (("systemctl","start"),("systemctl","restart")) and cmd[-1] == unit:
+                    self.assertTrue(mcp_ready)
+                    active.add(unit)
+                elif cmd[:2] == ("systemctl","is-active"):
+                    self.assertEqual(len(cmd),4)
+                    self.assertIn(cmd[-1],active)
+                elif "--batch-only" in cmd and scenario == "live":
                     raise RuntimeError("control failure")
-            def deploy():
-                (root/"telegram_transport.py").write_text("staged")
-            gwcopy.update(deploy=deploy,atomic=lambda p,b,*args:p.write_bytes(b))
+
+            def health(*args):
+                nonlocal mcp_ready
+                if scenario == "upstream" and env.read_bytes() != original:
+                    raise RuntimeError("control failure")
+                mcp_ready = True
+                return "5.2.0"
+
+            def deploy(*, gateway_stopped):
+                self.assertTrue(mcp_ready)
+                self.assertEqual(gateway_stopped, unit not in active)
+                self.assertEqual(gateway_stopped, scenario != "repeat")
+                staged.write_text("staged")
+                run("systemctl","start" if gateway_stopped else "restart",unit)
+
+            gwcopy.update(deploy=deploy,atomic=lambda p,b,*args:p.write_bytes(b),
+                          ready=lambda:self.assertIn(unit,active))
             with patch.dict(apply.__globals__, ENV=env,CONFIG=config,gw=gwcopy,
-                            run=run,ready=lambda *args:"5.2.0",verify_settings=lambda settings:None), \
+                            run=run,ready=health,verify_settings=lambda settings:None), \
                  patch.object(tempfile,"mkdtemp",return_value=str(backup)):
-                with self.assertRaisesRegex(RuntimeError,"control failure"):
-                    apply(dict(MAX_TOOL_RESPONSE_CHARS=2000000,RATE_LIMIT_REQUESTS=600,RATE_LIMIT_WINDOW=60))
-            self.assertEqual(env.read_bytes(),original)
-            self.assertFalse((root/"telegram_transport.py").exists())
-            self.assertEqual(commands.count(("systemctl","restart",update["SERVER"])),2)
+                if scenario in ("live","upstream"):
+                    with self.assertRaisesRegex(RuntimeError,"control failure"):
+                        apply(values)
+                    self.assertEqual(env.read_bytes(),original)
+                    self.assertFalse(staged.exists())
+                    count = 2
+                else:
+                    apply(values)
+                    self.assertEqual(env.read_bytes(),update["edit"](original,values))
+                    self.assertTrue(staged.exists())
+                    count = 0 if scenario == "repeat" else 1
+            self.assertEqual(commands.count(("systemctl","restart",server)),count)
+            self.assertEqual(active,{unit,server})
+            self.assertEqual(commands[-2:],[("systemctl","is-active","--quiet",service)
+                                           for service in (server,unit)])
 
     async def test_transport_sdk_post(self):
         try:
