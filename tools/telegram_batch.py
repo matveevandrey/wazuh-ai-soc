@@ -3,6 +3,7 @@ import asyncio
 from collections import Counter
 import time
 
+from telegram_transport import LimitedSession, Throttled
 from telegram_local import FIELDS, QueryError, TOOL as QUERY, dump, get, tables
 
 NAME = "batch_mcp_call"
@@ -29,6 +30,134 @@ TOOL = {
         },
     },
 }
+
+
+async def call(session, name, args, timeout, deadline):
+    if isinstance(session, LimitedSession):
+        return await session.read(name, args, timeout, deadline)
+    return await asyncio.wait_for(session.call_tool(name, args), timeout=timeout)
+
+
+async def recover(session, name, args, schema, cfg, timeout, deadline, decode, store, log, dialog_id):
+    """Retry a cut JSON reply using declared read parameters, never JSON fragments."""
+    props = schema.get("properties", {})
+    limit_spec = props.get("limit", {})
+    size = args.get("limit", limit_spec.get("default", limit_spec.get("maximum")))
+    if "limit" not in props or type(size) is not int or size < 2:
+        return None
+    minimum = max(1, limit_spec.get("minimum", 1))
+    start = args.get("offset", 0)
+    if type(start) is not int or start < 0:
+        return None
+    remaining = cfg["max_recovery_requests"]
+    free = store.max_chars - store.chars
+    capacity = min(size, store.max_rows - store.rows)
+    if not remaining or capacity < 1:
+        return None
+
+    async def page(params):
+        nonlocal remaining
+        while remaining and time.monotonic() < deadline:
+            remaining -= 1
+            reply = await call(session, name, params, timeout, deadline)
+            if reply.isError:
+                return None
+            try:
+                obj = decode(reply)
+            except ValueError as exc:
+                if not getattr(exc, "truncated", False) or params["limit"] <= minimum:
+                    return None
+                params = dict(params, limit=max(minimum, params["limit"] // 2))
+                continue
+            found = list(tables(obj))
+            if len(found) != 1 or found[0][3]:
+                return None
+            path, rows, total, _ = found[0]
+            if type(total) is not int or not 0 <= len(rows) <= total or len(rows) > params["limit"]:
+                return None
+            return path, rows, total
+        return None
+
+    probe = await page(dict(args, limit=max(minimum, min(capacity, size // 2))))
+    if not probe:
+        return None
+    path, rows, total = probe
+    parts = path.split(".")[1:]
+    if not parts or not all(k.isidentifier() for k in parts):
+        return None
+    target = min(capacity, max(0, total - start))
+    strategy = "smaller_limit"
+    valid = True
+    # Only join record arrays with a stable unique key. Group counts or
+    # summaries cannot safely be added across independent subqueries.
+    def key(row):
+        value = row.get("id")
+        return (type(value), value) if type(value) in (str, int) and value != "" else None
+
+    by_id = {key(r): r for r in rows}
+    if rows and None not in by_id and len(by_id) != len(rows):
+        valid = False
+    full_size = len(dump(rows))
+    if (len(rows) < target and rows and None not in by_id and len(by_id) == len(rows)
+            and full_size < free and "group_by" not in args):
+        try:
+            if "offset" in props:
+                strategy = "offset"
+                while len(rows) < target and remaining:
+                    offset = start + len(rows)
+                    n = min(len(probe[1]), target-len(rows))
+                    if n < minimum or not compatible(offset, props["offset"]):
+                        break
+                    part = await page(dict(args, offset=offset, limit=n))
+                    if not part or part[0] != path or part[2] != total or not part[1]:
+                        break
+                    incoming = {key(r): r for r in part[1]}
+                    full_size += len(dump(part[1]))
+                    if (None in incoming or len(incoming) != len(part[1])
+                            or by_id.keys() & incoming.keys() or full_size > free):
+                        break
+                    by_id.update(incoming)
+                    rows = list(by_id.values())
+            elif not start and capacity >= total:
+                # A finite enum is safe only when it actually partitions a
+                # field of the returned rows. Never override caller filters.
+                for field, spec in props.items():
+                    choices = spec.get("enum", [])
+                    if (field in args or field == "limit" or not 1 < len(choices) <= remaining
+                            or not all(isinstance(v, str) for v in choices)
+                            or not all(r.get(field) in choices for r in rows)):
+                        continue
+                    strategy = "enum"
+                    union = {}
+                    valid = False
+                    size_used = 0
+                    for value in choices:
+                        part = await page({**args, field:value, "limit":size})
+                        if (not part or part[0] != path or len(part[1]) != part[2]
+                                or not all(r.get(field) == value for r in part[1])):
+                            break
+                        ids = {key(r):r for r in part[1]}
+                        size_used += len(dump(part[1]))
+                        if (None in ids or len(ids) != len(part[1]) or union.keys() & ids.keys()
+                                or size_used > free or len(union) + len(ids) > target):
+                            break
+                        union.update(ids)
+                    else:
+                        valid = len(union) == total and by_id.keys() <= union.keys()
+                        if valid:
+                            rows = list(union.values())
+                    break
+        except (Throttled, TimeoutError, OSError, ValueError):
+            valid = False
+    complete = valid and not start and len(rows) == total
+    log.info("Telegram MCP recovery dialog=%s tool=%s strategy=%s requests=%s rows=%s total=%s complete=%s",
+             dialog_id, name, strategy, cfg["max_recovery_requests"]-remaining, len(rows), total, complete)
+    field = parts.pop()
+    counter = {"affected_items":"total_affected_items", "groups":"total_groups"}.get(field, "total")
+    obj = {field:rows, counter:total, "partial":not complete, "recovered_table_only":True}
+    for parent in reversed(parts):
+        obj = {parent:obj}
+    return obj
 
 
 def compatible(value, spec):
@@ -137,14 +266,20 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
     offset = q.get("offset", 0)
     iterator = iter(jobs.values())
     attempts = started_jobs = 0
+    before = session.attempts if isinstance(session, LimitedSession) else None
 
     async def request(args):
         nonlocal attempts
         for retry in range(cfg["max_retries"] + 1):
             attempts += 1
             try:
-                reply = await asyncio.wait_for(session.call_tool(name, arguments=args),
-                                               timeout=cfg["request_timeout_seconds"])
+                if isinstance(session, LimitedSession):
+                    reply = await session.read(name, args, cfg["request_timeout_seconds"], deadline)
+                else:
+                    reply = await asyncio.wait_for(session.call_tool(name, arguments=args),
+                                                   timeout=cfg["request_timeout_seconds"])
+            except Throttled:
+                return "rate_limited", None
             except (asyncio.TimeoutError, OSError) as exc:
                 if retry < cfg["max_retries"]:
                     await asyncio.sleep(0.2 * (retry + 1))
@@ -155,7 +290,19 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
             if reply.isError:
                 return "mcp_error", None
             try:
-                return project(decode(reply), q.get("select"))
+                try:
+                    data = decode(reply)
+                except ValueError as exc:
+                    if not getattr(exc, "truncated", False):
+                        raise
+                    try:
+                        data = await recover(session, name, args, permitted[name].inputSchema, cfg,
+                                             cfg["request_timeout_seconds"], deadline, decode, store, log, dialog_id)
+                    except (Throttled, TimeoutError, OSError):
+                        return "partial", None
+                    if data is None:
+                        return "truncated", None
+                return project(data, q.get("select"))
             except (ValueError, KeyError, TypeError, RecursionError, ImportError, AttributeError):
                 return "unreadable", None
 
@@ -190,6 +337,8 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
                 task.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
 
+    if before is not None:
+        attempts = session.attempts - before
     states = Counter(row["state"] for row in rows)
     partial = bool(missing or offset or len(rows) < matched or states["ok"] < len(rows))
     complete = False if partial else meta["complete"]

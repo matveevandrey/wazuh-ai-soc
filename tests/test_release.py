@@ -904,8 +904,8 @@ class ReleaseTests(unittest.TestCase):
             "mcp": SimpleNamespace(ClientSession=lambda *a: session),
             "mcp.client.streamable_http": SimpleNamespace(streamablehttp_client=lambda *a, **k: transport),
         }
-        with patch.dict(sys.modules, modules):
-            status = finish(module["list_mcp"]("http://127.0.0.1:3000", AsyncMock(return_value=token)))
+        with patch.dict(sys.modules, modules), patch.object(sys, "path", [str(REPO / "tools"), *sys.path]):
+            status = asyncio.run(module["list_mcp"]("http://127.0.0.1:3000", AsyncMock(return_value=token)))
         self.assertEqual(status, ("чтение и запись", ["block_ip", "get_wazuh_agents", "get_wazuh_alerts"],
                                   ["get_wazuh_agents", "get_wazuh_alerts"]))
         session.list_tools.assert_awaited_with(cursor="next")
@@ -1108,12 +1108,11 @@ class ReleaseTests(unittest.TestCase):
 
         with patch.dict(sys.modules, modules), patch.object(asyncio, "wait_for", direct_wait), \
                 patch.object(sys, "path", [str(REPO / "tools"), *sys.path]):
-            with self.assertRaises(StopIteration) as done:
-                module["answer_dialog"]("http://127.0.0.1:3000", AsyncMock(return_value="token"),
+            result = asyncio.run(module["answer_dialog"]("http://127.0.0.1:3000", AsyncMock(return_value="token"),
                     {"openai_api_key": "test", "model": "test", "instructions": "Локальный промпт"},
-                    "Проверь версию bash на агенте 008", "").send(None)
-        self.assertEqual(done.exception.value, "Узел | ОС | IP")
-        session.call_tool.assert_awaited_once_with(allowed, {"agent_id": "008", "package_name": "bash"})
+                    "Проверь версию bash на агенте 008", ""))
+        self.assertEqual(result, "Узел | ОС | IP")
+        session.call_tool.assert_awaited_once_with(allowed, arguments={"agent_id": "008", "package_name": "bash"})
         arguments = client.responses.create.await_args.kwargs
         first = client.responses.create.await_args_list[0].kwargs
         self.assertEqual([item["name"] for item in first["tools"]], [allowed])
@@ -1171,7 +1170,8 @@ class ReleaseTests(unittest.TestCase):
                 SimpleNamespace(type="text", text=text),
             ])
             with self.assertRaises(StopIteration) as done:
-                module["read_result"](session, {item.name}, item, limit).send(None)
+                with patch.object(sys, "path", [str(REPO / "tools"), *sys.path]):
+                    module["read_result"](session, {item.name}, item, limit).send(None)
             return done.exception.value
 
         with patch.object(asyncio, "wait_for", direct_wait):

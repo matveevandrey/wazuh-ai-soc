@@ -35,7 +35,10 @@
     "max_requests_per_batch": 300,
     "max_concurrent_requests": 5,
     "request_timeout_seconds": 15,
-    "max_retries": 1
+    "max_retries": 1,
+    "requests_per_minute": 480,
+    "retry_after_seconds": 60,
+    "max_recovery_requests": 16
   },
   "telegram_dialog": {
     "max_tool_calls": 12,

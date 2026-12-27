@@ -52,9 +52,11 @@ INVENTORY_PROMPT = "1c77079b76245ad6343d55448da36deb37a9715cafe1d1cfb7d8bf4fb00f
 LOCAL_PROMPT = "5d350ef7911aa1ec94f9c5dfa330498effc0d53736f9a28e5464dad69ce3a8ee"
 BUDGET_PROMPT = "a86d8b6024010a4da6311b5cf2e696bd2bbf2b2aebb3ff1d0dd639bcaafe651b"
 REVIEW_PROMPT = "894864d7c3fc5ac6c83a61f56da8dec73408e5104735bba0213275ae8b66dce0"
+BATCH_PROMPT = "484b97511c4ade566d6c88327cbe4728f4126fee273f597ee19845a2f190be0c"
 DEFAULT_BATCH = {
     "enabled": True, "max_requests_per_batch": 300, "max_concurrent_requests": 5,
     "request_timeout_seconds": 15, "max_retries": 1,
+    "requests_per_minute": 480, "retry_after_seconds": 60, "max_recovery_requests": 16,
 }
 
 
@@ -65,7 +67,9 @@ def batch_settings(overrides):
     if type(values["enabled"]) is not bool:
         raise ValueError("batch_mcp.enabled must be boolean")
     for key, low, high in (("max_requests_per_batch", 1, 25000), ("max_concurrent_requests", 1, 32),
-                           ("request_timeout_seconds", 1, 240), ("max_retries", 0, 3)):
+                           ("request_timeout_seconds", 1, 240), ("max_retries", 0, 3),
+                           ("requests_per_minute", 1, 60000), ("retry_after_seconds", 1, 3600),
+                           ("max_recovery_requests", 0, 100)):
         if type(values[key]) is not int or not low <= values[key] <= high:
             raise ValueError(f"batch_mcp.{key} must be an integer in {low}..{high}")
     return values
@@ -205,17 +209,24 @@ def access_mode(token, annotations):
 
 
 @contextlib.asynccontextmanager
-async def open_mcp(upstream, token_provider, timeout=DEFAULT_LIMITS["mcp_timeout_seconds"]):
+async def open_mcp(upstream, token_provider, timeout=DEFAULT_LIMITS["mcp_timeout_seconds"],
+                   batch=None, dialog_id="-", deadline=None):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
 
+    from telegram_transport import LimitedSession, client_factory
+    cfg = batch or DEFAULT_BATCH
     token = await token_provider()
+    deadline = deadline or (time.monotonic() + timeout)
     async with streamablehttp_client(upstream.rstrip("/") + "/mcp",
                                      headers={"Authorization": "Bearer " + token},
-                                     timeout=timeout) as streams:
+                                     timeout=timeout,
+                                     httpx_client_factory=client_factory(cfg, dialog_id)) as streams:
         async with ClientSession(streams[0], streams[1]) as session:
-            await session.initialize()
-            yield session, token
+            limited = LimitedSession(session, cfg, dialog_id)
+            limited.timeout, limited.deadline = timeout, deadline
+            await limited.request(session.initialize, timeout, deadline)
+            yield limited, token
 
 
 async def catalog(session):
@@ -269,10 +280,14 @@ def clean_evidence(value):
     return value
 
 
+class Truncated(ValueError):
+    truncated = True
+
+
 def decode_evidence(text):
     text = text.strip().lstrip("\ufeff")
     if re.search(r"\n\n\[Truncated: the result exceeded [0-9,]+ characters\.", text):
-        raise ValueError("MCP truncated the result")
+        raise Truncated("MCP truncated the result")
     if not text.startswith(("{", "[")):
         label, newline, body = text.partition("\n")
         if newline and label.rstrip().endswith(":"):
@@ -291,7 +306,9 @@ def batch_evidence(reply):
 
 
 async def read_result(session, permitted, item, remaining, local=None, *,
-                      timeout=DEFAULT_LIMITS["mcp_timeout_seconds"], dialog_id="-"):
+                      timeout=DEFAULT_LIMITS["mcp_timeout_seconds"], dialog_id="-",
+                      batch=None, deadline=None):
+    import telegram_batch
     if item.name not in permitted:
         return "Функция недоступна в диалоге."
     started = time.monotonic()
@@ -302,7 +319,8 @@ async def read_result(session, permitted, item, remaining, local=None, *,
         arguments = json.loads(item.arguments)
         if not isinstance(arguments, dict):
             return "Ожидается объект JSON с параметрами."
-        result = await asyncio.wait_for(session.call_tool(item.name, arguments), timeout=timeout)
+        deadline = deadline or time.monotonic() + timeout
+        result = await telegram_batch.call(session, item.name, arguments, timeout, deadline)
         if result.isError:
             return "MCP вернул ошибку. Уточни параметры или сообщи об ограничении."
         evidence = getattr(result, "structuredContent", None)
@@ -313,6 +331,16 @@ async def read_result(session, permitted, item, remaining, local=None, *,
             received = len(text)
             try:
                 evidence = decode_evidence(text)
+            except Truncated:
+                status = "truncated"
+                spec = permitted.get(item.name) if isinstance(permitted, dict) else None
+                if spec is None or local is None:
+                    return "MCP не вернул полный ответ. Попробуй более узкий запрос."
+                evidence = await telegram_batch.recover(
+                    session, item.name, arguments, spec.inputSchema, batch or DEFAULT_BATCH,
+                    timeout, deadline, batch_evidence, local, LOG, dialog_id)
+                if evidence is None:
+                    return "Ответ MCP обрезан. Проверь схему, сузь выборку или выбери иной источник."
             except (ValueError, KeyError, TypeError, ImportError):
                 status = "unreadable"
                 return "MCP не вернул полный структурированный ответ. Сузь запрос и попробуй снова."
@@ -348,7 +376,10 @@ async def read_result(session, permitted, item, remaining, local=None, *,
         status = "timeout"
         return "Истекло время ожидания инструмента MCP."
     except Exception as error:
-        LOG.warning("Telegram MCP read failed tool=%s type=%s", item.name, type(error).__name__)
+        if isinstance(error, telegram_batch.Throttled):
+            status = "rate_limited"
+            return "MCP ограничил частоту запросов. Используй доступные данные и укажи непроверенные строки."
+        LOG.warning("Telegram MCP read failed tool=%s causes=%s", item.name, exception_types(error))
         return "Запрос к MCP не завершился."
     finally:
         LOG.info("Telegram MCP tool=%s outcome=%s received_chars=%d sent_chars=%d duration=%.2fs dialog=%s",
@@ -491,11 +522,12 @@ async def dialog_tool(session, permitted, item, budget, local, local_api, limits
                      dialog_id, phase, number)
             return str(error)
         except Exception as error:
-            LOG.warning("Telegram batch failed dialog=%s type=%s", dialog_id, type(error).__name__)
+            LOG.warning("Telegram batch failed dialog=%s causes=%s", dialog_id, exception_types(error))
             return "Серия не завершена. Проверь параметры и охват."
     if item.name != local_api.NAME:
         return await read_result(session, permitted, item, budget, local,
-                                 timeout=limits["mcp_timeout_seconds"], dialog_id=dialog_id)
+                                 timeout=limits["mcp_timeout_seconds"], dialog_id=dialog_id,
+                                 batch=batch, deadline=deadline)
     try:
         query = json.loads(item.arguments)
         result = await asyncio.to_thread(local.query, query, budget)
@@ -562,7 +594,7 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
     transport_timeout = limits["mcp_timeout_seconds"]
     if batch["enabled"]:
         transport_timeout = max(transport_timeout, batch["request_timeout_seconds"])
-    async with open_mcp(upstream, token_provider, transport_timeout) as (session, _):
+    async with open_mcp(upstream, token_provider, transport_timeout, batch, dialog_id, deadline) as (session, _):
         entries = await catalog(session)
         permitted = dialog_tools(entries)
         definitions = [
@@ -625,6 +657,9 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
                                 review_reason = "checked" if review else "invalid_review"
                         break
                     item = calls[0]
+                    LOG.info("Telegram tool start dialog=%s phase=%s round=%d tool=%s",
+                             dialog_id, phase, number, item.name if item.name in
+                             {*permitted, local_api.NAME, telegram_batch.NAME} else "unknown")
                     budget = state["tool_result_chars_available"]
                     used += 1
                     try:
@@ -834,6 +869,24 @@ async def show_typing(call, message):
         await asyncio.sleep(max(0, 4 - (time.monotonic() - started)))
 
 
+def exception_types(error):
+    # Log leaf types and code locations only. SDK error text can contain credentials.
+    pending, types = [error], []
+    while pending and len(types) < 10:
+        exc = pending.pop()
+        children = getattr(exc, "exceptions", ())
+        if children:
+            pending.extend(children[:10])
+            continue
+        tb = exc.__traceback__
+        while tb and tb.tb_next:
+            tb = tb.tb_next
+        where = f"@{Path(tb.tb_frame.f_code.co_filename).name}:{tb.tb_lineno}" if tb else ""
+        code = getattr(getattr(exc, "response", None), "status_code", None)
+        types.append(type(exc).__name__ + where + (f"/HTTP{code}" if type(code) is int else ""))
+    return ",".join(types)
+
+
 async def handle(update, call, chat_id, username, mcp_status, dialog=None, allowed_users=(), rich_enabled=True,
                  limits=None):
     message = update.get("message", {})
@@ -870,8 +923,12 @@ async def handle(update, call, chat_id, username, mcp_status, dialog=None, allow
                 LOG.warning("Telegram dialog failed reason=dialog_timeout seconds=%d", limits["timeout_seconds"])
                 replies = [f"Истекло время обработки вопроса ({limits['timeout_seconds']} с)."]
             except Exception as error:
-                LOG.warning("Telegram dialog failed (%s)", type(error).__name__)
-                replies = ["SOC AI не смог завершить запрос. Повторите его или сузьте выборку."]
+                causes = exception_types(error)
+                LOG.warning("Telegram dialog failed (%s) causes=%s", type(error).__name__, causes)
+                if "Throttled" in causes or "HTTP429" in causes:
+                    replies = ["MCP временно ограничил частоту запросов. Повторите вопрос позже."]
+                else:
+                    replies = ["SOC AI не смог завершить запрос. Повторите его или сузьте выборку."]
             else:
                 await send_dialog_reply(call, payload, reply, rich_enabled)
                 return
@@ -1008,7 +1065,7 @@ def prompt_to_install(target, installer):
         decode_prompt(current)
         normalized = current.replace(b"\r\n", b"\n")
         if sha256(normalized).hexdigest() not in {PREVIOUS_DEFAULT_PROMPT, INVENTORY_PROMPT, LOCAL_PROMPT,
-                                                  BUDGET_PROMPT, REVIEW_PROMPT}:
+                                                  BUDGET_PROMPT, REVIEW_PROMPT, BATCH_PROMPT}:
             return None
     source = installer.with_name(target.name)
     if not source.is_file():
@@ -1095,6 +1152,8 @@ def deploy():
     compile(local_source, "telegram_local.py", "exec")
     batch_source = Path(__file__).with_name("telegram_batch.py").read_bytes()
     compile(batch_source, "telegram_batch.py", "exec")
+    transport_source = Path(__file__).with_name("telegram_transport.py").read_bytes()
+    compile(transport_source, "telegram_transport.py", "exec")
     prompt = prompt_to_install(DIALOG_PROMPT, Path(__file__).resolve())
     files = {
         SECRET: (json.dumps({"token": token, "chat_id": int(chat_id), "dialog": dialog_settings}) + "\n", 0o600),
@@ -1103,6 +1162,7 @@ def deploy():
         GATEWAY.parent / "telegram_commands.py": (runtime, 0o644),
         GATEWAY.parent / "telegram_local.py": (local_source, 0o644),
         GATEWAY.parent / "telegram_batch.py": (batch_source, 0o644),
+        GATEWAY.parent / "telegram_transport.py": (transport_source, 0o644),
         GATEWAY: (source, 0o644),
     }
     if prompt is not None:
