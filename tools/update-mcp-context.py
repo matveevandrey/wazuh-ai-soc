@@ -62,23 +62,24 @@ def batch_payload(app, conf, config):
     for path in (prompt, version, conf / "config.json"):
         if not path.is_file() or path.resolve() != path:
             raise ValueError(f"Unexpected installation path: {path}")
-    if version.read_text().strip() not in ("1.25.0-dev", (ROOT / "VERSION").read_text().strip()):
+    if version.read_text().strip() not in ("1.25.0-dev", "1.26.0-dev", (ROOT / "VERSION").read_text().strip()):
         raise RuntimeError("Verify the installed SOC release before updating only the gateway")
     merged = prompt.read_bytes()
     options = dict(config["batch_mcp"])
     limits = dict(config["telegram_dialog"])
     # Convert only the two local storage budgets. Keep all model limits verbatim.
-    for section, old, new in ((options, "cache_chars", "cache_size_mb"),
-                              (limits, "max_local_chars", "max_local_mb")):
+    for section, old, new in ((options, "cache_chars", "cache_size"),
+                              (limits, "max_local_chars", "max_local_size"),
+                              (options, "cache_size_mb", "cache_size"),
+                              (limits, "max_local_mb", "max_local_size")):
         if old not in section:
             continue
         count = section.pop(old)
         if new in section or type(count) is not int or count < 0:
             raise ValueError(f"Invalid or ambiguous storage setting: {old}")
-        if old == "cache_chars" and count == 32000000:
-            section[new] = 64
-        else:
-            section[new] = (count + 1048575) // 1048576
+        if old.endswith("_chars"):
+            count = 64 if old == "cache_chars" and count == 32000000 else (count + 1048575) // 1048576
+        section[new] = f"{count}MB"
     options = gateway["gw"]["batch_settings"](options)
     if gateway["gw"]["dialog_limits"](limits) != limits:
         raise ValueError("Incomplete dialog limits")

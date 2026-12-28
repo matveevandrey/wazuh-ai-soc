@@ -213,8 +213,8 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             original = {"telegram_dialog":{"max_tool_calls":12,"max_local_chars":8000000},
                         "batch_mcp":{"cache_chars":32000000}}
             config.write_text(json.dumps(original))
-            unsafe = {"telegram_dialog":{"max_tool_calls":13,"max_local_mb":8},
-                      "batch_mcp":{"cache_size_mb":64}}
+            unsafe = {"telegram_dialog":{"max_tool_calls":13,"max_local_size":"8MB"},
+                      "batch_mcp":{"cache_size":"64MB"}}
             with patch.dict(apply.__globals__,CONFIG=config,ready=lambda:"5.3.0",run=lambda *args:None):
                 with self.assertRaisesRegex(RuntimeError,"outside local storage"):
                     apply({},staged={config:json.dumps(unsafe).encode()})

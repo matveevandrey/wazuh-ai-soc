@@ -60,7 +60,7 @@ BATCH_PROMPT = "484b97511c4ade566d6c88327cbe4728f4126fee273f597ee19845a2f190be0c
 DEFAULT_BATCH = {
     "enabled": True, "max_requests_per_batch": 300, "max_concurrent_requests": 5,
     "request_timeout_seconds": 15, "max_retries": 1,
-    "upstream_requests_per_minute": 90, "preflight_rows": 3, "cache_size_mb": 64,
+    "upstream_requests_per_minute": 90, "preflight_rows": 3, "cache_size": "64MB",
     "cache_rows": 100000, "inline_chars": 4096, "preview_rows": 3, "preview_chars": 512,
     "min_llm_call_seconds": 10, "review_reserve_seconds": 30, "final_reserve_seconds": 40,
     "requests_per_minute": 480, "retry_after_seconds": 60, "max_recovery_requests": 16,
@@ -71,6 +71,7 @@ def batch_settings(overrides):
     if not isinstance(overrides, dict) or overrides.keys() - DEFAULT_BATCH.keys():
         raise ValueError("Invalid batch_mcp settings")
     values = {**DEFAULT_BATCH, **overrides}
+    storage_limit(values["cache_size"], allow_zero=True)
     if type(values["enabled"]) is not bool:
         raise ValueError("batch_mcp.enabled must be boolean")
     for key, low, high in (("max_requests_per_batch", 1, 25000), ("max_concurrent_requests", 1, 32),
@@ -80,7 +81,7 @@ def batch_settings(overrides):
                            ("cache_rows", 0, 1000000), ("inline_chars", 0, 1000000),
                            ("preview_rows", 0, 20), ("preview_chars", 0, 1000000),
                            ("min_llm_call_seconds", 1, 240),
-                           ("cache_size_mb", 0, 1024), ("review_reserve_seconds", 1, 240),
+                           ("review_reserve_seconds", 1, 240),
                            ("final_reserve_seconds", 1, 240), ("max_recovery_requests", 0, 100)):
         if type(values[key]) is not int or not low <= values[key] <= high:
             raise ValueError(f"batch_mcp.{key} must be an integer in {low}..{high}")
@@ -94,7 +95,7 @@ DEFAULT_LIMITS = {
     "max_output_tokens": 3500, "final_max_output_tokens": 16000,
     "api_timeout_seconds": 90, "timeout_seconds": 240, "mcp_timeout_seconds": 12,
     "max_question_chars": 3000, "max_quote_chars": 2800,
-    "max_local_mb": 8, "max_local_rows": 25000, "max_local_tables": 32,
+    "max_local_size": "8MB", "max_local_rows": 25000, "max_local_tables": 32,
 }
 
 
@@ -102,11 +103,12 @@ def dialog_limits(overrides):
     if not isinstance(overrides, dict) or overrides.keys() - DEFAULT_LIMITS.keys():
         raise ValueError("Invalid telegram_dialog object or unknown key")
     values = {**DEFAULT_LIMITS, **overrides}
+    storage_limit(values["max_local_size"])
     for key, n in values.items():
+        if key == "max_local_size":
+            continue
         if type(n) is not int or n <= 0:
             raise ValueError(f"telegram_dialog.{key} must be a positive integer")
-    if values["max_local_mb"] > 1024:
-        raise ValueError("telegram_dialog.max_local_mb must not exceed 1024")
     if min(values["max_output_tokens"], values["final_max_output_tokens"]) < 16:
         raise ValueError("Dialog output limits must be at least 16 tokens")
     return values
@@ -299,9 +301,11 @@ def clean_evidence(value):
 # Installed alongside the gateway. In the source tree use the same decoder as SOC.
 if Path(__file__).name == "install-telegram-gateway.py":
     import runpy
+    storage_limit = runpy.run_path(str(Path(__file__).with_name("telegram_local.py")))["storage_limit"]
     _decoder = runpy.run_path(str(Path(__file__).resolve().parents[1] / "rootfs/opt/wazuh-ai/mcp_results.py"))
     Truncated, decode_evidence, decode_reply = (_decoder[k] for k in ("Truncated", "unpack", "decode_reply"))
 else:
+    from telegram_local import storage_limit
     from mcp_results import Truncated, unpack as decode_evidence, decode_reply
 
 
@@ -598,7 +602,7 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
 
     limits = dialog_limits(settings.get("limits", {}))
     batch = batch_settings(settings.get("batch_mcp", {}))
-    local = local_api.LocalResults(max_bytes=limits["max_local_mb"] * local_api.MB, max_rows=limits["max_local_rows"],
+    local = local_api.LocalResults(max_bytes=storage_limit(limits["max_local_size"]), max_rows=limits["max_local_rows"],
                                    max_tables=limits["max_local_tables"])
     dialog_id = os.urandom(6).hex()
     # Leave a short margin to close both clients before handle()'s hard deadline.
@@ -620,14 +624,14 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
             "tool_result_chars_available": 0 if final else min(limits["max_tool_result_chars"], remaining),
             "total_tool_chars_remaining": remaining,
             "final_max_output_tokens": limits["final_max_output_tokens"],
-            "local_mb_remaining": round((local.max_bytes - local.used_bytes) / local_api.MB, 6),
+            "local_remaining": f"{(local.max_bytes - local.used_bytes) / local_api.MB:.6f}MB",
             "local_rows_remaining": local.max_rows - local.rows,
             "local_tables_remaining": local.max_tables - len(local.saved),
             "output_tokens_available": limits["final_max_output_tokens" if final else "max_output_tokens"],
             "request_timeout_seconds": min(limits["api_timeout_seconds"], seconds),
             "seconds_remaining": round(seconds, 2), "available_datasets": local.summary(),
             "batch_mcp": batch, "progress": local.checkpoint,
-            "cache_rows": local.cache_rows, "cache_used_mb": round(local.cache_bytes / local_api.MB, 6),
+            "cache_rows": local.cache_rows, "cache_used": f"{local.cache_bytes / local_api.MB:.6f}MB",
         }
 
     transport_timeout = limits["mcp_timeout_seconds"]

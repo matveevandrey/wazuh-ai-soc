@@ -83,9 +83,9 @@ def apply(values, *, check_context=False, staged=None):
 
     def protected(settings):
         dialog = {key: value for key, value in settings["telegram_dialog"].items()
-                  if key not in {"max_local_chars", "max_local_mb"}}
+                  if key not in {"max_local_chars", "max_local_mb", "max_local_size"}}
         batch = {key: value for key, value in settings.get("batch_mcp", {}).items()
-                 if key not in {"cache_chars", "cache_size_mb"}}
+                 if key not in {"cache_chars", "cache_size_mb", "cache_size"}}
         return {**settings, "telegram_dialog": dialog, "batch_mcp": gw["batch_settings"](batch)}
 
     if protected(target) != protected(config):

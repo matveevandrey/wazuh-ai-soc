@@ -121,7 +121,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(local.LocalResults().max_bytes,8*1048576)
 
     def test_cache_counts_before_compression_and_lru(self):
-        cfg = gateway["batch_settings"]({"cache_size_mb":1})
+        cfg = gateway["batch_settings"]({"cache_size":"1MB"})
         store = local.LocalResults()
         # Two quote bytes + 524287 two-byte Cyrillic characters = 1 MiB.
         text = "Я"*524287
@@ -141,22 +141,31 @@ class Tests(unittest.TestCase):
         self.assertEqual(store.cache_rows,1)
         self.assertEqual(store.used_bytes,0)
 
+    def test_storage_unit_in_value(self):
+        for text in ("64MB","64МБ","64mb","64мб"):
+            self.assertEqual(local.storage_limit(text),64*1048576)
+        for text in ("64 MB", "64", "64B", "-1MB", "1025MB", "0MB", "1.5MB", 64, None):
+            with self.assertRaises(ValueError):
+                local.storage_limit(text)
+        self.assertEqual(local.storage_limit("0MB",allow_zero=True),0)
+        self.assertEqual(local.storage_limit("1024MB"),1024*1048576)
+
     def test_mb_config_and_storage_log(self):
-        self.assertEqual(gateway["DEFAULT_BATCH"]["cache_size_mb"],64)
-        self.assertEqual(gateway["DEFAULT_LIMITS"]["max_local_mb"],8)
+        self.assertEqual(gateway["DEFAULT_BATCH"]["cache_size"],"64MB")
+        self.assertEqual(gateway["DEFAULT_LIMITS"]["max_local_size"],"8MB")
         for key, validate, bad in [
-                ("cache_size_mb",gateway["batch_settings"],[-1,False,0.5,"64",1025]),
-                ("max_local_mb",gateway["dialog_limits"],[0,-1,True,0.5,"8",1025])]:
+                ("cache_size",gateway["batch_settings"],[-1,False,0.5,"64",1025]),
+                ("max_local_size",gateway["dialog_limits"],[0,-1,True,0.5,"8",1025])]:
             for n in bad:
                 with self.assertRaises(ValueError):
                     validate({key:n})
-        cfg = gateway["batch_settings"]({"cache_size_mb":0})
+        cfg = gateway["batch_settings"]({"cache_size":"0MB"})
         self.store.remember("a",{"id":"private-value"},cfg)
         self.assertEqual(self.store.cache_bytes,0)
         with self.assertLogs(gateway["LOG"],"INFO") as logs:
             self.store.log_storage(gateway["LOG"],"test",cfg)
         line = logs.output[0]
-        for marker in ("cache_limit_mb=0","cache_usage_pct=0.00","tables_limit_mb=8.00","compressed_mb="):
+        for marker in ("cache_limit=0MB","cache_usage=0.00%","tables_limit=8MB","compressed=0.0000MB"):
             self.assertIn(marker,line)
         self.assertNotIn("private-value",line)
 

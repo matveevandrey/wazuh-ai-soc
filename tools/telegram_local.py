@@ -49,6 +49,14 @@ def dump(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+def storage_limit(value, *, allow_zero=False):
+    """Parse an explicit whole-MB size. Return bytes for all accounting."""
+    match = re.fullmatch(r"([0-9]{1,4})(?:MB|МБ)", value, re.I) if isinstance(value, str) else None
+    if not match or not (0 if allow_zero else 1) <= int(match[1]) <= 1024:
+        raise ValueError(f"Expected a storage size like 64MB ({0 if allow_zero else 1}..1024MB)")
+    return int(match[1]) * MB
+
+
 def json_size(obj):
     """Count compact UTF-8 bytes before compression, independently of LLM character limits."""
     return len(dump(obj).encode("utf-8"))
@@ -217,7 +225,7 @@ class LocalResults:
 
     def remember(self, key, data, cfg):
         # Independent of the tables visible to the model. Compress only sanitized JSON.
-        cap, rows = cfg["cache_size_mb"] * MB, cfg["cache_rows"]
+        cap, rows = storage_limit(cfg["cache_size"], allow_zero=True), cfg["cache_rows"]
         if not cap or not rows:
             return
         raw = dump(data).encode("utf-8")
@@ -238,11 +246,11 @@ class LocalResults:
         self.cache_rows += count
 
     def log_storage(self, log, dialog_id, cfg):
-        cap = cfg["cache_size_mb"]
-        log.info("Telegram storage dialog=%s cache_size_mb=%.4f cache_limit_mb=%d cache_usage_pct=%.2f "
-                 "compressed_mb=%.4f cache_rows=%d tables_size_mb=%.4f tables_limit_mb=%.2f "
-                 "tables_usage_pct=%.2f table_rows=%d",
-                 dialog_id, self.cache_bytes / MB, cap, 100 * self.cache_bytes / (cap * MB) if cap else 0,
+        cap = storage_limit(cfg["cache_size"], allow_zero=True)
+        log.info("Telegram storage dialog=%s cache_used=%.4fMB cache_limit=%dMB cache_usage=%.2f%% "
+                 "compressed=%.4fMB cache_rows=%d tables_used=%.4fMB tables_limit=%gMB "
+                 "tables_usage=%.2f%% table_rows=%d",
+                 dialog_id, self.cache_bytes / MB, cap // MB, 100 * self.cache_bytes / cap if cap else 0,
                  self.compressed_bytes / MB, self.cache_rows, self.used_bytes / MB, self.max_bytes / MB,
                  100 * self.used_bytes / self.max_bytes if self.max_bytes else 0, self.rows)
 

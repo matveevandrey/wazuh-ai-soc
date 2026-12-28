@@ -61,9 +61,9 @@ async def check_batch(gateway, session, permitted, store, table, settings, limit
         raise RuntimeError("Nested projection or filter failed")
     print("OK — проверка вложенных массивов и фильтра, из кэша", check["cache_hits"],
           "дополнительных запросов", check["attempts"])
-    print(f"Хранилище таблиц {store.used_bytes / telegram_local.MB:.5f} из {limits['max_local_mb']} МБ"
-          f" | кэш {store.cache_bytes / telegram_local.MB:.5f} из {settings['cache_size_mb']} МБ"
-          f" | после сжатия {store.compressed_bytes / telegram_local.MB:.5f} МБ")
+    print(f"Хранилище таблиц {store.used_bytes / telegram_local.MB:.5f}MB из {limits['max_local_size']}"
+          f" | кэш {store.cache_bytes / telegram_local.MB:.5f}MB из {settings['cache_size']}"
+          f" | после сжатия {store.compressed_bytes / telegram_local.MB:.5f}MB")
     print("OK — ответы MCP сопоставлены с исходными ID. Проверена только контрольная выборка.")
 
 
@@ -123,7 +123,7 @@ async def check():
                 raise SystemExit("Недоступны Telegram " + ", ".join(sorted(missing)))
             print("Telegram — доступны все пять функций MCP 5.3")
         store = telegram_local.LocalResults(max_rows=limits["max_local_rows"],
-                                            max_bytes=limits["max_local_mb"] * telegram_local.MB,
+                                            max_bytes=telegram_local.storage_limit(limits["max_local_size"]),
                                             max_tables=limits["max_local_tables"])
         remaining = limits["max_total_tool_chars"]
         for name, args, suffix in (fixtures[:1] if "--batch-only" in sys.argv else fixtures):

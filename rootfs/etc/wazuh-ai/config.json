@@ -48,7 +48,7 @@
     "max_retries": 1,
     "upstream_requests_per_minute": 90,
     "preflight_rows": 3,
-    "cache_size_mb": 64,
+    "cache_size": "64MB",
     "cache_rows": 100000,
     "inline_chars": 4096,
     "preview_rows": 3,
@@ -71,7 +71,7 @@
     "mcp_timeout_seconds": 12,
     "max_question_chars": 3000,
     "max_quote_chars": 2800,
-    "max_local_mb": 8,
+    "max_local_size": "8MB",
     "max_local_rows": 25000,
     "max_local_tables": 32
   },

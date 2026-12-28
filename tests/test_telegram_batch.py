@@ -100,7 +100,7 @@ class Series(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.call_tool.await_args.kwargs["arguments"]["agent_id"],"002")
 
     async def test_cache_scope_eviction_and_disabled(self):
-        await self.execute(cache_size_mb=1,cache_rows=2)
+        await self.execute(cache_size="1MB",cache_rows=2)
         self.assertLessEqual(self.data.cache_bytes,local.MB)
         self.assertEqual(self.data.evictions,52)
         self.assertLessEqual(self.data.cache_bytes+self.data.used_bytes,self.data.max_bytes)
@@ -109,7 +109,7 @@ class Series(unittest.IsolatedAsyncioTestCase):
         other = dict(QUERY,select=[],arguments={"package_name":"different"})
         self.assertEqual(json.loads(await self.execute(other))["cache_hits"],0)
         self.data = store(source(2))
-        await self.execute(cache_size_mb=0)
+        await self.execute(cache_size="0MB")
         self.assertFalse(self.data.cache)
 
     async def test_invalid_filter_and_unknown(self):
