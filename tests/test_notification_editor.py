@@ -97,6 +97,29 @@ class DeliveryEditor(unittest.TestCase):
         with self.assertRaises(ValueError):
             json.loads('{"f0":"a","f0":"b"}',object_pairs_hook=editor._unique)
 
+    def test_typography_is_normalized_before_validation(self):
+        for space in ("\u00a0", "\u202f", "\u2007", "\u2009", "   "):
+            self.call.return_value = dict(f0=SHORT.replace(" ", space)+"\n", f1=" "+TTL_SHORT+"  ")
+            self.assertEqual(self.render(self.row), dict(self.row,reason=SHORT,timeout_reason=TTL_SHORT))
+
+    def test_diagnostics_without_sensitive_text(self):
+        for answer, code in ((None,"model_null"), ({"value":SHORT},"invalid_type"),
+                             (" ", "empty"), ("36 " + "x"*120 + ".", "over_limit"),
+                             ("36\u202e отказов.", "control_character"), ("36\nотказов.", "control_character"),
+                             ("36 отказов…","unfinished"), ("<b>36</b> отказов.","markup"),
+                             ("35 отказов.","numbers_changed"), ("Нет 36 отказов.","negation_changed"),
+                             ("36 отказов.", "redacted")):
+            with self.subTest(code=code):
+                self.soc.LOG.reset_mock()
+                self.soc.clean_report = lambda s: "[REDACTED]" if s == "36 отказов." else s
+                self.call.return_value = dict(f0=answer,f1=TTL_SHORT)
+                self.assertEqual(self.render(self.row), dict(self.row, timeout_reason=TTL_SHORT))
+                template,*args = self.soc.LOG.info.call_args_list[0].args
+                message = template % tuple(args)
+                self.assertIn("field=reason reason="+code+" ", message)
+                for secret in ("отказов", self.row["ip"], self.row["agent_name"], self.row["alert_id"]):
+                    self.assertNotIn(secret, message)
+
     def test_budgets_and_timeout(self):
         self.opts["max_input_chars"]=50
         self.assertEqual(self.render(self.row),self.row)

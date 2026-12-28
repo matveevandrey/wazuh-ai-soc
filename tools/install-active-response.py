@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ FILES = (APP / "active_response.py", APP / "fast_response.py", APP / "notificati
 SETTINGS = ("source_ip_fields", "evidence_history_minutes", "evidence_max_events", "evidence_excerpt_chars")
 
 
-def payload(root=Path("/")):
+def payload(root=Path("/"), *, editor_prompt_sha256=None):
     files = {path: (TREE.parent / "VERSION" if path.name == "VERSION" else
                     TREE / path.relative_to(root)).read_bytes() for path in FILES}
     for path, data in files.items():
@@ -40,8 +41,16 @@ def payload(root=Path("/")):
     existing = main.read_bytes()
     settings = json.loads(existing)
     template = json.loads((TREE / main.relative_to(root)).read_bytes())
+    editor = settings.get("notification_editor")
     if "notification_editor" not in settings:
         settings["notification_editor"] = template["notification_editor"]
+    elif editor_prompt_sha256 and isinstance(editor, dict):
+        current = editor.get("instructions", "")
+        if hashlib.sha256(current.encode("utf-8")).hexdigest() == editor_prompt_sha256:
+            editor["instructions"] = template["notification_editor"]["instructions"]
+        elif current != template["notification_editor"]["instructions"]:
+            print("Сохранена локальная инструкция редактора.")
+    if settings != json.loads(existing):
         files[main] = (json.dumps(settings, ensure_ascii=False, indent=2) + "\n").encode()
     else:
         files[main] = existing
@@ -119,6 +128,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Compare installed files and read history only")
+    parser.add_argument("--editor-prompt-sha256", help="Refresh editor instructions only if the installed text matches this digest")
     args = parser.parse_args()
     os.umask(0o077)
     for path in (*FILES, CONFIG, CONF / "config.json"):
@@ -137,7 +147,7 @@ def main():
                 if time.monotonic() >= deadline:
                     raise SystemExit("SOC занят. Файлы не изменены.")
                 time.sleep(1)
-        files = payload()
+        files = payload(editor_prompt_sha256=args.editor_prompt_sha256)
         if args.check:
             verify(files)
         else:

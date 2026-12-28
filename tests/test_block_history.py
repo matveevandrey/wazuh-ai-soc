@@ -203,6 +203,19 @@ class Installer(unittest.TestCase):
             self.assertEqual(merged,original)
             self.assertEqual((dirs[-1]/config.name).read_text(), json.dumps(old))
 
+            import hashlib
+            custom = json.loads(main.read_bytes())
+            editor = custom["notification_editor"]
+            editor["instructions"] = "Example"
+            editor["profiles"]["active_response"]["reason"] = 80
+            main.write_text(json.dumps(custom))
+            make = installer["payload"]
+            self.assertEqual(make(dest, editor_prompt_sha256="0"*64)[main], main.read_bytes())
+            digest = hashlib.sha256(b"Example").hexdigest()
+            refreshed = json.loads(make(dest, editor_prompt_sha256=digest)[main])
+            editor["instructions"] = json.loads((CONF/"config.json").read_bytes())["notification_editor"]["instructions"]
+            self.assertEqual(refreshed, custom)
+
 
 if __name__ == "__main__":
     unittest.main()

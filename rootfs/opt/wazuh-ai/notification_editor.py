@@ -35,18 +35,33 @@ def _numbers(text):
     return Counter(re.findall(r"\d+(?:[.,:/-]\d+)*[a-zA-Z]*", text))
 
 
-def _valid(text, source, limit):
-    if not isinstance(text, str) or not text.strip() or len(text) > limit:
-        return False
-    if not text.isprintable() or text.endswith(("…", "...")) or text[-1] not in ".!?":
-        return False
+def _check(text, source, limit, clean):
+    """Return a checked string or a non-sensitive diagnostic code."""
+    if text is None:
+        return None, "model_null"
+    if not isinstance(text, str):
+        return None, "invalid_type"
+    # Accept typographic spaces and padding, never join separate lines or strip bidi controls.
+    text = re.sub(r"[ \u00a0\u2007\u2009\u202f]+", " ", text).strip(" \r\n\t")
+    if not text:
+        return None, "empty"
+    if len(text) > limit:
+        return None, "over_limit"
+    if not text.isprintable():
+        return None, "control_character"
+    if text.endswith(("…", "...")) or text[-1] not in ".!?":
+        return None, "unfinished"
     if re.search(r"[<>@#*|\[\]{}~]|://|\x60", text):
-        return False
+        return None, "markup"
     if _numbers(text) != _numbers(source):
-        return False
+        return None, "numbers_changed"
     # Reject obvious changes to polarity. This is a conservative guard, not a semantic proof.
     negation = r"\b(?:не|нет|без|никогда|отсутств\w*)\b"
-    return bool(re.search(negation, source, re.I)) == bool(re.search(negation, text, re.I))
+    if bool(re.search(negation, source, re.I)) != bool(re.search(negation, text, re.I)):
+        return None, "negation_changed"
+    if clean(text) != text:
+        return None, "redacted"
+    return text, None
 
 
 async def _request(soc, settings, payload):
@@ -101,10 +116,12 @@ def edit(soc, profile, records, text_fields):
                 raise ValueError("Unexpected editor keys")
             for key, job in jobs.items():
                 answer = answers[key]
-                if not _valid(answer, job["text"], job["max_chars"]):
-                    continue
-                cleaned = soc.clean_report(answer)
-                if cleaned != answer:
+                cleaned, rejection = _check(answer, job["text"], job["max_chars"], soc.clean_report)
+                if rejection:
+                    soc.LOG.info("Notification editor rejected profile=%s key=%s field=%s reason=%s "
+                                 "source_chars=%d result_chars=%s limit=%d",
+                                 profile, key, job["field"], rejection, len(job["text"]),
+                                 len(answer) if isinstance(answer, str) else "-", job["max_chars"])
                     continue
                 row, field = targets[key]
                 row[field] = cleaned
