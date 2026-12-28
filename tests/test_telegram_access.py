@@ -1,9 +1,11 @@
 """Offline checks for the group boundary, disclosure and policy selection."""
+import asyncio
 import json
+import tempfile
 from pathlib import Path
 import runpy
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 gw = runpy.run_path(str(ROOT / "tools/install-telegram-gateway.py"))
@@ -139,6 +141,61 @@ class Access(unittest.IsolatedAsyncioTestCase):
         self.assertIn("check_failed",log.output[0])
         self.model.assert_not_awaited()
         self.assertIn("не удалось проверить",await self.send("admins",text="/whoami@bot"))
+
+
+class Polling(unittest.IsolatedAsyncioTestCase):
+    async def test_updates_are_isolated_and_commands_delivered(self):
+        receive = gw["receive"]
+        requests, sent = [], []
+        def item(n, text):
+            return {"update_id":n, "message":{"message_id":n, "chat":{"id":-111,"type":"group"},
+                                            "from":{"id":111}, "text":text}}
+
+        async def api(client, token, method, data=None, timeout=None):
+            if method == "getMe":
+                return {"id":gw["BOT_ID"],"username":"Bot","can_read_all_group_messages":True}
+            if method == "getWebhookInfo":
+                return {}
+            if method == "getUpdates":
+                requests.append(data["offset"])
+                if len(requests) == 1:
+                    return []
+                if len(requests) == 2:
+                    return [item(1,None),item(2,"/ping@Bot"), item(3,"/ping@Bot"),item(4,"/ping@Bot"),
+                            item(5,"/status@Bot"),item(6,"\u200e\u2068/whoami@Bot\u2069")]
+                raise asyncio.CancelledError
+            self.assertEqual(method,"sendMessage")
+            n = data["reply_parameters"]["message_id"]
+            if n==2:
+                raise RuntimeError("private message")
+            if n==3:
+                raise gw["TelegramError"](403)
+            if n==4:
+                raise asyncio.CancelledError
+            sent.append(data["text"])
+            return {"message_id":n+20}
+
+        with tempfile.TemporaryDirectory() as d:
+            config = json.loads((ROOT/"rootfs/etc/wazuh-ai/config.json").read_bytes())
+            settings = {"token":str(gw["BOT_ID"])+":fixture", "chat_id":-111,
+                        "dialog":{"limits":config["telegram_dialog"],"batch_mcp":config["batch_mcp"],
+                                  "telegram_access":config["telegram_access"]}}
+            Path(d,"telegram-commands.json").write_text(json.dumps(settings))
+            Path(d,"telegram-dialog.txt").write_text("prompt")
+            with patch.dict("os.environ", CREDENTIALS_DIRECTORY=d), patch.dict(
+                    receive.__globals__, telegram=api,
+                    list_mcp=AsyncMock(return_value=("read",["tool"],["tool"]))), \
+                    self.assertLogs(gw["LOG"],level="INFO") as logs, self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(receive("https://example.test",None),timeout=4)
+        self.assertEqual(requests,[0,0,7])
+        self.assertEqual(len(sent),2)
+        self.assertIn("all_members",sent[0])
+        self.assertIn("Telegram ID: 111",sent[1])
+        log = "\n".join(logs.output)
+        self.assertNotIn("private message",log)
+        for part in ("polling ok","update failed update_id=2","reply failed (403)","update cancelled",
+                     "received cmd=status","delivered cmd=whoami"):
+            self.assertIn(part,log)
 
 
 if __name__ == "__main__":

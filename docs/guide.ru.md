@@ -260,6 +260,9 @@ python -B tools/check-response-evidence.py --llm
 ### Если вопрос отклонён
 Поле notify_denied управляет ответом пользователю, log_denied включает запись имени, ID и причины отказа. Оба параметра включены по умолчанию. В журнале wazuh-mcp-gateway.service ищите Telegram dialog denied. Код not_authorized означает отказ по правилам доступа. При check_failed шлюз не смог проверить права.
 
+### Если бот молчит
+Проверьте журнал шлюза. Telegram polling ok отмечает успешный опрос, command received — получение команды, command delivered — подтверждение отправки. При receiver exited проверьте причину остановки приёмника. Сама служба шлюза может оставаться активной.
+
 <!-- page -->
 # Настройка аналитика Telegram
 ### Как формируется ответ

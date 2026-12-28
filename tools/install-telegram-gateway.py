@@ -223,12 +223,21 @@ def sender_id(message, chat_id):
     return sender["id"]
 
 
+def message_text(message):
+    text = message.get("text")
+    if not isinstance(text, str):
+        return ""
+    # Telegram clients may add Unicode direction markers around a copied command.
+    return text.strip(" \t\r\n\u00a0\u200b\u200e\u200f\u2066\u2067\u2068\u2069\ufeff")
+
+
 def command(message, chat_id, username):
     if sender_id(message, chat_id) is None:
         return None
-    if message.get("text", "").strip() == "/whoami":
+    text = message_text(message)
+    if text == "/whoami":
         return "whoami"
-    match = re.fullmatch(r"/(ping|help|status|whoami)@([A-Za-z0-9_]+)\s*", message.get("text", ""))
+    match = re.fullmatch(r"/(ping|help|status|whoami)@([A-Za-z0-9_]+)\s*", text)
     if match and match[2].casefold() == username.casefold():
         return match[1]
     return None
@@ -266,7 +275,7 @@ def rich_block_lines(blocks):
 def addressed_question(message, chat_id, username, max_quote_chars=DEFAULT_LIMITS["max_quote_chars"]):
     if sender_id(message, chat_id) is None:
         return None
-    text = message.get("text", "").strip()
+    text = message_text(message)
     if not text or text.startswith("/"):
         return None
     quoted = message.get("reply_to_message") or {}
@@ -1062,10 +1071,17 @@ async def handle(update, call, chat_id, username, mcp_status, dialog=None, acces
         return
     sender = sender_id(message, chat_id)
     if sender is None:
+        if message_text(message).startswith("/") and (message.get("chat") or {}).get("id") == chat_id:
+            LOG.info("Telegram command ignored reason=sender_or_chat_type")
         return
     access = access if access is not None else access_settings({"mode": "admins"})
     label = access_label(access) if dialog else "Диалог SOC AI: выключен"
     cmd = command(message, chat_id, username)
+    if cmd:
+        LOG.info("Telegram command received cmd=%s message_id=%s", cmd, message["message_id"])
+    elif message_text(message).startswith("/"):
+        LOG.info("Telegram command ignored reason=unrecognized_or_other_bot")
+        return
     payload = {"chat_id": chat_id, "reply_parameters": {"message_id": message["message_id"],
                                                       "allow_sending_without_reply": True}}
     if cmd is None:
@@ -1081,6 +1097,7 @@ async def handle(update, call, chat_id, username, mcp_status, dialog=None, acces
                         else f"У вас нет доступа к диалогу SOC AI. Проверить свой ID — /whoami@{username}")
                 await call("sendMessage", dict(payload, text=text))
             return
+        LOG.info("Telegram dialog received message_id=%s", message["message_id"])
         if len(question[0]) > limits["max_question_chars"]:
             replies = [f"Сократите запрос до {limits['max_question_chars']} символов."]
         else:
@@ -1134,7 +1151,10 @@ async def handle(update, call, chat_id, username, mcp_status, dialog=None, acces
             LOG.warning("MCP status check failed (%s)", type(error).__name__)
             replies = ["SOC AI на связи. Проверка Wazuh MCP не завершилась.\n" + label]
     for reply in replies:
-        await call("sendMessage", {**payload, "text": reply})
+        sent = await call("sendMessage", {**payload, "text": reply})
+        if cmd:
+            LOG.info("Telegram command delivered cmd=%s request_id=%s message_id=%s",
+                     cmd, message["message_id"], sent.get("message_id") if isinstance(sent, dict) else None)
 
 
 async def receive(upstream, token_provider):
@@ -1168,6 +1188,7 @@ async def receive(upstream, token_provider):
     offset = 0
     username = None
     ready = False
+    next_check = 0
     async with httpx.AsyncClient(trust_env=False) as client:
         call = partial(telegram, client, token)
         while True:
@@ -1186,9 +1207,14 @@ async def receive(upstream, token_provider):
                 updates = await call("getUpdates", {
                     "offset": offset, "timeout": 25 if ready else 0, "allowed_updates": ["message"],
                 }, timeout=35)
+                if not isinstance(updates, list):
+                    raise ValueError("Invalid updates response")
                 if not ready:
                     LOG.info("Telegram commands ready: @%s access=%s", username, access["mode"] if access else "off")
                     ready = True
+                elif time.monotonic() >= next_check:
+                    LOG.info("Telegram polling ok count=%d", len(updates))
+                    next_check = time.monotonic() + 300
             except TelegramError as error:
                 if error.code == 401:
                     LOG.error("Telegram commands authorization failed")
@@ -1196,14 +1222,39 @@ async def receive(upstream, token_provider):
                 LOG.warning("Telegram command polling failed (%s)", error.code)
                 await asyncio.sleep(max(5, error.retry_after))
                 continue
+            except Exception as error:
+                LOG.warning("Telegram command polling error causes=%s", exception_types(error))
+                await asyncio.sleep(5)
+                continue
+            invalid_id = False
             for update in updates:
+                if not isinstance(update, dict) or type(update.get("update_id")) is not int:
+                    invalid_id = True
+                    LOG.warning("Telegram update ignored reason=invalid_id")
+                    continue
                 offset = max(offset, update["update_id"] + 1)
                 try:
                     await handle(update, call, chat_id, username,
                                  partial(list_mcp, upstream, token_provider), dialog, access,
                                  rich_enabled, limits, external_names)
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling():
+                        raise
+                    LOG.warning("Telegram update cancelled update_id=%d", update["update_id"])
                 except TelegramError as error:
-                    LOG.warning("Telegram command reply failed (%s)", error.code)
+                    LOG.warning("Telegram command reply failed (%s) update_id=%d", error.code, update["update_id"])
+                except Exception as error:
+                    # Do not retry a possibly delivered reply or terminate polling for unrelated updates.
+                    LOG.warning("Telegram update failed update_id=%d causes=%s",
+                                update["update_id"], exception_types(error))
+            if invalid_id:
+                await asyncio.sleep(5)
+
+
+def receiver_done(task):
+    if not task.cancelled():
+        error = task.exception()
+        LOG.error("Telegram command receiver exited causes=%s", exception_types(error) if error else "stopped")
 
 
 def install_lifespan(app, upstream, token_provider):
@@ -1213,6 +1264,7 @@ def install_lifespan(app, upstream, token_provider):
     async def lifespan(application):
         async with original(application) as state:
             task = asyncio.create_task(receive(upstream, token_provider))
+            task.add_done_callback(receiver_done)
             try:
                 yield state
             finally:
@@ -1297,6 +1349,8 @@ def ready():
         raise ValueError("Gateway invocation unavailable")
     for _ in range(20):
         journal = run("journalctl", "--no-pager", "-o", "cat", "_SYSTEMD_INVOCATION_ID=" + invocation)
+        if "Telegram command receiver exited" in journal:
+            raise ValueError("Telegram receiver exited during startup")
         if "Telegram commands ready: @" in journal:
             return
         if "commands configuration unavailable" in journal:
