@@ -27,10 +27,11 @@ CONNECTION_SETTINGS = ("indexer_url", "mcp_url", "mcp_auth_url", "telegram_chat"
 
 def payload():
     files = [APP / (n + ".py") for n in
-             ("soc", "analyst", "mcp_results", "mcp_context", "daily_audit", "reporting", "rich_reporting", "rich_preview", "telegram_format",
+             ("soc", "analyst", "external_context", "mcp_results", "mcp_context", "daily_audit", "reporting", "rich_reporting", "rich_preview", "telegram_format",
               "known_activity", "active_response", "respond_event", "fast_response", "auth_correlation",
               "patrol_notifications", "patrol_evidence", "vulnerability_events", "vulnerability_feeds", "windows_msrc", "package_advisories")]
-    files.extend([CLI, CONF / "config.json", CONF / "CONFIG.md", CONF / "policies.json", CONF / "active-response.json",
+    files.extend([CLI, CONF / "external-context.json", CONF / "external-context-mapping.json",
+                  CONF / "config.json", CONF / "CONFIG.md", CONF / "policies.json", CONF / "active-response.json",
                   CONF / "vulnerability-feeds.json", CONF / "feed-ca/bdu.pem"])
     files.extend(CONF / "prompts" / (n + ".txt") for n in
                  ("system", *TIMED[:4], "briefing-nps", "briefing-groups", "active-response",
@@ -82,7 +83,10 @@ def configure(files, credentials, config_path):
         if not (isinstance(value, str) and value.strip() or key == "telegram_chat" and type(value) is int):
             raise ValueError("Configure " + key + " in config.json")
     files[path] = (json.dumps(cfg, ensure_ascii=False, indent=2) + "\n").encode()
-    return json.dumps({key: credentials[key] for key in CREDENTIALS}, indent=2).encode()
+    secrets = {key: credentials[key] for key in CREDENTIALS}
+    if credentials.get("external_context_token"):
+        secrets["external_context_token"] = credentials["external_context_token"]
+    return json.dumps(secrets, indent=2).encode()
 
 
 def preflight(files):

@@ -577,7 +577,9 @@ async def dialog_tool(session, permitted, item, budget, local, local_api, limits
              "result_count=%d missing_filter_fields=%d next_offset=%s params=%s",
              stats["tool"], stats["received"], stats["total"], stats["complete"], stats["matched"],
              stats["returned"], len(result), dialog_id, phase, number, stats["result_count"],
-             stats["missing_filter_fields"], stats["next_offset"], local_parameters(query))
+             stats["missing_filter_fields"], stats["next_offset"],
+             local_parameters(query) if stats["tool"] in READ_TOOLS or stats["tool"] == "batch_mcp_call"
+             else "[external]")
     return result
 
 
@@ -645,6 +647,15 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
              "parameters": tool.inputSchema, "strict": False}
             for name, tool in permitted.items()
         ]
+        external = None
+        external_names = set()
+        if settings.get("external_context"):
+            from external_context import optional
+            external = optional("telegram", settings["external_context"])
+            if external:
+                external_names = set(external.cfg["endpoints"])
+                definitions.extend(external.definitions)
+                settings = {**settings, "instructions":settings["instructions"] + external.instructions}
         async with AsyncOpenAI(api_key=settings["openai_api_key"], timeout=limits["api_timeout_seconds"],
                                max_retries=0) as client:
             number = 0
@@ -703,7 +714,7 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
                     item = calls[0]
                     LOG.info("Telegram tool start dialog=%s phase=%s round=%d tool=%s",
                              dialog_id, phase, number, item.name if item.name in
-                             {*permitted, local_api.NAME, telegram_batch.NAME} else "unknown")
+                             {*permitted, *external_names, local_api.NAME, telegram_batch.NAME} else "unknown")
                     budget = state["tool_result_chars_available"]
                     used += 1
                     # Never give a verification tool the time needed to finish the review.
@@ -719,6 +730,8 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
                         break
                     try:
                         result = await asyncio.wait_for(
+                            external.answer(item.name, item.arguments, budget, local)
+                            if item.name in external_names else
                             dialog_tool(session, permitted, item, budget, local, local_api, limits,
                                         dialog_id, phase, number, batch=batch, deadline=tool_end - 0.5),
                             timeout=seconds_left)
@@ -963,7 +976,7 @@ def exception_types(error):
 
 
 async def handle(update, call, chat_id, username, mcp_status, dialog=None, allowed_users=(), rich_enabled=True,
-                 limits=None):
+                 limits=None, external_names=()):
     message = update.get("message", {})
     if "message_id" not in message:
         return
@@ -1026,6 +1039,9 @@ async def handle(update, call, chat_id, username, mcp_status, dialog=None, allow
         try:
             mode, names, dialog_names = await asyncio.wait_for(mcp_status(), timeout=12)
             replies = status_messages(mode, names, dialog_names if dialog else [])
+            if dialog and external_names:
+                replies.append("External Context · чтение по запросу\n" +
+                               "\n".join("• " + name for name in sorted(external_names)))
         except Exception as error:
             LOG.warning("MCP status check failed (%s)", type(error).__name__)
             replies = ["SOC AI на связи. Проверка Wazuh MCP не завершилась."]
@@ -1047,6 +1063,13 @@ async def receive(upstream, token_provider):
         if settings:
             batch_settings(settings.get("batch_mcp", {}))
             settings["instructions"] = decode_prompt((directory / DIALOG_PROMPT.name).read_bytes())
+        external_names = ()
+        if settings and settings.get("external_context"):
+            from external_context import optional
+            source = optional("telegram",settings["external_context"])
+            if source:
+                external_names = tuple(source.cfg["endpoints"])
+                LOG.info("External context ready tools=%d",len(external_names))
         dialog = partial(answer_dialog, upstream, token_provider, settings) if settings else None
         allowed_users = frozenset(settings.get("allowed_users", [])) if settings else frozenset()
         rich_enabled = settings.get("rich_enabled", True) if settings else True
@@ -1090,7 +1113,7 @@ async def receive(upstream, token_provider):
                 try:
                     await handle(update, call, chat_id, username,
                                  partial(list_mcp, upstream, token_provider), dialog, allowed_users,
-                                 rich_enabled, limits)
+                                 rich_enabled, limits, external_names)
                 except TelegramError as error:
                     LOG.warning("Telegram command reply failed (%s)", error.code)
 
@@ -1246,6 +1269,16 @@ def deploy(*, gateway_stopped=False):
     compile(batch_source, "telegram_batch.py", "exec")
     transport_source = Path(__file__).with_name("telegram_transport.py").read_bytes()
     compile(transport_source, "telegram_transport.py", "exec")
+    external_path = Path(__file__).resolve().parents[1] / "rootfs/opt/wazuh-ai/external_context.py"
+    external_source = external_path.read_bytes()
+    compile(external_source, "external_context.py", "exec")
+    if (conf.parent / "external-context.json").exists():
+        import runpy
+        adapter = runpy.run_path(str(external_path))
+        snapshot = adapter["bundle"](creds, conf.parent)
+        if snapshot and "telegram" in snapshot["config"]["modes"]:
+            adapter["Context"]("telegram", **snapshot)
+            dialog_settings["external_context"] = snapshot
     decoder = (Path(__file__).resolve().parents[1] / "rootfs/opt/wazuh-ai/mcp_results.py").read_bytes()
     compile(decoder, "mcp_results.py", "exec")
     prompt = prompt_to_install(DIALOG_PROMPT, Path(__file__).resolve())
@@ -1254,6 +1287,7 @@ def deploy(*, gateway_stopped=False):
         DROPIN: (f"[Service]\nLoadCredential=telegram-commands.json:{SECRET}\n"
                  f"LoadCredential={DIALOG_PROMPT.name}:{DIALOG_PROMPT}\n", 0o644),
         GATEWAY.parent / "telegram_commands.py": (runtime, 0o644),
+        GATEWAY.parent / "external_context.py": (external_source, 0o644),
         GATEWAY.parent / "mcp_results.py": (decoder, 0o644),
         GATEWAY.parent / "telegram_local.py": (local_source, 0o644),
         GATEWAY.parent / "telegram_batch.py": (batch_source, 0o644),

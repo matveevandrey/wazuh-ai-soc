@@ -408,6 +408,16 @@ async def analyze(
             if "get_wazuh_alerts" in allowed:
                 definitions.append(ALERT_DETAIL_DEF)
 
+            external = None
+            if creds.get("external_context_token"):
+                from external_context import for_soc
+                external = for_soc(mode, creds)
+            external_names = set()
+            if external:
+                definitions.extend(external.definitions)
+                instructions += external.instructions
+                external_names = set(external.cfg["endpoints"])
+
             selected_tool = None
             if mode == "patrol" and evidence is not None:
                 from patrol_evidence import DEFINITION, SELECTED
@@ -510,7 +520,8 @@ async def analyze(
                         per_call = cfg["max_tool_result_chars"]
                         alert_detail = call.name == ALERT_DETAIL and "get_wazuh_alerts" in allowed
                         local_page = selected_tool is not None and call.name == selected_tool
-                        available = local_page or alert_detail or call.name in allowed
+                        external_call = call.name in external_names
+                        available = external_call or local_page or alert_detail or call.name in allowed
                         backend_name = call.name
                         if (
                             not available
@@ -568,7 +579,11 @@ async def analyze(
                                         and "compact" in allowed[backend_name].inputSchema.get("properties", {})):
                                     arguments["compact"] = False
 
-                                if local_page:
+                                if external_call:
+                                    result = await external.answer(call.name, call.arguments, min(per_call, remaining))
+                                    limit = "external_context"
+                                    usage["external_calls"] = usage.get("external_calls",0) + 1
+                                elif local_page:
                                     result = evidence.page(arguments, min(per_call, remaining), usage)
                                     limit = "none" if result and "event_exceeds_budget" not in result else "selected_event_budget"
                                     LOG.info("Patrol selected page case=%s %s", arguments["case_ref"],
@@ -618,8 +633,9 @@ async def analyze(
                             usage.setdefault("mcp_coverage", []).append(entry)
                         usage["tool_result_chars"] += len(result)
                         LOG.info(
-                            "MCP tool=%s duration=%.2fs chars=%d raw_chars=%s "
+                            "%s tool=%s duration=%.2fs chars=%d raw_chars=%s "
                             "cleaned_chars=%s sent_chars=%d limit=%s",
+                            "External" if external_call else "MCP",
                             backend_name if available else "unavailable",
                             time.monotonic()-tool_start, len(result),
                             raw_chars, cleaned_chars, len(result), limit

@@ -72,7 +72,7 @@ def check_services():
     gw["ready"]()
 
 
-def apply(values, *, check_context=False, staged=None):
+def apply(values, *, check_context=False, staged=None, verify_extra=None):
     staged = staged or {}
     run("systemctl", "is-active", "--quiet", SERVER)
     version = ready()
@@ -101,7 +101,7 @@ def apply(values, *, check_context=False, staged=None):
     folder = gw["GATEWAY"].parent
     for path in (*staged, ENV, CONFIG, gw["GATEWAY"], gw["SECRET"], gw["DIALOG_PROMPT"], gw["DROPIN"],
                  *(folder / (name+".py") for name in
-                   ("mcp_results","telegram_commands","telegram_local","telegram_batch","telegram_transport"))):
+                   ("mcp_results","telegram_commands","telegram_local","telegram_batch","telegram_transport","external_context"))):
         if path in old:
             continue
         if path.resolve() != path or (path.exists() and not path.is_file()):
@@ -147,6 +147,8 @@ def apply(values, *, check_context=False, staged=None):
         run(PY, "-B", str(TOOLS/"check-telegram-dialog.py"), "--batch-only",
             *(["--context"] if check_context else []))
         check_services()
+        if verify_extra:
+            verify_extra()
         if check_context:
             run(PY, "-B", str(TOOLS / "check-mcp-context.py"))
         print("OK. Telegram готов, лимиты LLM сохранены. Версия MCP",version)

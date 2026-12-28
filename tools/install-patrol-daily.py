@@ -54,7 +54,7 @@ def replace(path, data, info):
         Path(tmp.name).unlink(missing_ok=True)
 
 
-def apply(files, verify, app=APP, parent="/root"):
+def apply(files, verify, app=APP, parent="/root", new_metadata=None):
     changed = [p for p, data in files.items() if not p.exists() or p.read_bytes() != data]
     if not changed:
         verify(files)
@@ -76,7 +76,7 @@ def apply(files, verify, app=APP, parent="/root"):
                 info = metadata[path]
                 rollback.callback(replace, path, (backup / path.name).read_bytes(), info)
             else:
-                info = (app / "soc.py").stat()
+                info = (new_metadata or {}).get(path) or (app / "soc.py").stat()
                 rollback.callback(path.unlink, missing_ok=True)
             replace(path, files[path], info)
         verify(files)

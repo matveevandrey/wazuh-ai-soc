@@ -1,0 +1,36 @@
+{
+  "device": {
+    "uuid": "UUID",
+    "client_id": "ClientID",
+    "name": "Наименование",
+    "hostname": "NetworkName",
+    "type": "ТипУстройства",
+    "manufacturer": "Производитель",
+    "model": "Модель",
+    "domain": "Domain",
+    "os": "OS",
+    "location": "Расположение",
+    "service": "НаименованиеСервиса",
+    "interfaces": {
+      "path": "Сети",
+      "fields": {
+        "name": "НаименованиеИнтерфейса",
+        "ip": "IPАдрес",
+        "ip2": "IPАдрес2",
+        "gateway": "Gateway",
+        "vlan": "VLAN"
+      }
+    }
+  },
+  "client": {
+    "client_id": "ClientID",
+    "uuid": "UUID",
+    "name": "Наименование",
+    "parent": "ГоловнойКонтрагент"
+  },
+  "network": {
+    "name": "Наименование",
+    "cidr": "IP",
+    "vlan": "VLAN"
+  }
+}

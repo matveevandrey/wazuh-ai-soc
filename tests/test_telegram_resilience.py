@@ -161,8 +161,15 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             conf.write_text(json.dumps(dict(model="mock",credentials_file="credentials.json",
                                             telegram_chat="-1")), encoding="utf-8")
             (root/"credentials.json").write_text(json.dumps({
+                "external_context_token":"test-external", "indexer_password":"not-for-gateway",
                 "telegram_token":str(gw["BOT_ID"])+":"+"a"*32, "openai_api_key":"test"
             }), encoding="utf-8")
+            templates = TOOLS.parent/"rootfs/etc/wazuh-ai"
+            cfg = json.loads((templates/"external-context.json").read_bytes())
+            cfg["enabled"] = True
+            (root/"external-context.json").write_text(json.dumps(cfg))
+            mapping = "external-context-mapping.json"
+            (root/mapping).write_bytes((templates/mapping).read_bytes())
             gateway.write_text("async def internal_token(): pass\napp = Starlette(lifespan=lifespan)\n",
                                encoding="utf-8")
             commands = []
@@ -186,9 +193,19 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                  patch.object(tempfile,"mkdtemp",return_value=str(backup)), \
                  patch.dict("os.environ",{"SOC_TELEGRAM_ALLOWED_USER_IDS":""}):
                 gw["deploy"](gateway_stopped=True)
+            saved = json.loads((root/"secret.json").read_bytes())
+            self.assertNotIn("not-for-gateway",str(saved))
+            external = saved["dialog"]["external_context"]
+            self.assertEqual(external["config"],cfg)
+            self.assertEqual(external["token"],"test-external")
+            self.assertEqual(external["mapping"],json.loads((root/mapping).read_bytes()))
+            self.assertTrue((root/"external_context.py").is_file())
             self.assertEqual([cmd for cmd in commands if cmd[0] != "systemd-analyze"],
                              [("systemctl","daemon-reload"), ("systemctl","start",gw["UNIT"]),
                               ("ready",), ("systemctl","is-active","--quiet",gw["UNIT"])])
+
+    def test_external_check_rollback(self):
+        self.simulate_update("external")
 
     def test_530_context_check_rollback(self):
         self.simulate_update("context")
@@ -248,6 +265,9 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             mcp_ready = True
             staged = root/"telegram_transport.py"
             changes = {}
+            if scenario == "external":
+                values = {}
+                staged = root/"external_context.py"
             if scenario == "batch":
                 values = {}
                 changes = {root/"VERSION":b"new", gwcopy["DIALOG_PROMPT"]:b"new prompt"}
@@ -285,7 +305,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             def deploy(*, gateway_stopped):
                 self.assertTrue(mcp_ready)
                 self.assertEqual(gateway_stopped, unit not in active)
-                self.assertEqual(gateway_stopped, scenario not in ("repeat","batch"))
+                self.assertEqual(gateway_stopped, scenario not in ("repeat","batch","external"))
                 staged.write_text("staged")
                 run("systemctl","start" if gateway_stopped else "restart",unit)
 
@@ -294,14 +314,18 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             with patch.dict(apply.__globals__, ENV=env,CONFIG=config,gw=gwcopy,
                             run=run,ready=health,verify_settings=lambda settings:None), \
                  patch.object(tempfile,"mkdtemp",return_value=str(backup)):
-                if scenario in ("live","upstream","context","batch"):
+                def postcheck():
+                    if scenario == "external":
+                        self.assertTrue(staged.exists())
+                        raise RuntimeError("control failure")
+                if scenario in ("live","upstream","context","batch","external"):
                     with self.assertRaisesRegex(RuntimeError,"control failure"):
-                        apply(values, check_context=scenario == "context", staged=changes)
+                        apply(values, check_context=scenario == "context", staged=changes, verify_extra=postcheck)
                     self.assertEqual(env.read_bytes(),original)
                     self.assertFalse(staged.exists())
                     for path in changes:
                         self.assertEqual(path.read_bytes(),b"old")
-                    count = 0 if scenario == "batch" else 2
+                    count = 0 if scenario in ("batch","external") else 2
                 else:
                     apply(values)
                     self.assertEqual(env.read_bytes(),update["edit"](original,values))
