@@ -62,16 +62,21 @@ def batch_payload(app, conf, config):
     for path in (prompt, version, conf / "config.json"):
         if not path.is_file() or path.resolve() != path:
             raise ValueError(f"Unexpected installation path: {path}")
-    if version.read_text().strip() not in ("1.23.0-dev", (ROOT / "VERSION").read_text().strip()):
+    if version.read_text().strip() not in ("1.24.1-dev", (ROOT / "VERSION").read_text().strip()):
         raise RuntimeError("Verify the installed SOC release before updating only the gateway")
     original = prompt.read_bytes()
-    marker = "\n\nМассовое чтение вложенных данных\n"
+    marker = "\n\nБюджет проверки и предварительный ответ\n"
     guidance = (TEMPLATES / "prompts/telegram-dialog.txt").read_text(encoding="utf-8").split(marker)[1]
     text = original.decode().replace("\r\n", "\n")
     if not text.strip() or not guidance.strip():
         raise ValueError("Missing dialog instructions")
     merged = original if marker in text else original.rstrip() + (marker + guidance).encode()
-    options = gateway["gw"]["batch_settings"](config["batch_mcp"])
+    overrides = dict(config["batch_mcp"])
+    # Raise only the old stock values. Preserve operator-specific overrides and disabled caches.
+    for key, old in {"cache_chars":4000000, "review_reserve_seconds":20, "final_reserve_seconds":30}.items():
+        if overrides.get(key) == old and type(overrides[key]) is int:
+            del overrides[key]
+    options = gateway["gw"]["batch_settings"](overrides)
     if gateway["gw"]["dialog_limits"](config["telegram_dialog"]) != config["telegram_dialog"]:
         raise ValueError("Incomplete dialog limits")
     updated = {**config, "batch_mcp": options}

@@ -2,11 +2,12 @@
 import asyncio
 import hashlib
 import json
+import math
 import re
 from collections import Counter
 import time
 
-from telegram_transport import LimitedSession, Throttled, read_rate
+from telegram_transport import AdmissionDeadline, LimitedSession, Throttled, read_rate
 from telegram_local import FIELDS, QueryError, TOOL as QUERY, compare, dump, fields, get, tables, validate
 
 NAME = "batch_mcp_call"
@@ -14,6 +15,9 @@ TOOL = {
     "type": "function", "name": NAME, "strict": False,
     "description": (
         "Run one permitted read-only MCP tool for each matching local table row, using ONE dialog call. "
+        "estimate_only=true previews duration and reachable coverage without reads. cache_only=true "
+        "re-filters saved replies without network I/O. If a batch cannot fit, use cache_only or explicitly "
+        "allow_partial=true to use the available slots. "
         "Use for the full selection, not just a sample. Reuse the original table and filters. "
         "bind maps MCP argument names to source field paths. arguments holds constant parameters. "
         "keep lists source fields to retain. select lists paths in each cleaned MCP response from its root "
@@ -31,6 +35,8 @@ TOOL = {
             "bind": {"type": "object", "additionalProperties": {"type": "string"}},
             "arguments": {"type": "object", "additionalProperties": True},
             "keep": FIELDS, "select": FIELDS,
+            "estimate_only": {"type":"boolean"}, "cache_only": {"type":"boolean"},
+            "allow_partial": {"type":"boolean"},
             "resume_table": {"type": "string"}, "array_path": {"type": "string"},
             "item_filters": QUERY["parameters"]["properties"]["filters"],
             **{k: QUERY["parameters"]["properties"][k] for k in ("table","filters","refs","offset")},
@@ -155,7 +161,7 @@ async def recover(session, name, args, schema, cfg, timeout, deadline, decode, s
                         if valid:
                             rows = list(union.values())
                     break
-        except (Throttled, TimeoutError, OSError, ValueError):
+        except (Throttled, AdmissionDeadline, TimeoutError, OSError, ValueError):
             valid = False
     complete = valid and not start and len(rows) == total
     log.info("Telegram MCP recovery dialog=%s tool=%s strategy=%s requests=%s rows=%s total=%s complete=%s",
@@ -195,23 +201,7 @@ def fingerprint(obj):
 
 
 def page_id(q):
-    return fingerprint({k: v for k, v in q.items() if k != "resume_table"})
-
-
-def extend_deadlines(arguments, store, cfg, phase, phase_end, review_end, deadline, now):
-    """Redistribute unused phase budgets without changing the question deadline."""
-    try:
-        q = json.loads(arguments)
-        src = {k:q[k] for k in ("table","filters","refs","offset") if k in q}
-        _, matches, _ = store.matching(src)
-        n = min(len(matches)-q.get("offset",0), q.get("limit",cfg["max_requests_per_batch"]),
-                cfg["max_requests_per_batch"])
-        seconds = n * 60 / read_rate(cfg) + cfg["request_timeout_seconds"]
-    except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
-        return phase_end, review_end
-    verify = min(cfg["review_reserve_seconds"], max(0, review_end-phase_end)) if phase == "work" else 0
-    target = min(now + seconds, deadline-cfg["final_reserve_seconds"]-verify)
-    return max(phase_end, target), max(review_end, target + verify)
+    return fingerprint({k: v for k, v in q.items() if k not in ("resume_table", "estimate_only", "cache_only", "allow_partial")})
 
 
 def plan(q, permitted, store, cfg):
@@ -220,6 +210,8 @@ def plan(q, permitted, store, cfg):
             or not isinstance(q.get("tool"), str) or q["tool"] not in permitted
             or q["tool"] in (NAME, QUERY["name"])):
         raise QueryError("Выбери доступный инструмент MCP для чтения и проверь параметры серии.")
+    if any(type(q.get(k, False)) is not bool for k in ("estimate_only", "cache_only", "allow_partial")):
+        raise QueryError("Параметры режима серии должны быть логическими.")
     schema = permitted[q["tool"]].inputSchema
     props = schema.get("properties", {})
     bind, fixed = q.get("bind"), q.get("arguments", {})
@@ -281,7 +273,7 @@ def plan(q, permitted, store, cfg):
     return meta, len(matched), missing, rows, jobs, store.max_chars - store.chars - size
 
 
-RETRY = {"not_started", "deadline", "timeout", "transport_error", "rate_limited", "request_error"}
+RETRY = {"cache_miss", "not_started", "deadline", "timeout", "transport_error", "rate_limited", "request_error"}
 
 
 def filter_array(data, path, conditions):
@@ -349,6 +341,46 @@ def project(data, select, array_path=None, item_filters=None, stats=None):
     return ("partial" if partial else "ok"), data
 
 
+def estimate(session, jobs, store, cfg, deadline):
+    now = time.monotonic()
+    gate = session.gate if isinstance(session, LimitedSession) else None
+    start = max(now, gate.next_start, gate.resume) if gate else now
+    interval = 60 / read_rate(cfg)
+    missing = [key for key in jobs if key not in store.cache]
+    slots = max(0, math.ceil((deadline - start) / interval))
+    reachable = set(missing[:slots])
+    return dict(cached=len(jobs)-len(missing), network_reads=len(missing),
+                estimated_seconds=round(start-now + len(missing)*interval, 2) if missing else 0,
+                available_seconds=round(max(0,deadline-now), 2),
+                reachable_rows=sum(len(entries) for key, (_, entries) in jobs.items()
+                                   if key in store.cache or key in reachable),
+                fits=len(missing) <= slots)
+
+
+def preview(summary, rows, cfg, budget):
+    """Bound unsolicited rows separately from explicit local queries."""
+    header = dump(summary)
+    if len(header) > budget or not cfg["inline_chars"]:
+        return header
+    space = min(cfg["inline_chars"], budget - len(header) - 16)
+    page = []
+    for row in rows:
+        cost = len(dump(row)) + 1
+        if cost > space:
+            break
+        page.append(row)
+        space -= cost
+    if len(page) == len(rows):
+        return dump(dict(summary, rows=page))
+    if page and cfg["preview_rows"]:
+        sample = page[:cfg["preview_rows"]]
+        while sample and len(dump(sample)) > cfg["preview_chars"]:
+            sample.pop()
+        if sample:
+            return dump(dict(summary, preview=sample))
+    return header
+
+
 async def execute(session, permitted, q, store, cfg, budget, decode, deadline, log, dialog_id, phase, number):
     """No model calls here. Share one initialized MCP session, with bounded workers."""
     started = time.monotonic()
@@ -357,8 +389,18 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
     meta, matched, missing, rows, jobs, free = plan(q, permitted, store, cfg)
     name = q["tool"]
     offset = q.get("offset", 0)
-    iterator = iter(jobs.items())
-    view = fingerprint([q.get(k) for k in ("select", "array_path", "item_filters")])
+    cost = estimate(session, jobs, store, cfg, deadline)
+    log.info("Telegram batch estimate dialog=%s tool=%s plan=%s", dialog_id, name, dump(cost))
+    if q.get("estimate_only") or (not cost["fits"] and isinstance(session, LimitedSession)
+            and not q.get("allow_partial") and not q.get("cache_only")):
+        return dump(dict(estimate=cost, matched=matched, page_rows=len(rows), executed=False,
+                         hint="Use cache_only, reduce limit, or allow_partial for a bounded run."))
+    # Drain hits before admitting new responses. Otherwise a sequential scan can evict
+    # every later hit. Keep source order in rows, independent of execution order.
+    cached_keys = [key for key in jobs if key in store.cache]
+    misses = [key for key in jobs if key not in store.cache]
+    iterator = iter((key, jobs[key]) for key in cached_keys + misses)
+    evicted, skipped = store.evictions, store.cache_skips
     paths = set()
     hits = 0
     stopped = False
@@ -384,6 +426,8 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
                 else:
                     reply = await asyncio.wait_for(session.call_tool(name, arguments=args),
                                                    timeout=cfg["request_timeout_seconds"])
+            except AdmissionDeadline:
+                return "deadline", None
             except Throttled:
                 return "rate_limited", None
             except (asyncio.TimeoutError, OSError) as exc:
@@ -404,6 +448,8 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
                     try:
                         data = await recover(session, name, args, permitted[name].inputSchema, cfg,
                                              cfg["request_timeout_seconds"], deadline, decode, store, log, dialog_id)
+                    except AdmissionDeadline:
+                        return "deadline", None
                     except Throttled:
                         return "rate_limited", None
                     except TimeoutError:
@@ -418,12 +464,12 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
 
     async def run_one(key, args, entries):
         nonlocal free, started_jobs, hits
-        cached = store.cache.get(key)
-        reuse = cached and cached[0] != view
+        reuse = key in store.cache
         if reuse:
             hits += 1
-            store.cache.move_to_end(key)
-            state, data = "decoded", cached[1]
+            state, data = "decoded", store.recall(key)
+        elif q.get("cache_only"):
+            state, data = "cache_miss", None
         else:
             started_jobs += 1
             for entry in entries:
@@ -439,7 +485,7 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
                 state, data = "unreadable", None
             if state in ("ok", "missing_fields", "partial") and not reuse:
                 try:
-                    store.remember(key, view, raw, cfg["cache_chars"])
+                    store.remember(key, raw, cfg)
                 except (ValueError, RecursionError, TypeError):
                     state, data = "unreadable", None
             if state == "missing_fields":
@@ -463,6 +509,7 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
 
     async def worker():
         for key, (args, entries) in iterator:
+            await asyncio.sleep(0)
             if time.monotonic() >= deadline:
                 return
             await run_one(key, args, entries)
@@ -507,6 +554,9 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
                    matched=matched, missing_filter_fields=missing, offset=offset, processed=processed, pending=unfinished, cache_hits=hits,
                    unique_requests=len(jobs), started=started_jobs, attempts=attempts, states=dict(states),
                    next_offset=next_offset, complete=complete)
+    positives = [row for row in rows if row.get("item_counts", {}).get("matched", 0) > 0]
+    if q.get("item_filters"):
+        summary.update(rows_with_matches=len(positives))
     if states["missing_fields"]:
         summary.update(available_paths=sorted(paths), preflight_stopped=stopped,
                        hint="Correct select or array_path/item_filters and retry this page without resume_table.")
@@ -514,6 +564,10 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
              "unique=%d started=%d attempts=%d states=%s complete=%s next_offset=%s duration=%.2fs pending=%d cache_hits=%d",
              dialog_id, phase, number, name, meta["table"], matched, processed, len(jobs),
              started_jobs, attempts, dump(states), complete, next_offset, time.monotonic()-started, unfinished, hits)
+    log.info("Telegram batch cache dialog=%s hits=%d evictions=%d skipped=%d chars=%d rows=%d "
+             "deadline=%d upstream_limited=%d cache_miss=%d",
+             dialog_id, hits, store.evictions-evicted, store.cache_skips-skipped, store.cache_size,
+             store.cache_rows, states["deadline"], states["rate_limited"], states["cache_miss"])
     if not rows:
         return dump(summary)
     payload = {"items": rows, "total": matched if complete is not None else None, "partial": complete is False}
@@ -521,6 +575,8 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
     if not index:
         raise QueryError("Результат не помещается в хранилище диалога. Сократи select или limit.")
     summary["table"] = index[0]["table"]
+    if states["ok"] or states["partial"]:
+        store.save_progress(summary, len(positives) if q.get("item_filters") else None)
     if unfinished and not stopped:
         summary["resume_table"] = summary["table"]
         store.batch_pages[summary["table"]] = page_id(q)
@@ -534,7 +590,12 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
         if len(dump(summary)) > budget:
             return dump({k: summary[k] for k in ("table","processed","states","complete","next_offset",
                                                  "pending","resume_table","preflight_stopped") if k in summary})
-    # Send only whole rows. Bigger results remain available through query_mcp_result.
-    if len(dump(summary)) + len(dump(rows)) + 10 <= budget:
-        summary["rows"] = rows
-    return dump(summary)
+    if len(rows) > cfg["preview_rows"] and cfg["preview_rows"] and positives:
+        # Keep small filtered findings accessible even if a later phase runs out of time.
+        sample = [{"source_ref":r["source_ref"], "source":r["source"],
+                   "state":r["state"], "matches":r["item_counts"]["matched"]}
+                  for r in positives[:cfg["preview_rows"]]]
+        if (len(dump(sample)) <= min(cfg["inline_chars"], cfg["preview_chars"])
+                and len(dump(dict(summary, match_preview=sample))) <= budget):
+            return dump(dict(summary, match_preview=sample))
+    return preview(summary, rows, cfg, budget)

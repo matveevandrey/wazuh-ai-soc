@@ -148,13 +148,76 @@ class Series(unittest.IsolatedAsyncioTestCase):
         cfg = gw["batch_settings"]({})
         self.assertEqual(batch.read_rate(cfg),90)
         self.assertEqual(batch.read_rate(dict(cfg,requests_per_minute=30)),30)
-        def ends(n):
-            return batch.extend_deadlines(json.dumps(QUERY),store(source(n)),cfg,"work",100,150,240,10)
-        self.assertEqual(ends(5),(100,150))
-        work, review = ends(172)
-        self.assertGreater(work,125)
-        self.assertGreaterEqual(review-work,20)
-        self.assertEqual(ends(300),(190,210))
+        self.assertEqual(gw["phase_deadlines"](240,cfg),(170,200))
+        self.assertEqual(gw["phase_deadlines"](240,dict(cfg,review_reserve_seconds=60)),(140,200))
+
+    async def test_large_refilter_without_network(self):
+        self.data = store(source(172))
+        async def read(name, arguments):
+            data = [{"name":"other","value":"a"*230} for _ in range(205)]
+            if int(arguments["agent_id"]) <= 7:
+                data[0]["name"] = "target"
+            return response({"data":{"affected_items":data, "total_affected_items":205}})
+        self.session.call_tool.side_effect = read
+        def query(value, **kw):
+            return dict(QUERY,select=["data.affected_items[].name"],array_path="data.affected_items",
+                        item_filters=[dict(field="name",op="eq",value=value)], **kw)
+        first = json.loads(await self.execute(query("none"), seconds=35))
+        self.assertEqual(first["rows_with_matches"],0)
+        self.assertGreater(self.data.cache_size,8000000)
+        self.assertGreater(self.data.cache_rows,25000)
+        self.assertEqual(self.data.evictions,0)
+        self.assertNotIn("rows", first)
+        result = await self.execute(query("target",cache_only=True), seconds=35)
+        self.assertLess(len(result),4096)
+        second = json.loads(result)
+        self.assertEqual((second["cache_hits"],second["attempts"],second["rows_with_matches"]),(172,0,7))
+        self.assertEqual(len(second["match_preview"]),3)
+        self.assertEqual(self.data.checkpoint["positive"],7)
+        self.assertIn("не завершена",self.data.fallback())
+        self.assertEqual(self.session.call_tool.await_count,172)
+        self.assertNotIn("target", self.data.fallback())
+
+    async def test_installer_smoke_uses_three_reads(self):
+        check = runpy.run_path(str(TOOLS/"check-telegram-dialog.py"))["check_batch"]
+        async def handler(name, arguments):
+            return response({"data":{"affected_items":[{"id":arguments["agent_id"]}],
+                                      "total_affected_items":1}})
+        self.session.call_tool.side_effect = handler
+        name = "get_wazuh_agents"
+        entry = NS(name=name,inputSchema={"properties":{"agent_id":{"type":"string"}}})
+        with patch.dict(sys.modules, telegram_batch=batch, telegram_local=local):
+            await check(NS(dialog_tool=gw["dialog_tool"]),self.session,{name:entry},self.data,
+                        "t1",gw["DEFAULT_BATCH"],gw["DEFAULT_LIMITS"])
+        self.assertEqual(self.session.call_tool.await_count,3)
+
+    async def test_over_budget_requires_partial_opt_in(self):
+        from telegram_transport import Gate, LimitedSession
+        gate = Gate()
+        gate.next_start = time.monotonic()+30
+        self.session = LimitedSession(self.session,gw["DEFAULT_BATCH"],"test",gate)
+        plan = json.loads(await self.execute())
+        self.assertFalse(plan["executed"])
+        self.assertEqual(plan["estimate"]["reachable_rows"],0)
+        data = json.loads(await self.execute(dict(QUERY,allow_partial=True)))
+        self.assertEqual(data["states"],{"deadline":54})
+        self.assertEqual(data["attempts"],0)
+
+    async def test_plan_and_cache_only_miss(self):
+        self.data = store(source(4))
+        plan = json.loads(await self.execute(dict(QUERY,estimate_only=True),seconds=1))
+        self.assertFalse(plan["executed"])
+        self.assertEqual(plan["estimate"]["network_reads"],4)
+        self.assertLess(plan["estimate"]["reachable_rows"],4)
+        miss = json.loads(await self.execute(dict(QUERY,cache_only=True)))
+        self.assertEqual(miss["states"],{"cache_miss":4})
+        self.assertEqual(miss["pending"],4)
+        self.session.call_tool.assert_not_awaited()
+        result = json.loads(await self.execute(dict(QUERY,resume_table=miss["resume_table"]),cache_rows=2))
+        self.assertEqual(result["processed"],4)
+        self.assertEqual(self.data.evictions,2)
+        result = json.loads(await self.execute(cache_rows=2))
+        self.assertEqual((result["attempts"],result["cache_hits"]),(2,2))
 
     async def test_bound_and_order_and_filter(self):
         running = peak = 0
@@ -169,7 +232,7 @@ class Series(unittest.IsolatedAsyncioTestCase):
 
         self.session.call_tool.side_effect = request
         with self.assertLogs(gw["LOG"],"INFO") as logs:
-            data = json.loads(await self.execute())
+            data = json.loads(await self.execute(inline_chars=60000))
         self.assertEqual((peak,data["matched"],data["attempts"],data["complete"]),(5,54,54,True))
         self.assertEqual(data["states"],{"ok":54})
         self.assertEqual([x["result"]["data.status"] for x in data["rows"]],
@@ -224,6 +287,7 @@ class Series(unittest.IsolatedAsyncioTestCase):
         self.session.call_tool.side_effect = [asyncio.TimeoutError(), response({"data":{"status":"ok"}})]
         data = json.loads(await self.execute(dict(QUERY,limit=1)))
         self.assertEqual((data["attempts"],data["states"]),(2,{"ok":1}))
+        self.data = store(source())  # Test the transport in a fresh question without a cached success.
         self.session.call_tool.side_effect = asyncio.TimeoutError()
         data = json.loads(await self.execute(dict(QUERY,limit=1),max_retries=0))
         self.assertEqual(data["states"],{"timeout":1})

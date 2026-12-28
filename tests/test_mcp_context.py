@@ -187,16 +187,22 @@ class Integration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name).resolve()
             (folder/"prompts").mkdir()
-            (folder/"VERSION").write_bytes(b"1.23.0-dev")
+            (folder/"VERSION").write_bytes(b"1.24.1-dev")
             prompt = folder/"prompts/telegram-dialog.txt"
             prompt.write_bytes(b"custom\\n")
-            original = {**CFG,"batch_mcp":{"requests_per_minute":225}}
+            original = {**CFG,"batch_mcp":{"requests_per_minute":225, "cache_chars":4000000,
+                                          "review_reserve_seconds":20, "final_reserve_seconds":55}}
             (folder/"config.json").write_text(json.dumps(original))
             files = update["batch_payload"](folder, folder, original)
             new = json.loads(files[folder/"config.json"])
             self.assertEqual(new["telegram_dialog"],CFG["telegram_dialog"])
             self.assertEqual(new["batch_mcp"]["requests_per_minute"],225)
             self.assertEqual(new["batch_mcp"]["upstream_requests_per_minute"],90)
+            self.assertEqual(new["batch_mcp"]["cache_chars"],32000000)
+            self.assertEqual(new["batch_mcp"]["review_reserve_seconds"],30)
+            self.assertEqual(new["batch_mcp"]["final_reserve_seconds"],55)
+            self.assertEqual(new["model"],original["model"])
+            self.assertEqual(new["preparation_model"],original["preparation_model"])
             self.assertTrue(files[prompt].startswith(b"custom"))
             self.assertIn(b"resume_table",files[prompt])
             prompt.write_bytes(files[prompt])

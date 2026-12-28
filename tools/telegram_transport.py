@@ -95,7 +95,9 @@ class LimitedSession:
     async def request(self, operation, timeout, deadline):
         for attempt in range(self.cfg["max_retries"] + 1):
             if not await self.gate.acquire(read_rate(self.cfg), deadline):
-                raise Throttled()
+                if self.gate.resume >= deadline:
+                    raise Throttled()
+                raise AdmissionDeadline()
             try:
                 self.attempts += 1
                 return await asyncio.wait_for(operation(), min(timeout, deadline - time.monotonic()))
@@ -113,6 +115,10 @@ class LimitedSession:
 
     async def read(self, name, args, timeout, deadline):
         return await self.request(lambda: self.session.call_tool(name, arguments=args), timeout, deadline)
+
+
+class AdmissionDeadline(Exception):
+    """No slot before the local phase deadline, independent of upstream HTTP status."""
 
 
 class Throttled(Exception):

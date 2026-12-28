@@ -27,6 +27,17 @@ def page(rows, total):
 
 
 class Recovery(unittest.IsolatedAsyncioTestCase):
+    async def test_local_admission_deadline_is_not_a_429(self):
+        gate = tr.Gate()
+        session = tr.LimitedSession(AsyncMock(),CFG,"test",gate)
+        gate.next_start = time.monotonic()+10
+        with self.assertRaises(tr.AdmissionDeadline):
+            await session.read(NAME,{},5,time.monotonic()+1)
+        gate.pause(20)
+        with self.assertRaises(tr.Throttled):
+            await session.read(NAME,{},5,time.monotonic()+1)
+        self.assertEqual(session.attempts,0)
+
     async def fetch(self, props, replies, **params):
         self.store = local.LocalResults()
         self.client = AsyncMock()

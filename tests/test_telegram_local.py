@@ -276,6 +276,38 @@ class Rounds(unittest.TestCase):
         return NS(status="completed", output=[NS(type="function_call", name="get_wazuh_alerts",
                                                 arguments="{}", call_id="abc")])
 
+    def test_review_timeout_uses_evidence_without_draft(self):
+        result = self.run_dialog("q",[self.tool(),self.text("private-draft"),asyncio.TimeoutError(),
+                                      self.text("Предварительные данные")],evidence={"items":[{"id":"abc"}],"total":1})
+        self.assertIn("Самопроверка не завершена",result)
+        self.assertNotIn("private-draft",str(self.calls[-1]["input"]))
+        self.assertTrue(self.states[-1]["review_incomplete"])
+        self.assertEqual(self.calls[-1]["tools"],[])
+        self.assertTrue(all(x["request_timeout_seconds"]>=10 for x in self.states))
+
+    def test_final_timeout_uses_validated_review(self):
+        result = self.run_dialog("q",[self.text("private-draft"),review(coverage="partial",summary="Есть данные"),
+                                       asyncio.TimeoutError()])
+        self.assertIn("Есть данные",result)
+        self.assertIn("частично",result)
+        self.assertNotIn("private-draft",result)
+
+    def test_phase_deadlines_skip_short_requests(self):
+        now = [0.0]
+        scope = gateway["answer_dialog"].__globals__
+        real_tool = scope["dialog_tool"]
+        async def slow_tool(*args, **kwargs):
+            result = await real_tool(*args, **kwargs)
+            now[0] = 168.2 if args[8]=="work" else 198.4
+            return result
+        with patch.dict(scope, time=NS(monotonic=lambda:now[0]),dialog_tool=slow_tool):
+            result = self.run_dialog("q",[self.tool(),self.tool(),self.text("Неполный ответ")],
+                                     evidence={"items":[{"id":"abc"}],"total":1})
+        self.assertIn("Неполный ответ",result)
+        self.assertEqual([x["phase"] for x in self.states],["work","verify","final"])
+        self.assertTrue(all(x["request_timeout_seconds"]>=10 for x in self.states))
+        self.assertIn("time_reserved",self.logs)
+
     def test_explanation_and_usage(self):
         q = "Чем отличается событие от инцидента?"
         result = self.run_dialog(q, [self.text("Тезис"), review(), self.text("Пояснение")])

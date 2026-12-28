@@ -21,6 +21,13 @@ async def check_batch(gateway, session, permitted, store, table, settings, limit
             "bind": {"agent_id": "id"}, "keep": ["id"], "limit": n}
     item = SimpleNamespace(name=telegram_batch.NAME, arguments=json.dumps(args))
     budget = min(limits["max_total_tool_chars"], limits["max_tool_result_chars"])
+    plan_item = SimpleNamespace(name=item.name, arguments=json.dumps(dict(args, estimate_only=True)))
+    plan = json.loads(await gateway.dialog_tool(
+        session, permitted, plan_item, budget, store, telegram_local, limits, "selftest", "work", 1,
+        batch=settings, deadline=time.monotonic() + min(60, limits["timeout_seconds"])))
+    if plan.get("executed") is not False or not plan["estimate"]["network_reads"]:
+        raise RuntimeError("Unexpected batch estimate")
+    print("Оценка серии без чтения MCP", plan["estimate"])
     result = await gateway.dialog_tool(session, permitted, item, budget, store, telegram_local, limits,
                                        "selftest", "work", 1, batch=settings,
                                        deadline=time.monotonic() + min(60, limits["timeout_seconds"]))
@@ -38,12 +45,15 @@ async def check_batch(gateway, session, permitted, store, table, settings, limit
         if len(actual) != 1 or actual[0]["id"] != row["source"]["id"]:
             raise RuntimeError("Unexpected agent ID")
     # Re-project the same sanitized inputs. A small or disabled cache may cause fresh reads.
-    args.update(select=["data.affected_items[].id"], array_path="data.affected_items",
+    cached = len(store.cache) == len(rows)
+    args.update(cache_only=cached, select=["data.affected_items[].id"], array_path="data.affected_items",
                 item_filters=[dict(field="id", op="exists", value=True)])
     item.arguments = json.dumps(args)
     check = json.loads(await gateway.dialog_tool(
         session, permitted, item, budget, store, telegram_local, limits, "selftest", "work", 2,
         batch=settings, deadline=time.monotonic() + min(60, limits["timeout_seconds"])))
+    if cached and (check["cache_hits"] != len(rows) or check["attempts"]):
+        raise RuntimeError("Cache-only pass repeated network reads")
     projected = store.saved[check["table"]][1]
     if (len(projected) != len(rows) or not all(
             row["state"] == "ok" and row["result"]["data.affected_items[].id"] == [row["source"]["id"]]
@@ -73,6 +83,9 @@ async def check():
         raise SystemExit("Версия декодера MCP отличается")
     limits = gateway.dialog_limits(CFG["telegram_dialog"])
     deployed = json.loads(gateway.SECRET.read_bytes())["dialog"]
+    if deployed["model"] != CFG["model"]:
+        raise SystemExit("Модель шлюза отличается от модели SOC")
+    print("Модель Telegram", deployed["model"])
     if deployed["limits"] != limits:
         raise SystemExit("Лимиты шлюза отличаются от telegram_dialog")
     batch = gateway.batch_settings(CFG["batch_mcp"])

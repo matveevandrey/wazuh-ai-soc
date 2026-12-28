@@ -2,6 +2,7 @@
 import json
 from collections import OrderedDict
 import math
+import zlib
 import re
 
 NAME = "query_mcp_result"
@@ -197,29 +198,63 @@ class LocalResults:
         self.batch_pages = {}
         self.cache = OrderedDict()
         self.cache_size = self.cache_rows = 0
+        self.evictions = self.cache_skips = 0
+        self.checkpoint = None
+        self.table_progress = None
         self.chars = self.rows = 0
 
-    def trim_cache(self, chars, rows):
-        while self.cache and (self.cache_size > chars or self.cache_rows > rows):
-            _, (_, _, n, count) = self.cache.popitem(last=False)
-            self.cache_size -= n
-            self.cache_rows -= count
-
-    def remember(self, key, view, data, cap):
-        if not cap:
+    def remember(self, key, data, cfg):
+        # Independent of the tables visible to the model. Compress only sanitized JSON.
+        cap, rows = cfg["cache_chars"], cfg["cache_rows"]
+        if not cap or not rows:
             return
-        size = len(dump(data))
+        text = dump(data)
+        size = len(text)
         count = max(1, sum(len(records) for _, records, _, _ in tables(data)))
-        room = min(cap, self.max_chars - self.chars)
+        if size > cap or count > rows:
+            self.cache_skips += 1
+            return
         if key in self.cache:
-            _, _, old, n = self.cache.pop(key)
+            _, old, n = self.cache.pop(key)
             self.cache_size -= old
             self.cache_rows -= n
-        if size <= room and count <= self.max_rows - self.rows:
-            self.trim_cache(room - size, self.max_rows - self.rows - count)
-            self.cache[key] = (view, data, size, count)
-            self.cache_size += size
-            self.cache_rows += count
+        while self.cache and (self.cache_size + size > cap or self.cache_rows + count > rows):
+            _, (_, old, n) = self.cache.popitem(last=False)
+            self.cache_size -= old
+            self.cache_rows -= n
+            self.evictions += 1
+        self.cache[key] = (zlib.compress(text.encode(), 1), size, count)
+        self.cache_size += size
+        self.cache_rows += count
+
+    def recall(self, key):
+        self.cache.move_to_end(key)
+        return json.loads(zlib.decompress(self.cache[key][0]))
+
+    def save_progress(self, summary, matches):
+        # Store only gateway-derived counters for emergency output, never a draft or raw rows.
+        info = dict(table=summary["table"], selected=summary["matched"],
+                    readable=sum(summary["states"].get(k, 0) for k in ("ok", "partial")),
+                    partial=summary["states"].get("partial", 0), positive=matches)
+        if self.checkpoint is None or matches or not self.checkpoint["positive"]:
+            self.checkpoint = info
+
+    def fallback(self, checked=False):
+        check = "Самопроверка завершена." if checked else "Самопроверка не завершена."
+        if not self.checkpoint:
+            if not self.table_progress:
+                return None
+            return (f"**Предварительные данные.** {check}\n"
+                    f"В одной из таблиц MCP получено строк — {self.table_progress}. "
+                    "Отбор по исходному вопросу не подтверждён.")
+        info = self.checkpoint
+        matches = (f"Строк с совпадениями по фильтру элементов — {info['positive']}. "
+                   if info['positive'] is not None else "")
+        return (f"**Предварительные данные.** {check}\n"
+                f"В одной из проверок получены данные по {info['readable']} из {info['selected']} "
+                f"строк, из них частично по {info['partial']}. "
+                f"{matches}"
+                "Итог по исходному вопросу сформировать не удалось.")
 
     def summary(self):
         # Only gateway-generated handles, allowed tool names and counters in instructions.
@@ -247,10 +282,11 @@ class LocalResults:
         if pending:
             self.chars += size
             self.rows = count
-            self.trim_cache(self.max_chars - self.chars, self.max_rows - self.rows)
         index = []
         for meta, rows, names in pending:
             self.saved[meta["table"]] = (meta, rows, names)
+            if tool != "batch_mcp_call" and rows:
+                self.table_progress = len(rows)
             index.append(dict(meta, fields=sorted(names)[:100], field_count=len(names)))
         return index
 
