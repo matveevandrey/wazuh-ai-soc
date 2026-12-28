@@ -6,7 +6,8 @@ import zlib
 import re
 
 NAME = "query_mcp_result"
-MAX_CHARS = 8_000_000
+MB = 1024 * 1024
+MAX_BYTES = 8 * MB
 MAX_ROWS = 25_000
 MAX_TABLES = 32
 
@@ -46,6 +47,11 @@ TOOL = {
 
 def dump(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def json_size(obj):
+    """Count compact UTF-8 bytes before compression, independently of LLM character limits."""
+    return len(dump(obj).encode("utf-8"))
 
 
 def tables(obj, path="$", depth=0, incomplete=False):
@@ -192,40 +198,53 @@ def validate(q, available, max_rows=MAX_ROWS):
 
 
 class LocalResults:
-    def __init__(self, *, max_chars=MAX_CHARS, max_rows=MAX_ROWS, max_tables=MAX_TABLES):
-        self.max_chars, self.max_rows, self.max_tables = max_chars, max_rows, max_tables
+    def __init__(self, *, max_bytes=MAX_BYTES, max_rows=MAX_ROWS, max_tables=MAX_TABLES):
+        self.max_bytes, self.max_rows, self.max_tables = max_bytes, max_rows, max_tables
         self.saved = {}
         self.batch_pages = {}
         self.cache = OrderedDict()
-        self.cache_size = self.cache_rows = 0
+        self.cache_bytes = self.compressed_bytes = self.cache_rows = 0
         self.evictions = self.cache_skips = 0
         self.checkpoint = None
         self.table_progress = None
-        self.chars = self.rows = 0
+        self.used_bytes = self.rows = 0
+
+    def _remove_cached(self, key):
+        blob, size, count = self.cache.pop(key)
+        self.compressed_bytes -= len(blob)
+        self.cache_bytes -= size
+        self.cache_rows -= count
 
     def remember(self, key, data, cfg):
         # Independent of the tables visible to the model. Compress only sanitized JSON.
-        cap, rows = cfg["cache_chars"], cfg["cache_rows"]
+        cap, rows = cfg["cache_size_mb"] * MB, cfg["cache_rows"]
         if not cap or not rows:
             return
-        text = dump(data)
-        size = len(text)
+        raw = dump(data).encode("utf-8")
+        size = len(raw)
         count = max(1, sum(len(records) for _, records, _, _ in tables(data)))
         if size > cap or count > rows:
             self.cache_skips += 1
             return
         if key in self.cache:
-            _, old, n = self.cache.pop(key)
-            self.cache_size -= old
-            self.cache_rows -= n
-        while self.cache and (self.cache_size + size > cap or self.cache_rows + count > rows):
-            _, (_, old, n) = self.cache.popitem(last=False)
-            self.cache_size -= old
-            self.cache_rows -= n
+            self._remove_cached(key)
+        while self.cache and (self.cache_bytes + size > cap or self.cache_rows + count > rows):
+            self._remove_cached(next(iter(self.cache)))
             self.evictions += 1
-        self.cache[key] = (zlib.compress(text.encode(), 1), size, count)
-        self.cache_size += size
+        blob = zlib.compress(raw, 1)
+        self.cache[key] = (blob, size, count)
+        self.compressed_bytes += len(blob)
+        self.cache_bytes += size
         self.cache_rows += count
+
+    def log_storage(self, log, dialog_id, cfg):
+        cap = cfg["cache_size_mb"]
+        log.info("Telegram storage dialog=%s cache_size_mb=%.4f cache_limit_mb=%d cache_usage_pct=%.2f "
+                 "compressed_mb=%.4f cache_rows=%d tables_size_mb=%.4f tables_limit_mb=%.2f "
+                 "tables_usage_pct=%.2f table_rows=%d",
+                 dialog_id, self.cache_bytes / MB, cap, 100 * self.cache_bytes / (cap * MB) if cap else 0,
+                 self.compressed_bytes / MB, self.cache_rows, self.used_bytes / MB, self.max_bytes / MB,
+                 100 * self.used_bytes / self.max_bytes if self.max_bytes else 0, self.rows)
 
     def recall(self, key):
         self.cache.move_to_end(key)
@@ -261,8 +280,9 @@ class LocalResults:
         return [{k: meta[k] for k in ("table", "tool", "received", "total", "complete")}
                 for meta, _, _ in self.saved.values()]
 
-    def add(self, tool, cleaned, size):
-        if size + self.chars > self.max_chars:
+    def add(self, tool, cleaned):
+        size = json_size(cleaned)
+        if size + self.used_bytes > self.max_bytes:
             return []
         pending = []
         count = self.rows
@@ -280,7 +300,7 @@ class LocalResults:
                         total=total, complete=complete)
             pending.append((meta, rows, names))
         if pending:
-            self.chars += size
+            self.used_bytes += size
             self.rows = count
         index = []
         for meta, rows, names in pending:

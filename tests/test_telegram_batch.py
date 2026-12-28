@@ -40,7 +40,7 @@ def source(count=54):
 def store(rows, total=None, **kw):
     obj = {"items":rows, "total":total if total is not None else len(rows)}
     s = local.LocalResults(**kw)
-    s.add("get_wazuh_agents",obj,len(local.dump(obj)))
+    s.add("get_wazuh_agents",obj)
     return s
 
 
@@ -100,15 +100,16 @@ class Series(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.call_tool.await_args.kwargs["arguments"]["agent_id"],"002")
 
     async def test_cache_scope_eviction_and_disabled(self):
-        await self.execute(cache_chars=100)
-        self.assertLessEqual(self.data.cache_size,100)
-        self.assertLessEqual(self.data.cache_size+self.data.chars,self.data.max_chars)
+        await self.execute(cache_size_mb=1,cache_rows=2)
+        self.assertLessEqual(self.data.cache_bytes,local.MB)
+        self.assertEqual(self.data.evictions,52)
+        self.assertLessEqual(self.data.cache_bytes+self.data.used_bytes,self.data.max_bytes)
         self.assertLessEqual(self.data.cache_rows+self.data.rows,self.data.max_rows)
         self.assertFalse(store(source()).cache)
         other = dict(QUERY,select=[],arguments={"package_name":"different"})
         self.assertEqual(json.loads(await self.execute(other))["cache_hits"],0)
         self.data = store(source(2))
-        await self.execute(cache_chars=0)
+        await self.execute(cache_size_mb=0)
         self.assertFalse(self.data.cache)
 
     async def test_invalid_filter_and_unknown(self):
@@ -164,7 +165,7 @@ class Series(unittest.IsolatedAsyncioTestCase):
                         item_filters=[dict(field="name",op="eq",value=value)], **kw)
         first = json.loads(await self.execute(query("none"), seconds=35))
         self.assertEqual(first["rows_with_matches"],0)
-        self.assertGreater(self.data.cache_size,8000000)
+        self.assertGreater(self.data.cache_bytes,8000000)
         self.assertGreater(self.data.cache_rows,25000)
         self.assertEqual(self.data.evictions,0)
         self.assertNotIn("rows", first)
@@ -316,12 +317,12 @@ class Series(unittest.IsolatedAsyncioTestCase):
         self.data = store(source(1),max_tables=1)
         await self.execute()
         self.session.call_tool.assert_not_awaited()
-        self.data = store(source(1),max_chars=2000)
-        self.session.call_tool.return_value = response({"data":{"status":"x"*3000}})
+        self.data = store(source(1),max_bytes=2000)
+        self.session.call_tool.return_value = response({"data":{"status":"Я"*1500}})
         info = json.loads(await self.execute())
         self.assertEqual(info["states"],{"storage_limit":1})
         self.assertFalse(info["complete"])
-        self.assertLess(self.data.chars,2000)
+        self.assertLess(self.data.used_bytes,2000)
 
     async def test_schema_and_readonly(self):
         self.data = store([dict(zone="x",id=11),dict(zone="x",id="011")])

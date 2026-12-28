@@ -79,10 +79,20 @@ def apply(values, *, check_context=False, staged=None):
     if version not in ("5.2.0","5.2.2","5.3.0"):
         raise RuntimeError("Check MCP server version before changing its settings")
     config = json.loads(CONFIG.read_bytes())
-    llm = config["telegram_dialog"]
+    target = json.loads(staged[CONFIG]) if CONFIG in staged else config
+
+    def protected(settings):
+        dialog = {key: value for key, value in settings["telegram_dialog"].items()
+                  if key not in {"max_local_chars", "max_local_mb"}}
+        batch = {key: value for key, value in settings.get("batch_mcp", {}).items()
+                 if key not in {"cache_chars", "cache_size_mb"}}
+        return {**settings, "telegram_dialog": dialog, "batch_mcp": gw["batch_settings"](batch)}
+
+    if protected(target) != protected(config):
+        raise RuntimeError("Unexpected change outside local storage sizes")
     if check_context and version != "5.3.0":
         raise RuntimeError("MCP context deployment requires 5.3.0")
-    batch = gw["batch_settings"](config.get("batch_mcp", {}))
+    batch = gw["batch_settings"](target.get("batch_mcp", {}))
     if "RATE_LIMIT_WINDOW" in values and batch["requests_per_minute"] * values["RATE_LIMIT_WINDOW"] >= values["RATE_LIMIT_REQUESTS"] * 60:
         raise ValueError("Leave headroom for other clients when setting requests_per_minute")
     backups = Path(tempfile.mkdtemp(prefix="soc-telegram-mcp-",dir="/root"))
@@ -132,8 +142,8 @@ def apply(values, *, check_context=False, staged=None):
         if any(path.read_bytes() != content for path, content in staged.items()):
             raise RuntimeError("Deployment file verification failed")
         applied = json.loads(CONFIG.read_bytes())
-        if applied["telegram_dialog"] != llm or (check_context and applied != config):
-            raise RuntimeError("LLM settings changed")
+        if applied != target:
+            raise RuntimeError("Deployed configuration differs from the verified settings")
         run(PY, "-B", str(TOOLS/"check-telegram-dialog.py"), "--batch-only",
             *(["--context"] if check_context else []))
         check_services()

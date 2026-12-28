@@ -81,7 +81,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
     async def test_partial_batch_keeps_successes(self):
         gate, sdk = tr.Gate(), AsyncMock()
         src = local.LocalResults()
-        src.add(NAME, {"items":[{"id":"01"},{"id":"02"},{"id":"03"}],"total":3},100)
+        src.add(NAME, {"items":[{"id":"01"},{"id":"02"},{"id":"03"}],"total":3})
         class Failure(Exception):
             error = NS(code=tr.THROTTLED)
         async def answer(name,arguments):
@@ -116,7 +116,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         session = AsyncMock()
         gate = tr.Gate()
         src = local.LocalResults()
-        src.add(NAME, {"items":[{"id":str(i)} for i in range(172)],"total":172},4000)
+        src.add(NAME, {"items":[{"id":str(i)} for i in range(172)],"total":172})
         class Failure(Exception):
             error = NS(code=tr.THROTTLED)
         jobs = []
@@ -204,6 +204,21 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
 
     def test_gateway_stopped_during_mcp_restart(self):
         self.simulate_update("success")
+
+    def test_storage_update_rejects_changed_model_limits_before_deploy(self):
+        update = runpy.run_path(str(TOOLS / "update-telegram-mcp.py"))
+        apply = update["apply"]
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp)/"config.json"
+            original = {"telegram_dialog":{"max_tool_calls":12,"max_local_chars":8000000},
+                        "batch_mcp":{"cache_chars":32000000}}
+            config.write_text(json.dumps(original))
+            unsafe = {"telegram_dialog":{"max_tool_calls":13,"max_local_mb":8},
+                      "batch_mcp":{"cache_size_mb":64}}
+            with patch.dict(apply.__globals__,CONFIG=config,ready=lambda:"5.3.0",run=lambda *args:None):
+                with self.assertRaisesRegex(RuntimeError,"outside local storage"):
+                    apply({},staged={config:json.dumps(unsafe).encode()})
+            self.assertEqual(json.loads(config.read_bytes()),original)
 
     def test_repeat_without_mcp_restart(self):
         self.simulate_update("repeat")

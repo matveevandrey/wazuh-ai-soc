@@ -62,24 +62,27 @@ def batch_payload(app, conf, config):
     for path in (prompt, version, conf / "config.json"):
         if not path.is_file() or path.resolve() != path:
             raise ValueError(f"Unexpected installation path: {path}")
-    if version.read_text().strip() not in ("1.24.1-dev", (ROOT / "VERSION").read_text().strip()):
+    if version.read_text().strip() not in ("1.25.0-dev", (ROOT / "VERSION").read_text().strip()):
         raise RuntimeError("Verify the installed SOC release before updating only the gateway")
-    original = prompt.read_bytes()
-    marker = "\n\nБюджет проверки и предварительный ответ\n"
-    guidance = (TEMPLATES / "prompts/telegram-dialog.txt").read_text(encoding="utf-8").split(marker)[1]
-    text = original.decode().replace("\r\n", "\n")
-    if not text.strip() or not guidance.strip():
-        raise ValueError("Missing dialog instructions")
-    merged = original if marker in text else original.rstrip() + (marker + guidance).encode()
-    overrides = dict(config["batch_mcp"])
-    # Raise only the old stock values. Preserve operator-specific overrides and disabled caches.
-    for key, old in {"cache_chars":4000000, "review_reserve_seconds":20, "final_reserve_seconds":30}.items():
-        if overrides.get(key) == old and type(overrides[key]) is int:
-            del overrides[key]
-    options = gateway["gw"]["batch_settings"](overrides)
-    if gateway["gw"]["dialog_limits"](config["telegram_dialog"]) != config["telegram_dialog"]:
+    merged = prompt.read_bytes()
+    options = dict(config["batch_mcp"])
+    limits = dict(config["telegram_dialog"])
+    # Convert only the two local storage budgets. Keep all model limits verbatim.
+    for section, old, new in ((options, "cache_chars", "cache_size_mb"),
+                              (limits, "max_local_chars", "max_local_mb")):
+        if old not in section:
+            continue
+        count = section.pop(old)
+        if new in section or type(count) is not int or count < 0:
+            raise ValueError(f"Invalid or ambiguous storage setting: {old}")
+        if old == "cache_chars" and count == 32000000:
+            section[new] = 64
+        else:
+            section[new] = (count + 1048575) // 1048576
+    options = gateway["gw"]["batch_settings"](options)
+    if gateway["gw"]["dialog_limits"](limits) != limits:
         raise ValueError("Incomplete dialog limits")
-    updated = {**config, "batch_mcp": options}
+    updated = {**config, "batch_mcp": options, "telegram_dialog": limits}
     return {prompt:merged, version:(ROOT / "VERSION").read_bytes(),
             conf / "config.json":(json.dumps(updated, ensure_ascii=False, indent=2)+"\n").encode()}
 

@@ -66,7 +66,7 @@ class Tests(unittest.TestCase):
     def test_groups_distinct_and_sort(self):
         self.store.add("alerts", {"data": {"affected_items": [
             {"rule": {"id": "10", "groups": ["a", "web"]}},
-            {"rule": {"id": "2"}}, {"rule": {"id": "2"}}], "total_affected_items": 88}}, 200)
+            {"rule": {"id": "2"}}, {"rule": {"id": "2"}}], "total_affected_items": 88}})
         result = self.query(group_by=["rule.id"], sort="count", descending=True)
         self.assertEqual(result["rows"], [{"rule.id": "2", "count": 2}, {"rule.id": "10", "count": 1}])
         self.assertFalse(result["complete"])
@@ -84,7 +84,7 @@ class Tests(unittest.TestCase):
                 store = local.LocalResults()
                 data = {"groups": [{"agent": str(i)} for i in range(n)], "total_groups": total,
                         "total_findings": 900, **extra}
-                store.add("example", {"data": data}, 5000)
+                store.add("example", {"data": data})
                 page = json.loads(store.query({"table": "t1", "count_only": True}, 1000))
                 self.assertIs(page["complete"], complete)
                 self.assertEqual(page["total"], total if type(total) is int else None)
@@ -100,25 +100,79 @@ class Tests(unittest.TestCase):
                     {"final_max_output_tokens": 1}, {"max_local_rows": -2}):
             with self.assertRaises(ValueError):
                 validate(bad)
-        store = local.LocalResults(max_rows=1, max_chars=90, max_tables=1)
-        self.assertFalse(store.add("t", [{"a": 1}, {"a": 2}], 20))
-        self.assertFalse(store.add("t", [{"a": 1}], 91))
-        self.assertTrue(store.add("t", [{"a": 1}], 20))
-        self.assertFalse(store.add("t", [{"a": 2}], 20))
+        store = local.LocalResults(max_rows=1, max_bytes=90, max_tables=1)
+        self.assertFalse(store.add("t", [{"a": 1}, {"a": 2}]))
+        self.assertFalse(store.add("t", [{"a": "Я"*50}]))
+        self.assertTrue(store.add("t", [{"a": 1}]))
+        self.assertFalse(store.add("t", [{"a": 2}]))
+
+    def test_utf8_storage_boundaries(self):
+        rows = [{"value":"А😀"}]
+        size = len('[{"value":"А😀"}]'.encode("utf-8"))
+        self.assertEqual(local.json_size(rows),size)
+        self.assertGreater(size,len(local.dump(rows)))
+        store = local.LocalResults(max_bytes=2*size)
+        for _ in range(2):
+            self.assertTrue(store.add("t",rows))
+        self.assertFalse(store.add("t",rows))
+        self.assertEqual(store.used_bytes,2*size)
+        self.assertEqual(store.rows,2)
+        self.assertFalse(local.LocalResults(max_bytes=size-1).add("t",rows))
+        self.assertEqual(local.LocalResults().max_bytes,8*1048576)
+
+    def test_cache_counts_before_compression_and_lru(self):
+        cfg = gateway["batch_settings"]({"cache_size_mb":1})
+        store = local.LocalResults()
+        # Two quote bytes + 524287 two-byte Cyrillic characters = 1 MiB.
+        text = "Я"*524287
+        store.remember("full",text,cfg)
+        self.assertEqual(store.cache_bytes,1048576)
+        self.assertGreater(store.compressed_bytes,0)
+        self.assertLess(store.compressed_bytes,1048576)
+        self.assertEqual(store.recall("full"),text)
+        store.remember("too-large",text+"a",cfg)
+        self.assertEqual(store.cache_skips,1)
+        self.assertEqual(store.cache_bytes,1048576)
+        store.remember("one",{"k":"д"},cfg)
+        self.assertEqual(store.evictions,1)
+        store.remember("one",{"k":"😀"},cfg)
+        self.assertEqual(store.compressed_bytes,len(store.cache["one"][0]))
+        self.assertEqual(store.cache_bytes,len('{"k":"😀"}'.encode()))
+        self.assertEqual(store.cache_rows,1)
+        self.assertEqual(store.used_bytes,0)
+
+    def test_mb_config_and_storage_log(self):
+        self.assertEqual(gateway["DEFAULT_BATCH"]["cache_size_mb"],64)
+        self.assertEqual(gateway["DEFAULT_LIMITS"]["max_local_mb"],8)
+        for key, validate, bad in [
+                ("cache_size_mb",gateway["batch_settings"],[-1,False,0.5,"64",1025]),
+                ("max_local_mb",gateway["dialog_limits"],[0,-1,True,0.5,"8",1025])]:
+            for n in bad:
+                with self.assertRaises(ValueError):
+                    validate({key:n})
+        cfg = gateway["batch_settings"]({"cache_size_mb":0})
+        self.store.remember("a",{"id":"private-value"},cfg)
+        self.assertEqual(self.store.cache_bytes,0)
+        with self.assertLogs(gateway["LOG"],"INFO") as logs:
+            self.store.log_storage(gateway["LOG"],"test",cfg)
+        line = logs.output[0]
+        for marker in ("cache_limit_mb=0","cache_usage_pct=0.00","tables_limit_mb=8.00","compressed_mb="):
+            self.assertIn(marker,line)
+        self.assertNotIn("private-value",line)
 
     def test_pagination_and_limits(self):
-        self.store.add("agents", inventory(), 250000)
+        self.store.add("agents", inventory())
         page = json.loads(self.store.query({"table": "t1"}, 4000))
         self.assertGreater(page["returned"], 0)
         self.assertEqual(page["next_offset"], page["returned"])
         self.assertEqual(self.query(offset=page["next_offset"])["rows"][0]["ref"], f"t1:{page['returned']}")
         with self.assertRaises(ValueError):
             self.store.query({"table": "t1"}, 400)
-        self.assertEqual(self.store.add("large", inventory(), local.MAX_CHARS), [])
+        self.assertEqual(self.store.add("large", [{"a": "A"*local.MAX_BYTES}]), [])
         self.assertEqual(self.query(**DEBIAN)["matched"], 3)
 
     def test_shape_and_validation(self):
-        index = self.store.add("summary", {"by_level": [{"level": 10}], "top_agents": [{"id": "001"}]}, 80)
+        index = self.store.add("summary", {"by_level": [{"level": 10}], "top_agents": [{"id": "001"}]})
         self.assertEqual(len(index), 2)
         self.assertIsNone(self.query()["complete"])
         self.assertEqual(self.query(table="t2")["rows"][0]["data"]["id"], "001")

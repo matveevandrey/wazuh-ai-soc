@@ -187,10 +187,13 @@ class Integration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name).resolve()
             (folder/"prompts").mkdir()
-            (folder/"VERSION").write_bytes(b"1.24.1-dev")
+            (folder/"VERSION").write_bytes(b"1.25.0-dev")
             prompt = folder/"prompts/telegram-dialog.txt"
             prompt.write_bytes(b"custom\\n")
-            original = {**CFG,"batch_mcp":{"requests_per_minute":225, "cache_chars":4000000,
+            old = dict(CFG["telegram_dialog"])
+            old.pop("max_local_mb")
+            old["max_local_chars"] = 8000000
+            original = {**CFG, "telegram_dialog":old, "batch_mcp":{"requests_per_minute":225, "cache_chars":32000000,
                                           "review_reserve_seconds":20, "final_reserve_seconds":55}}
             (folder/"config.json").write_text(json.dumps(original))
             files = update["batch_payload"](folder, folder, original)
@@ -198,13 +201,22 @@ class Integration(unittest.TestCase):
             self.assertEqual(new["telegram_dialog"],CFG["telegram_dialog"])
             self.assertEqual(new["batch_mcp"]["requests_per_minute"],225)
             self.assertEqual(new["batch_mcp"]["upstream_requests_per_minute"],90)
-            self.assertEqual(new["batch_mcp"]["cache_chars"],32000000)
-            self.assertEqual(new["batch_mcp"]["review_reserve_seconds"],30)
+            self.assertEqual(new["batch_mcp"]["cache_size_mb"],64)
+            self.assertNotIn("cache_chars",new["batch_mcp"])
+            self.assertEqual(new["batch_mcp"]["review_reserve_seconds"],20)
             self.assertEqual(new["batch_mcp"]["final_reserve_seconds"],55)
             self.assertEqual(new["model"],original["model"])
             self.assertEqual(new["preparation_model"],original["preparation_model"])
             self.assertTrue(files[prompt].startswith(b"custom"))
-            self.assertIn(b"resume_table",files[prompt])
+            self.assertEqual(files[prompt],prompt.read_bytes())
+            self.assertEqual(new["telegram_dialog"]["max_local_mb"],8)
+            old_options = original["batch_mcp"]
+            for count, expected in ((0,0),(1048577,2)):
+                variant = dict(original, batch_mcp=dict(old_options, cache_chars=count))
+                converted = update["batch_payload"](folder, folder, variant)
+                self.assertEqual(json.loads(converted[folder/"config.json"])["batch_mcp"]["cache_size_mb"],expected)
+            with self.assertRaises(ValueError):
+                update["batch_payload"](folder,folder,dict(original,batch_mcp=dict(old_options,cache_size_mb=1)))
             prompt.write_bytes(files[prompt])
             self.assertEqual(files,update["batch_payload"](folder,folder,new))
 

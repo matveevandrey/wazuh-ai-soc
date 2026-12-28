@@ -8,7 +8,7 @@ from collections import Counter
 import time
 
 from telegram_transport import AdmissionDeadline, LimitedSession, Throttled, read_rate
-from telegram_local import FIELDS, QueryError, TOOL as QUERY, compare, dump, fields, get, tables, validate
+from telegram_local import FIELDS, QueryError, TOOL as QUERY, compare, dump, fields, get, json_size, tables, validate
 
 NAME = "batch_mcp_call"
 TOOL = {
@@ -64,7 +64,7 @@ async def recover(session, name, args, schema, cfg, timeout, deadline, decode, s
     if type(start) is not int or start < 0:
         return None
     remaining = cfg["max_recovery_requests"]
-    free = store.max_chars - store.chars
+    free = store.max_bytes - store.used_bytes
     capacity = min(size, store.max_rows - store.rows)
     if not remaining or capacity < 1:
         return None
@@ -111,7 +111,7 @@ async def recover(session, name, args, schema, cfg, timeout, deadline, decode, s
     by_id = {key(r): r for r in rows}
     if rows and None not in by_id and len(by_id) != len(rows):
         valid = False
-    full_size = len(dump(rows))
+    full_size = json_size(rows)
     if (len(rows) < target and rows and None not in by_id and len(by_id) == len(rows)
             and full_size < free and "group_by" not in args):
         try:
@@ -126,7 +126,7 @@ async def recover(session, name, args, schema, cfg, timeout, deadline, decode, s
                     if not part or part[0] != path or part[2] != total or not part[1]:
                         break
                     incoming = {key(r): r for r in part[1]}
-                    full_size += len(dump(part[1]))
+                    full_size += json_size(part[1])
                     if (None in incoming or len(incoming) != len(part[1])
                             or by_id.keys() & incoming.keys() or full_size > free):
                         break
@@ -151,7 +151,7 @@ async def recover(session, name, args, schema, cfg, timeout, deadline, decode, s
                                 or not all(r.get(field) == value for r in part[1])):
                             break
                         ids = {key(r):r for r in part[1]}
-                        size_used += len(dump(part[1]))
+                        size_used += json_size(part[1])
                         if (None in ids or len(ids) != len(part[1]) or union.keys() & ids.keys()
                                 or size_used > free or len(union) + len(ids) > target):
                             break
@@ -262,15 +262,15 @@ def plan(q, permitted, store, cfg):
             entry["state"] = "missing_input"
         elif any(not compatible(args[k], props[k]) for k in bind):
             entry["state"] = "invalid_input"
-        size += len(dump(entry)) + 8
-        if store.chars + size > store.max_chars:
+        size += json_size(entry) + 8
+        if store.used_bytes + size > store.max_bytes:
             raise QueryError("Недостаточно места для серии. Уменьши limit или keep.")
         rows.append(entry)
         if entry["state"] == "not_started":
             # Never coerce identifiers. Each source row keeps its own reference even on cache hits.
             key = fingerprint([q["tool"], args])
             jobs.setdefault(key, (args, []))[1].append(entry)
-    return meta, len(matched), missing, rows, jobs, store.max_chars - store.chars - size
+    return meta, len(matched), missing, rows, jobs, store.max_bytes - store.used_bytes - size
 
 
 RETRY = {"cache_miss", "not_started", "deadline", "timeout", "transport_error", "rate_limited", "request_error"}
@@ -494,7 +494,7 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
                         break
                     paths.add(path)
         if data is not None or counts:
-            cost = (len(dump(data)) + len(dump(counts)) + 36) * len(entries)
+            cost = (json_size(data) + json_size(counts) + 36) * len(entries)
             if cost > free:
                 state, data, counts = "storage_limit", None, {}
             else:
@@ -564,14 +564,16 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
              "unique=%d started=%d attempts=%d states=%s complete=%s next_offset=%s duration=%.2fs pending=%d cache_hits=%d",
              dialog_id, phase, number, name, meta["table"], matched, processed, len(jobs),
              started_jobs, attempts, dump(states), complete, next_offset, time.monotonic()-started, unfinished, hits)
-    log.info("Telegram batch cache dialog=%s hits=%d evictions=%d skipped=%d chars=%d rows=%d "
+    log.info("Telegram batch cache dialog=%s hits=%d evictions=%d skipped=%d rows=%d "
              "deadline=%d upstream_limited=%d cache_miss=%d",
-             dialog_id, hits, store.evictions-evicted, store.cache_skips-skipped, store.cache_size,
+             dialog_id, hits, store.evictions-evicted, store.cache_skips-skipped,
              store.cache_rows, states["deadline"], states["rate_limited"], states["cache_miss"])
     if not rows:
+        store.log_storage(log, dialog_id, cfg)
         return dump(summary)
     payload = {"items": rows, "total": matched if complete is not None else None, "partial": complete is False}
-    index = store.add(NAME, payload, len(dump(payload)))
+    index = store.add(NAME, payload)
+    store.log_storage(log, dialog_id, cfg)
     if not index:
         raise QueryError("Результат не помещается в хранилище диалога. Сократи select или limit.")
     summary["table"] = index[0]["table"]
