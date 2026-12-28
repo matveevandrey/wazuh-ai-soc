@@ -54,6 +54,9 @@ async def check():
                            ("telegram_batch.py", telegram_batch), ("telegram_transport.py", telegram_transport)):
         if (tools / source).read_bytes() != Path(module.__file__).read_bytes():
             raise SystemExit(f"Установленная версия отличается от проверяемой ({source})")
+    if (tools.parent / "rootfs/opt/wazuh-ai/mcp_results.py").read_bytes() != (
+            Path(gateway.__file__).parent / "mcp_results.py").read_bytes():
+        raise SystemExit("Версия декодера MCP отличается")
     limits = gateway.dialog_limits(CFG["telegram_dialog"])
     deployed = json.loads(gateway.SECRET.read_bytes())["dialog"]
     if deployed["limits"] != limits:
@@ -68,7 +71,7 @@ async def check():
     if gateway.decode_prompt(template.read_bytes()) != gateway.decode_prompt(gateway.DIALOG_PROMPT.read_bytes()):
         print("Внимание! Сохранён локальный промпт. Сравните инструкции batch_mcp_call с шаблоном.")
     else:
-        print("Промпт и четыре модуля шлюза проверены")
+        print("Промпт и пять модулей шлюза проверены")
     token = await get_token(CREDS)
     timeout = limits["mcp_timeout_seconds"]
     fixtures = [
@@ -83,6 +86,12 @@ async def check():
     deadline = time.monotonic() + 90
     async with gateway.open_mcp(upstream[:-4], provider, timeout, batch, "selftest", deadline) as (session, _):
         permitted = gateway.dialog_tools(await gateway.catalog(session))
+        if "--context" in sys.argv:
+            missing = {"get_entity_timeline", "get_attack_chains", "check_index_schema",
+                       "check_vulnerability_pipeline", "get_vulnerability_priorities"} - permitted.keys()
+            if missing:
+                raise SystemExit("Недоступны Telegram " + ", ".join(sorted(missing)))
+            print("Telegram — доступны все пять функций MCP 5.3")
         store = telegram_local.LocalResults(max_rows=limits["max_local_rows"],
                                             max_chars=limits["max_local_chars"],
                                             max_tables=limits["max_local_tables"])

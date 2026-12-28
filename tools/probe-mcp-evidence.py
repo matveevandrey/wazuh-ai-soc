@@ -43,7 +43,10 @@ async def probe(args):
                         pass
                     try:
                         groups, meta = structured_rows(name, structured_document(payload))
-                        diagnostic.update(status="ok", received=len(groups["events"]), **meta)
+                        from mcp_results import inspect_payload
+                        issues = inspect_payload(payload)[1]
+                        diagnostic.update(status="partial_mcp" if issues else "ok", mcp_issues=issues,
+                                          received=len(groups["events"]), **meta)
                     except McpReadError as error:
                         diagnostic.update(status=error.status, **error.diagnostic)
                     except (ValueError, KeyError, TypeError, AttributeError):

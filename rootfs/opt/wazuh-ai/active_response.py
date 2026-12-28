@@ -714,6 +714,9 @@ def exposed_evidence(candidates):
 
 async def request_decisions(soc, prompt, groups, timeouts, *, blocks=None, related=None):
     candidates = response_candidates(groups, blocks, related)
+    if blocks is not None and soc.CFG.get("mcp_context"):
+        from mcp_context import enrich
+        await enrich(soc, candidates, "fast")
     proposals = []
     async for batch, decisions in response_batches(soc, prompt, candidates, timeouts):
         batch_ips = {item["ip"] for item in batch}
@@ -750,6 +753,9 @@ def validate_patrol_decision(item, fresh, timeouts, clean):
 
 async def request_patrol_decisions(soc, prompt, groups, timeouts, history, blocks, related=None):
     candidates = response_candidates(groups, blocks, related)
+    if soc.CFG.get("mcp_context"):
+        from mcp_context import enrich
+        await enrich(soc, candidates, "patrol")
     for candidate in candidates:
         ip = candidate["ip"]
         candidate["fresh_alert_count"] = len(groups[ip])

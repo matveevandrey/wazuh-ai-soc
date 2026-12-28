@@ -738,6 +738,9 @@ def save_report(mode, analysis, context, usage):
                 f" Текущие записи по уровням: Critical {context['critical_count']},"
                 f" High {context['high_count']}."
             )
+        if context.get("mcp_audit"):
+            from mcp_context import report as add_mcp_report
+            add_mcp_report(analysis, context["mcp_audit"])
         closed = context.get("scanner_closures")
         if closed is not None:
             analysis["vulnerability_coverage"] += (
@@ -1125,8 +1128,10 @@ def run_vulnerability(client, closures=None):
     new_keys = current_keys - old_keys
     windows["new_count"] = len(new_keys)
     today = stamp(utcnow())[:10]
+    from mcp_context import settings, audit
+    opts = settings(CFG)
     if (old is not None and not added and not removed and not new_keys
-            and (old.get("audit_day") == today or (not snapshot and not (closures or {}).get("findings")))):
+            and (old.get("audit_day") == today or (not opts["morning_audit"] and not snapshot and not (closures or {}).get("findings")))):
         if windows["status"] == "ok" and old_keys != current_keys and 0 < windows["checked"] == windows["inventory"]:
             save_state("vulnerabilities", {**old, "windows_msrc_keys": sorted(current_keys)})
 
@@ -1136,6 +1141,10 @@ def run_vulnerability(client, closures=None):
         )
 
         return
+
+    if opts["morning_audit"]:
+        info = asyncio.run(audit(CREDS, opts, LOG))
+        context = {"mcp_audit": info, **context}
 
     add_wazuh_status(client, windows["matches"], VULN_INDEX, composite,
                      CFG["max_vulnerability_buckets"], LOG)

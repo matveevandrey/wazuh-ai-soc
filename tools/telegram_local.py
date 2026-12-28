@@ -53,7 +53,7 @@ def tables(obj, path="$", depth=0, incomplete=False):
         return
     if not isinstance(obj, dict) or depth >= 6:
         return
-    incomplete = incomplete or any(obj.get(k) for k in ("truncated", "partial", "error", "total_failed_items", "failed_items"))
+    incomplete = incomplete or any(obj.get(k) for k in ("truncated", "partial", "cves_truncated", "error", "total_failed_items", "failed_items"))
     for key, value in obj.items():
         if (isinstance(value, list) and (value or key == "affected_items" or
                 (key == "groups" and "total_groups" in obj)) and all(isinstance(r, dict) for r in value)):
@@ -62,6 +62,12 @@ def tables(obj, path="$", depth=0, incomplete=False):
                 total = obj.get("total_affected_items")
             elif key == "groups":
                 total = obj.get("total_groups")
+            elif key in ("act", "attend") and isinstance(obj.get("priority_counts"), dict):
+                total = obj["priority_counts"].get(key)
+            elif key == "events" and "total_events" in obj:
+                total = obj["total_events"]
+            elif key == "entities" and "entities_found" in obj:
+                total = obj["entities_found"]
             elif key in ("items", "results", "events", "alerts", "agents", "vulnerabilities", "packages", "data"):
                 total = obj.get("total_matches", obj.get("total"))
             yield f"{path}.{key}", value, total, incomplete

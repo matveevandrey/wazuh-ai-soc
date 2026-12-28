@@ -185,8 +185,10 @@ async def agent_snapshot(session, usage, cfg, log):
             reply = await asyncio.wait_for(session.call_tool("get_wazuh_agents", arguments=arguments), timeout=15)
             if reply.isError:
                 raise ValueError("Agents query failed")
-            text = reply.content[0].text
-            body = json.loads(text[text.index("{"):])
+            from mcp_results import decode_reply
+            body = decode_reply(reply)
+            if body.get("partial"):
+                raise ValueError("Partial agent count")
             data = body["data"]
             count = data["total_affected_items"]
             if body.get("error") or data.get("total_failed_items") or type(count) is not int or count < 0:

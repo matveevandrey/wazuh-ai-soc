@@ -14,7 +14,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 APP = Path("/opt/wazuh-ai")
 CONF = Path("/etc/wazuh-ai")
-MODULES = ("active_response", "analyst", "daily_audit", "fast_response", "known_activity",
+MODULES = ("mcp_results", "mcp_context", "active_response", "analyst", "daily_audit", "fast_response", "known_activity",
            "patrol_notifications", "reporting", "rich_preview", "rich_reporting", "soc",
            "patrol_evidence", "respond_event", "vulnerability_events")
 
@@ -35,7 +35,7 @@ def payload(app, conf):
     for path in files:
         if path.is_symlink() or path.parent.resolve() != path.parent:
             raise ValueError(f"Unexpected link: {path}")
-        if not path.is_file() and (path.exists() or path not in (app / "daily_audit.py", app / "vulnerability_events.py", app / "VERSION")):
+        if not path.is_file() and (path.exists() or path not in (app / "mcp_context.py", app / "mcp_results.py", app / "daily_audit.py", app / "vulnerability_events.py", app / "VERSION")):
             raise ValueError(f"Unexpected installation path: {path}")
     return files
 
@@ -141,7 +141,7 @@ def main():
             raise ValueError("Configuration changed while waiting for the SOC lock")
         files = payload(APP, CONF)
         if args.vulnerability_only:
-            keep = {"soc.py", "vulnerability_events.py", "VERSION"}
+            keep = {"mcp_context.py", "mcp_results.py", "soc.py", "vulnerability_events.py", "VERSION"}
             files = {path: data for path, data in files.items() if path.name in keep}
             if set(path.name for path in files) != keep:
                 raise ValueError("Incomplete vulnerability update")

@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Apply SOC + gateway and MCP context settings together on the configured stand."""
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+
+TOOLS = Path(__file__).resolve().parent
+ROOT = TOOLS.parent
+soc = runpy.run_path(str(TOOLS / "install-patrol-daily.py"))
+gateway = runpy.run_path(str(TOOLS / "update-telegram-mcp.py"))
+APP, CONF = soc["APP"], soc["CONF"]
+CONFIG = CONF / "config.json"
+TEMPLATES = ROOT / "rootfs/etc/wazuh-ai"
+
+
+def merge(current, template):
+    text = current.decode("utf-8").replace("\r\n", "\n").rstrip()
+    base, marker, guidance = template.decode("utf-8").replace("\r\n", "\n").partition("\n\nMCP 5.3\n")
+    if not text or not marker or not guidance.strip():
+        raise ValueError("Missing instructions")
+    if marker in text:
+        return current
+    return (text + marker + guidance).encode("utf-8")
+
+
+def payload(app, conf, config):
+    paths = {}
+    for name in ("active_response", "analyst", "daily_audit", "known_activity",
+                 "mcp_context", "mcp_results", "soc"):
+        target = app / (name + ".py")
+        data = (ROOT / "rootfs/opt/wazuh-ai" / target.name).read_bytes()
+        compile(data, str(target), "exec")
+        paths[target] = data
+    paths[app / "VERSION"] = (ROOT / "VERSION").read_bytes()
+    for name in ("system", "daily", "weekly", "vulnerability", "patrol", "block-history", "telegram-dialog"):
+        target = conf / "prompts" / (name + ".txt")
+        paths[target] = merge(target.read_bytes(), (TEMPLATES / "prompts" / target.name).read_bytes())
+    target = conf / "prompts/patrol-active-response.txt"
+    paths[target] = target.read_bytes().replace("и историю публикаций данного IP.".encode(),
+                                               "и историю публикаций данного IP, включая дополнительный контекст mcp_timeline.".encode())
+    defaults = json.loads((TEMPLATES / "config.json").read_bytes())["mcp_context"]
+    new = {**config, "mcp_context": {**defaults, **config.get("mcp_context", {})}}
+    # Complete the local gateway transport settings before deploy. Never rebuild model budgets.
+    new["batch_mcp"] = gateway["gw"]["batch_settings"](config.get("batch_mcp", {}))
+    if gateway["gw"]["dialog_limits"](config["telegram_dialog"]) != config["telegram_dialog"]:
+        raise ValueError("Incomplete telegram_dialog settings. Refusing to change model limits.")
+    paths[conf / "config.json"] = (json.dumps(new, ensure_ascii=False, indent=2) + "\n").encode()
+    for path in paths:
+        if path.resolve() != path or (not path.is_file() and
+                (path.exists() or path.name not in ("mcp_results.py", "mcp_context.py"))):
+            raise ValueError(f"Unexpected installation path: {path}")
+    return paths
+
+
+def apply():
+    import fcntl
+    if os.geteuid() != 0:
+        raise SystemExit("Run in the existing administrator shell")
+    os.umask(0o077)
+    with ExitStack() as stack:
+        for filename in ("/run/wazuh-mcp-upgrade.lock", "/run/wazuh-ai-blocklist-install.lock"):
+            handle = stack.enter_context(open(filename, "a"))
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        original = json.loads(CONFIG.read_bytes())
+        lock = Path(original["data_directory"]) / "state/soc.lock"
+        handle = stack.enter_context(lock.open("rb"))
+        print("Ожидание свободного интервала SOC, до 300 секунд", flush=True)
+        subprocess.run(["flock", "-x", "-w", "300", str(handle.fileno())],
+                       pass_fds=(handle.fileno(),), check=True)
+        if json.loads(CONFIG.read_bytes()) != original:
+            raise RuntimeError("Configuration changed while waiting for lock")
+        gateway["ready"]("5.3.0")
+        gateway["check_services"]()
+        files = payload(APP, CONF, original)
+        settings = runpy.run_path(str(ROOT / "rootfs/opt/wazuh-ai/mcp_context.py"))["settings"]
+        opts = settings(json.loads(files[CONFIG]))
+        print("Параметры контекста", opts, flush=True)
+        for key in ("response_timeline", "morning_audit"):
+            if not opts[key]:
+                print("Учитывается локальное отключение", key, flush=True)
+
+        def verify(paths):
+            if any(path.read_bytes() != content for path, content in paths.items()):
+                raise RuntimeError("SOC file verification failed")
+            subprocess.run([gateway["PY"], "-B", "-c",
+                            "import soc, analyst, active_response, mcp_context, known_activity; "
+                            "print('SOC', soc.VERSION, 'профилей', len(known_activity.profiles()))"],
+                           cwd=APP, check=True)
+            gateway["apply"]({"WAZUH_VULN_INTEL": "true"}, check_context=True)
+
+        soc["apply"](files, verify)
+        print("Готово. Версия SOC", (APP / "VERSION").read_text().strip())
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT / "rootfs/opt/wazuh-ai"))
+    apply()

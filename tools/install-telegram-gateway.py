@@ -22,6 +22,8 @@ LOG = logging.getLogger("wazuh-mcp-gateway.telegram")
 BOT_ID = 9290469866
 RICH_FALLBACK_CODES = {400, 404, 405, 415, 422}
 READ_TOOLS = {
+    "get_entity_timeline", "get_attack_chains", "check_index_schema",
+    "get_vulnerability_priorities", "check_vulnerability_pipeline",
     # Events and trends
     "get_wazuh_alerts", "search_security_events", "analyze_alert_patterns",
     "get_alerts_aggregated", "get_wazuh_alert_summary", "get_wazuh_rules_summary",
@@ -280,29 +282,17 @@ def clean_evidence(value):
     return value
 
 
-class Truncated(ValueError):
-    truncated = True
-
-
-def decode_evidence(text):
-    text = text.strip().lstrip("\ufeff")
-    if re.search(r"\n\n\[Truncated: the result exceeded [0-9,]+ characters\.", text):
-        raise Truncated("MCP truncated the result")
-    if not text.startswith(("{", "[")):
-        label, newline, body = text.partition("\n")
-        if newline and label.rstrip().endswith(":"):
-            text = body.strip()
-    if text.startswith("GCF profile=generic"):
-        from gcf import decode_generic
-        return decode_generic(text)
-    return json.loads(text)
+# Installed alongside the gateway. In the source tree use the same decoder as SOC.
+if Path(__file__).name == "install-telegram-gateway.py":
+    import runpy
+    _decoder = runpy.run_path(str(Path(__file__).resolve().parents[1] / "rootfs/opt/wazuh-ai/mcp_results.py"))
+    Truncated, decode_evidence, decode_reply = (_decoder[k] for k in ("Truncated", "unpack", "decode_reply"))
+else:
+    from mcp_results import Truncated, unpack as decode_evidence, decode_reply
 
 
 def batch_evidence(reply):
-    evidence = getattr(reply, "structuredContent", None)
-    if evidence is None:
-        evidence = decode_evidence("\n".join(part.text for part in reply.content if part.type == "text"))
-    return clean_evidence(evidence)
+    return clean_evidence(decode_reply(reply))
 
 
 async def read_result(session, permitted, item, remaining, local=None, *,
@@ -323,33 +313,33 @@ async def read_result(session, permitted, item, remaining, local=None, *,
         result = await telegram_batch.call(session, item.name, arguments, timeout, deadline)
         if result.isError:
             return "MCP вернул ошибку. Уточни параметры или сообщи об ограничении."
-        evidence = getattr(result, "structuredContent", None)
-        if evidence is not None:
+        try:
+            evidence = decode_reply(result)
             received = len(json.dumps(evidence, ensure_ascii=False))
-        else:
-            text = "\n".join(part.text for part in result.content if part.type == "text")
-            received = len(text)
-            try:
-                evidence = decode_evidence(text)
-            except Truncated:
-                status = "truncated"
-                spec = permitted.get(item.name) if isinstance(permitted, dict) else None
-                if spec is None or local is None:
-                    return "MCP не вернул полный ответ. Попробуй более узкий запрос."
-                evidence = await telegram_batch.recover(
-                    session, item.name, arguments, spec.inputSchema, batch or DEFAULT_BATCH,
-                    timeout, deadline, batch_evidence, local, LOG, dialog_id)
-                if evidence is None:
-                    return "Ответ MCP обрезан. Проверь схему, сузь выборку или выбери иной источник."
-            except (ValueError, KeyError, TypeError, ImportError):
-                status = "unreadable"
-                return "MCP не вернул полный структурированный ответ. Сузь запрос и попробуй снова."
+        except Truncated:
+            status = "truncated"
+            spec = permitted.get(item.name) if isinstance(permitted, dict) else None
+            if spec is None or local is None:
+                return "MCP не вернул полный ответ. Попробуй более узкий запрос."
+            evidence = await telegram_batch.recover(
+                session, item.name, arguments, spec.inputSchema, batch or DEFAULT_BATCH,
+                timeout, deadline, batch_evidence, local, LOG, dialog_id)
+            if evidence is None:
+                return "Ответ MCP обрезан. Проверь схему, сузь выборку или выбери иной источник."
+        except (ValueError, KeyError, TypeError, ImportError):
+            status = "unreadable"
+            return "MCP не вернул полный структурированный ответ. Сузь запрос и попробуй снова."
+        issues = evidence.get("mcp_issues") if isinstance(evidence, dict) else None
+        if issues:
+            LOG.warning("Telegram MCP partial tool=%s dialog=%s", item.name, dialog_id)
         cleaned = clean_evidence(evidence)
         output = json.dumps(cleaned, ensure_ascii=False)
         if local is not None:
             index = local.add(item.name, cleaned, len(output))
             if index:
                 summary = {"local_tables": index}
+                if issues:
+                    summary.update(partial=True, mcp_issues=issues)
                 if len(output) < remaining:
                     summary["response"] = cleaned
                 output = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
@@ -361,7 +351,7 @@ async def read_result(session, permitted, item, remaining, local=None, *,
                         entry["fields"] = entry["fields"][:8]
                     output = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
                 if len(output) <= remaining:
-                    status = "ok" if "response" in summary else "local"
+                    status = "partial" if issues else ("ok" if "response" in summary else "local")
                     sent = len(output)
                     LOG.info("Telegram local tables tool=%s tables=%d received_rows=%d dialog=%s",
                              item.name, len(index), sum(t["received"] for t in index), dialog_id)
@@ -369,7 +359,7 @@ async def read_result(session, permitted, item, remaining, local=None, *,
         if len(output) > remaining:
             status = "limit"
             return "Ответ превышает доступный объём. Сузь запрос или разбей его на меньшие выборки."
-        status = "ok"
+        status = "partial" if issues else "ok"
         sent = len(output)
         return output
     except asyncio.TimeoutError:
@@ -1065,7 +1055,10 @@ def prompt_to_install(target, installer):
         decode_prompt(current)
         normalized = current.replace(b"\r\n", b"\n")
         if sha256(normalized).hexdigest() not in {PREVIOUS_DEFAULT_PROMPT, INVENTORY_PROMPT, LOCAL_PROMPT,
-                                                  BUDGET_PROMPT, REVIEW_PROMPT, BATCH_PROMPT}:
+                                                  BUDGET_PROMPT, REVIEW_PROMPT, BATCH_PROMPT,
+                                                  "41202d60c300e64da7ef98b4914d5830ac28af906c80fcb22c1a32721dbbd94a"}:
+            # Keep custom instructions intact. The optional context installer
+            # merges only the new guidance into the local prompt.
             return None
     source = installer.with_name(target.name)
     if not source.is_file():
@@ -1155,12 +1148,15 @@ def deploy(*, gateway_stopped=False):
     compile(batch_source, "telegram_batch.py", "exec")
     transport_source = Path(__file__).with_name("telegram_transport.py").read_bytes()
     compile(transport_source, "telegram_transport.py", "exec")
+    decoder = (Path(__file__).resolve().parents[1] / "rootfs/opt/wazuh-ai/mcp_results.py").read_bytes()
+    compile(decoder, "mcp_results.py", "exec")
     prompt = prompt_to_install(DIALOG_PROMPT, Path(__file__).resolve())
     files = {
         SECRET: (json.dumps({"token": token, "chat_id": int(chat_id), "dialog": dialog_settings}) + "\n", 0o600),
         DROPIN: (f"[Service]\nLoadCredential=telegram-commands.json:{SECRET}\n"
                  f"LoadCredential={DIALOG_PROMPT.name}:{DIALOG_PROMPT}\n", 0o644),
         GATEWAY.parent / "telegram_commands.py": (runtime, 0o644),
+        GATEWAY.parent / "mcp_results.py": (decoder, 0o644),
         GATEWAY.parent / "telegram_local.py": (local_source, 0o644),
         GATEWAY.parent / "telegram_batch.py": (batch_source, 0o644),
         GATEWAY.parent / "telegram_transport.py": (transport_source, 0o644),

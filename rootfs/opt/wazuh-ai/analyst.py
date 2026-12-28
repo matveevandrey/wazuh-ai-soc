@@ -14,6 +14,9 @@ LOG = logging.getLogger("wazuh-ai")
 
 TOOLS = {
     "patrol": {
+        "get_entity_timeline",
+        "get_attack_chains",
+        "check_index_schema",
         "get_wazuh_alerts",
         "get_wazuh_alert_summary",
         "get_alerts_aggregated",
@@ -24,6 +27,8 @@ TOOLS = {
         "check_agent_health"
     },
     "daily": {
+        "get_attack_chains",
+        "check_index_schema",
         "get_wazuh_alerts",
         "get_wazuh_alert_summary",
         "get_alerts_aggregated",
@@ -34,6 +39,9 @@ TOOLS = {
         "get_wazuh_statistics"
     },
     "vulnerability": {
+        "get_vulnerability_priorities",
+        "check_vulnerability_pipeline",
+        "check_index_schema",
         "get_wazuh_vulnerabilities",
         "get_wazuh_critical_vulnerabilities",
         "get_wazuh_vulnerability_summary",
@@ -41,6 +49,8 @@ TOOLS = {
         "get_agent_packages"
     },
     "weekly": {
+        "get_attack_chains",
+        "check_index_schema",
         "get_wazuh_alert_summary",
         "get_alerts_aggregated",
         "get_wazuh_weekly_stats",
@@ -165,6 +175,13 @@ def prepare_tool_result(payload, per_call, remaining):
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
     raw_chars = len(serialize(payload))
+    from mcp_results import inspect_payload
+    raw, issues, cut = inspect_payload(payload)
+    if cut is not None:
+        payload = {"partial": True, "mcp_issues": issues, "retry_with_smaller_query": True}
+    elif issues:
+        payload = {"partial": True, "mcp_issues": issues, **payload,
+                   "content": [{"type": "text", "text": raw}]}
     cleaned = serialize(clean(payload, string_limit=None))
     result, limit = bounded_tool_text(cleaned, per_call, remaining)
     return result, raw_chars, len(cleaned), limit
@@ -343,6 +360,9 @@ async def analyze(
                 tool.name: tool
                 for tool in tools
                 if tool.name in TOOLS[mode]
+                and getattr(getattr(tool, "annotations", None), "readOnlyHint", None) is not False
+                and getattr(getattr(tool, "annotations", None), "destructiveHint", None) is not True
+                and getattr(getattr(tool, "annotations", None), "openWorldHint", None) is not True
             }
 
             if not allowed:
@@ -560,6 +580,11 @@ async def analyze(
                                         session.call_tool(backend_name, arguments=arguments), timeout=90
                                     )
                                     payload = output.model_dump(mode="json", exclude_none=True)
+                                    from mcp_results import inspect_payload
+                                    issues = inspect_payload(payload)[1]
+                                    if issues:
+                                        LOG.warning("MCP partial tool=%s issues=%s", backend_name, issues)
+                                        usage.setdefault("mcp_partial", []).append({"tool": backend_name, "issues": issues})
                                     tool_error = getattr(output, "isError", False)
                                     if tool_error and backend_name not in STRUCTURED_TOOLS:
                                         usage["tool_errors"] += 1

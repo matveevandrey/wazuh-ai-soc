@@ -179,6 +179,9 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                              [("systemctl","daemon-reload"), ("systemctl","start",gw["UNIT"]),
                               ("ready",), ("systemctl","is-active","--quiet",gw["UNIT"])])
 
+    def test_530_context_check_rollback(self):
+        self.simulate_update("context")
+
     def test_roll_back_on_failed_live_check(self):
         self.simulate_update("live")
 
@@ -200,6 +203,8 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             backup.mkdir()
             env, config = root / "server.env", root / "config.json"
             values = dict(MAX_TOOL_RESPONSE_CHARS=2000000,RATE_LIMIT_REQUESTS=600,RATE_LIMIT_WINDOW=60)
+            if scenario == "context":
+                values = {"WAZUH_VULN_INTEL": "true"}
             original = b'OTHER="preserved"\n'
             if scenario == "repeat":
                 original = update["edit"](original,values)
@@ -228,6 +233,8 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                 elif cmd[:2] == ("systemctl","is-active"):
                     self.assertEqual(len(cmd),4)
                     self.assertIn(cmd[-1],active)
+                elif cmd[-1].endswith("check-mcp-context.py") and scenario == "context":
+                    raise RuntimeError("control failure")
                 elif "--batch-only" in cmd and scenario == "live":
                     raise RuntimeError("control failure")
 
@@ -236,7 +243,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                 if scenario == "upstream" and env.read_bytes() != original:
                     raise RuntimeError("control failure")
                 mcp_ready = True
-                return "5.2.0"
+                return "5.3.0" if scenario == "context" else "5.2.0"
 
             def deploy(*, gateway_stopped):
                 self.assertTrue(mcp_ready)
@@ -250,9 +257,9 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             with patch.dict(apply.__globals__, ENV=env,CONFIG=config,gw=gwcopy,
                             run=run,ready=health,verify_settings=lambda settings:None), \
                  patch.object(tempfile,"mkdtemp",return_value=str(backup)):
-                if scenario in ("live","upstream"):
+                if scenario in ("live","upstream","context"):
                     with self.assertRaisesRegex(RuntimeError,"control failure"):
-                        apply(values)
+                        apply(values, check_context=scenario == "context")
                     self.assertEqual(env.read_bytes(),original)
                     self.assertFalse(staged.exists())
                     count = 2

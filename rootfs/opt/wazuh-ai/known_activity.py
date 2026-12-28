@@ -886,10 +886,6 @@ ALERT_DETAIL_DEF = {
 }
 MCP_EVENT_TOOLS = ("get_wazuh_alerts", "search_security_events")
 STRUCTURED_TOOLS = (*MCP_EVENT_TOOLS, "get_alerts_aggregated")
-MCP_TRUNCATION = re.compile(
-    r"\n\n\[Truncated: the result exceeded ([0-9,]+) characters\. "
-    r"Narrow the query \(smaller limit, shorter time range, compact=true\) for complete data\.\]\s*\Z"
-)
 MCP_RETRY_LIMITS = (10, 3, 1)
 MAX_MCP_RECOVERY_CALLS = 4
 
@@ -916,12 +912,13 @@ def mcp_document_text(text):
 def structured_document(payload):
     if payload.get("isError"):
         raise McpReadError("mcp_tool_error")
+    from mcp_results import inspect_payload
+    raw, _, cut = inspect_payload(payload)
+    if cut is not None:
+        raise McpReadError("mcp_truncated", text_chars=len(mcp_text(payload)), server_char_limit=cut)
     if isinstance(payload.get("structuredContent"), dict):
         return payload["structuredContent"]
-    raw = mcp_text(payload)
-    if (marker := MCP_TRUNCATION.search(raw)) is not None:
-        raise McpReadError("mcp_truncated", text_chars=len(raw),
-                           server_char_limit=int(marker[1].replace(",", "")))
+    mcp_text(payload)
     text = mcp_document_text(raw)
     if text.startswith("GCF profile=generic"):
         try:
@@ -936,11 +933,11 @@ def structured_document(payload):
 
 def complete_mcp_alerts(payload):
     """Keep only whole objects from an explicitly truncated upstream JSON array."""
-    raw = mcp_text(payload)
-    marker = MCP_TRUNCATION.search(raw)
-    if marker is None:
+    from mcp_results import inspect_payload
+    raw, _, cut = inspect_payload(payload)
+    if cut is None:
         return []
-    prefix = mcp_document_text(raw[:marker.start()])
+    prefix = mcp_document_text(raw)
     start = re.match(r'^\{\s*"data"\s*:\s*\{\s*"affected_items"\s*:\s*\[\s*', prefix)
     if not start:
         return []
@@ -990,6 +987,9 @@ async def read_structured(tool, payload, usage, retry, arguments):
             groups, meta = structured_rows(tool, structured_document(payload))
             if attempt is not None:
                 attempts.append({"status": "ok", "request_limit": attempt})
+            from mcp_results import inspect_payload
+            if inspect_payload(payload)[1]:
+                return payload, groups, meta, attempts, "partial_mcp"
             return payload, groups, meta, attempts, None
         except McpReadError as error:
             status, diagnostic = error.status, error.diagnostic
@@ -1090,7 +1090,8 @@ class StructuredEvidence:
         sent = dict.fromkeys(groups,0)
         coverage = {"received":counts, "sent":sent, "format":"full"}
         if transport_status == "partial_mcp":
-            coverage["status"] = transport_status
+            from mcp_results import inspect_payload
+            coverage.update(status=transport_status, mcp_issues=inspect_payload(payload)[1])
         elif attempts:
             coverage.update(status="recovered_mcp", request_limit=attempts[-1]["request_limit"])
         if tool in MCP_EVENT_TOOLS:

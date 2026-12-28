@@ -604,7 +604,7 @@ class ReleaseTests(unittest.TestCase):
         request = module["request_patrol_decisions"]
         with patch.dict(request.__globals__, {"response_batches": batches}):
             with self.assertRaises(StopIteration) as done:
-                request(SimpleNamespace(clean_report=str), "prompt", groups, {"30m": 1800}, history,
+                request(SimpleNamespace(clean_report=str, CFG={}), "prompt", groups, {"30m": 1800}, history,
                         {ip: {"previous_blocks": 0} for ip in ips}).send(None)
         proposals, exposed, assessments = done.exception.value
         self.assertEqual(proposals, [{key: good[key] for key in ("ip", "timeout", "alert_ids", "reason")}])

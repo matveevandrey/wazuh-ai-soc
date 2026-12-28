@@ -37,7 +37,7 @@ def edit(data, updates):
 
 
 def run(*cmd):
-    subprocess.run(cmd, check=True, timeout=180)
+    subprocess.run(cmd, check=True, timeout=240)
 
 
 def ready(version=None):
@@ -72,15 +72,17 @@ def check_services():
     gw["ready"]()
 
 
-def apply(values):
+def apply(values, *, check_context=False):
     run("systemctl", "is-active", "--quiet", SERVER)
     version = ready()
-    if version not in ("5.2.0","5.2.2"):
+    if version not in ("5.2.0","5.2.2","5.3.0"):
         raise RuntimeError("Check MCP server version before changing its settings")
     config = json.loads(CONFIG.read_bytes())
     llm = config["telegram_dialog"]
+    if check_context and version != "5.3.0":
+        raise RuntimeError("MCP context deployment requires 5.3.0")
     batch = gw["batch_settings"](config.get("batch_mcp", {}))
-    if batch["requests_per_minute"] * values["RATE_LIMIT_WINDOW"] >= values["RATE_LIMIT_REQUESTS"] * 60:
+    if "RATE_LIMIT_WINDOW" in values and batch["requests_per_minute"] * values["RATE_LIMIT_WINDOW"] >= values["RATE_LIMIT_REQUESTS"] * 60:
         raise ValueError("Leave headroom for other clients when setting requests_per_minute")
     backups = Path(tempfile.mkdtemp(prefix="soc-telegram-mcp-",dir="/root"))
     print("Резервная копия",backups,flush=True)
@@ -88,7 +90,7 @@ def apply(values):
     folder = gw["GATEWAY"].parent
     for path in (ENV, CONFIG, gw["GATEWAY"], gw["SECRET"], gw["DIALOG_PROMPT"], gw["DROPIN"],
                  *(folder / (name+".py") for name in
-                   ("telegram_commands","telegram_local","telegram_batch","telegram_transport"))):
+                   ("mcp_results","telegram_commands","telegram_local","telegram_batch","telegram_transport"))):
         if path.resolve() != path or (path.exists() and not path.is_file()):
             raise ValueError(f"Unexpected path {path}")
         if path.exists():
@@ -119,10 +121,14 @@ def apply(values):
         verify_settings(values)
         deploy_started = True
         gw["deploy"](gateway_stopped=restart)
-        if json.loads(CONFIG.read_bytes())["telegram_dialog"] != llm:
+        applied = json.loads(CONFIG.read_bytes())
+        if applied["telegram_dialog"] != llm or (check_context and applied != config):
             raise RuntimeError("LLM settings changed")
-        run(PY,"-B",str(TOOLS/"check-telegram-dialog.py"),"--batch-only")
+        run(PY, "-B", str(TOOLS/"check-telegram-dialog.py"), "--batch-only",
+            *(["--context"] if check_context else []))
         check_services()
+        if check_context:
+            run(PY, "-B", str(TOOLS / "check-mcp-context.py"))
         print("OK. Telegram готов, лимиты LLM сохранены. Версия MCP",version)
     except BaseException:
         print("Проверка не прошла, восстанавливаю резервную копию",backups,file=sys.stderr)

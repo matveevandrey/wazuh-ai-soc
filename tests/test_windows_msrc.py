@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 RUNTIME = Path(__file__).resolve().parents[1] / "rootfs/opt/wazuh-ai"
 with patch.object(sys, "path", [str(RUNTIME), *sys.path]):
+    import mcp_context
     try:
         import windows_msrc as msrc
     except ModuleNotFoundError as error:
