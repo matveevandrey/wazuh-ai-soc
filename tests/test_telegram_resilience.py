@@ -19,7 +19,7 @@ with patch.object(sys, "path", [str(TOOLS), *sys.path]):
 gw = runpy.run_path(str(TOOLS / "install-telegram-gateway.py"))
 NAME = "get_wazuh_agents"
 CUT = NS(isError=False, content=[NS(type="text", text='{"data":\n\n[Truncated: the result exceeded 250,000 characters.]')])
-CFG = gw["batch_settings"]({"requests_per_minute": 60000})
+CFG = gw["batch_settings"]({"requests_per_minute": 60000, "upstream_requests_per_minute": 60000})
 
 
 def page(rows, total):
@@ -182,6 +182,9 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
     def test_530_context_check_rollback(self):
         self.simulate_update("context")
 
+    def test_batch_rollback_includes_version_and_prompt(self):
+        self.simulate_update("batch")
+
     def test_roll_back_on_failed_live_check(self):
         self.simulate_update("live")
 
@@ -218,6 +221,12 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             active = {unit,server}
             mcp_ready = True
             staged = root/"telegram_transport.py"
+            changes = {}
+            if scenario == "batch":
+                values = {}
+                changes = {root/"VERSION":b"new", gwcopy["DIALOG_PROMPT"]:b"new prompt"}
+                for path in changes:
+                    path.write_bytes(b"old")
 
             def run(*cmd):
                 nonlocal mcp_ready
@@ -235,7 +244,9 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(cmd[-1],active)
                 elif cmd[-1].endswith("check-mcp-context.py") and scenario == "context":
                     raise RuntimeError("control failure")
-                elif "--batch-only" in cmd and scenario == "live":
+                elif "--batch-only" in cmd and scenario in ("live","batch"):
+                    for path, data in changes.items():
+                        self.assertEqual(path.read_bytes(),data)
                     raise RuntimeError("control failure")
 
             def health(*args):
@@ -248,7 +259,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             def deploy(*, gateway_stopped):
                 self.assertTrue(mcp_ready)
                 self.assertEqual(gateway_stopped, unit not in active)
-                self.assertEqual(gateway_stopped, scenario != "repeat")
+                self.assertEqual(gateway_stopped, scenario not in ("repeat","batch"))
                 staged.write_text("staged")
                 run("systemctl","start" if gateway_stopped else "restart",unit)
 
@@ -257,12 +268,14 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             with patch.dict(apply.__globals__, ENV=env,CONFIG=config,gw=gwcopy,
                             run=run,ready=health,verify_settings=lambda settings:None), \
                  patch.object(tempfile,"mkdtemp",return_value=str(backup)):
-                if scenario in ("live","upstream","context"):
+                if scenario in ("live","upstream","context","batch"):
                     with self.assertRaisesRegex(RuntimeError,"control failure"):
-                        apply(values, check_context=scenario == "context")
+                        apply(values, check_context=scenario == "context", staged=changes)
                     self.assertEqual(env.read_bytes(),original)
                     self.assertFalse(staged.exists())
-                    count = 2
+                    for path in changes:
+                        self.assertEqual(path.read_bytes(),b"old")
+                    count = 0 if scenario == "batch" else 2
                 else:
                     apply(values)
                     self.assertEqual(env.read_bytes(),update["edit"](original,values))

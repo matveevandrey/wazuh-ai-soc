@@ -58,6 +58,8 @@ BATCH_PROMPT = "484b97511c4ade566d6c88327cbe4728f4126fee273f597ee19845a2f190be0c
 DEFAULT_BATCH = {
     "enabled": True, "max_requests_per_batch": 300, "max_concurrent_requests": 5,
     "request_timeout_seconds": 15, "max_retries": 1,
+    "upstream_requests_per_minute": 90, "preflight_rows": 3, "cache_chars": 4000000,
+    "review_reserve_seconds": 20, "final_reserve_seconds": 30,
     "requests_per_minute": 480, "retry_after_seconds": 60, "max_recovery_requests": 16,
 }
 
@@ -71,7 +73,9 @@ def batch_settings(overrides):
     for key, low, high in (("max_requests_per_batch", 1, 25000), ("max_concurrent_requests", 1, 32),
                            ("request_timeout_seconds", 1, 240), ("max_retries", 0, 3),
                            ("requests_per_minute", 1, 60000), ("retry_after_seconds", 1, 3600),
-                           ("max_recovery_requests", 0, 100)):
+                           ("upstream_requests_per_minute", 1, 60000), ("preflight_rows", 1, 10),
+                           ("cache_chars", 0, 100000000), ("review_reserve_seconds", 1, 240),
+                           ("final_reserve_seconds", 1, 240), ("max_recovery_requests", 0, 100)):
         if type(values[key]) is not int or not low <= values[key] <= high:
             raise ValueError(f"batch_mcp.{key} must be an integer in {low}..{high}")
     return values
@@ -508,8 +512,8 @@ async def dialog_tool(session, permitted, item, budget, local, local_api, limits
                 session, dialog_tools(permitted), q, local, batch, budget, batch_evidence,
                 deadline, LOG, dialog_id, phase, number)
         except local_api.QueryError as error:
-            LOG.info("Telegram batch rejected dialog=%s phase=%s round=%s reason=query_error",
-                     dialog_id, phase, number)
+            LOG.info("Telegram batch rejected dialog=%s phase=%s round=%s reason=query_error detail=%s",
+                     dialog_id, phase, number, error)
             return str(error)
         except Exception as error:
             LOG.warning("Telegram batch failed dialog=%s causes=%s", dialog_id, exception_types(error))
@@ -523,8 +527,8 @@ async def dialog_tool(session, permitted, item, budget, local, local_api, limits
         result = await asyncio.to_thread(local.query, query, budget)
         stats = json.loads(result)
     except local_api.QueryError as error:
-        LOG.info("Telegram local query rejected dialog=%s phase=%s round=%d reason=query_error",
-                 dialog_id, phase, number)
+        LOG.info("Telegram local query rejected dialog=%s phase=%s round=%d reason=query_error detail=%s",
+                 dialog_id, phase, number, error)
         return str(error)
     except (ValueError, TypeError, OverflowError, RecursionError):
         LOG.info("Telegram local query rejected dialog=%s phase=%s round=%d reason=invalid_arguments",
@@ -652,6 +656,12 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
                              {*permitted, local_api.NAME, telegram_batch.NAME} else "unknown")
                     budget = state["tool_result_chars_available"]
                     used += 1
+                    if item.name == telegram_batch.NAME and batch["enabled"]:
+                        now = time.monotonic()
+                        phase_end, review_deadline = telegram_batch.extend_deadlines(
+                            item.arguments, local, batch, phase, phase_end, review_deadline, deadline, now)
+                        LOG.info("Telegram batch budget dialog=%s phase=%s seconds=%.1f remaining=%.1f",
+                                 dialog_id, phase, phase_end-now, deadline-now)
                     try:
                         result = await asyncio.wait_for(
                             dialog_tool(session, permitted, item, budget, local, local_api, limits,

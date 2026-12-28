@@ -182,6 +182,26 @@ class Integration(unittest.TestCase):
             self.assertEqual(args[2]["mcp_audit"], {"example": True})
             self.assertEqual(args[3]["api_calls"], 0)
 
+    def test_batch_payload_preserves_custom_settings(self):
+        update = runpy.run_path(str(TOOLS/"update-mcp-context.py"))
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name).resolve()
+            (folder/"prompts").mkdir()
+            (folder/"VERSION").write_bytes(b"1.23.0-dev")
+            prompt = folder/"prompts/telegram-dialog.txt"
+            prompt.write_bytes(b"custom\\n")
+            original = {**CFG,"batch_mcp":{"requests_per_minute":225}}
+            (folder/"config.json").write_text(json.dumps(original))
+            files = update["batch_payload"](folder, folder, original)
+            new = json.loads(files[folder/"config.json"])
+            self.assertEqual(new["telegram_dialog"],CFG["telegram_dialog"])
+            self.assertEqual(new["batch_mcp"]["requests_per_minute"],225)
+            self.assertEqual(new["batch_mcp"]["upstream_requests_per_minute"],90)
+            self.assertTrue(files[prompt].startswith(b"custom"))
+            self.assertIn(b"resume_table",files[prompt])
+            prompt.write_bytes(files[prompt])
+            self.assertEqual(files,update["batch_payload"](folder,folder,new))
+
     def test_merge_and_settings(self):
         update = runpy.run_path(str(TOOLS/"update-mcp-context.py"))
         template = (CONF/"prompts/telegram-dialog.txt").read_bytes()

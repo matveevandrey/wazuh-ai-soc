@@ -72,7 +72,8 @@ def check_services():
     gw["ready"]()
 
 
-def apply(values, *, check_context=False):
+def apply(values, *, check_context=False, staged=None):
+    staged = staged or {}
     run("systemctl", "is-active", "--quiet", SERVER)
     version = ready()
     if version not in ("5.2.0","5.2.2","5.3.0"):
@@ -88,9 +89,11 @@ def apply(values, *, check_context=False):
     print("Резервная копия",backups,flush=True)
     old = {}
     folder = gw["GATEWAY"].parent
-    for path in (ENV, CONFIG, gw["GATEWAY"], gw["SECRET"], gw["DIALOG_PROMPT"], gw["DROPIN"],
+    for path in (*staged, ENV, CONFIG, gw["GATEWAY"], gw["SECRET"], gw["DIALOG_PROMPT"], gw["DROPIN"],
                  *(folder / (name+".py") for name in
                    ("mcp_results","telegram_commands","telegram_local","telegram_batch","telegram_transport"))):
+        if path in old:
+            continue
         if path.resolve() != path or (path.exists() and not path.is_file()):
             raise ValueError(f"Unexpected path {path}")
         if path.exists():
@@ -104,7 +107,7 @@ def apply(values, *, check_context=False):
         info = old[path][1]
         gw["atomic"](path, data, stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid)
 
-    updated = edit(ENV.read_bytes(), values)
+    updated = edit(ENV.read_bytes(), values) if values else ENV.read_bytes()
     restart = updated != ENV.read_bytes()
     deploy_started = False
     try:
@@ -120,7 +123,14 @@ def apply(values, *, check_context=False):
             run("systemctl", "start", UNIT)
         verify_settings(values)
         deploy_started = True
+        # Include the prompt and version in this transaction. Restore them BEFORE
+        # restarting the previous unit so systemd reloads its original credentials.
+        for path, content in staged.items():
+            if path.read_bytes() != content:
+                replace(path, content)
         gw["deploy"](gateway_stopped=restart)
+        if any(path.read_bytes() != content for path, content in staged.items()):
+            raise RuntimeError("Deployment file verification failed")
         applied = json.loads(CONFIG.read_bytes())
         if applied["telegram_dialog"] != llm or (check_context and applied != config):
             raise RuntimeError("LLM settings changed")

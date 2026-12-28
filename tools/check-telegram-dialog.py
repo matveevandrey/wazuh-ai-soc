@@ -37,6 +37,20 @@ async def check_batch(gateway, session, permitted, store, table, settings, limit
         actual = row["result"]["data"]["affected_items"]
         if len(actual) != 1 or actual[0]["id"] != row["source"]["id"]:
             raise RuntimeError("Unexpected agent ID")
+    # Re-project the same sanitized inputs. A small or disabled cache may cause fresh reads.
+    args.update(select=["data.affected_items[].id"], array_path="data.affected_items",
+                item_filters=[dict(field="id", op="exists", value=True)])
+    item.arguments = json.dumps(args)
+    check = json.loads(await gateway.dialog_tool(
+        session, permitted, item, budget, store, telegram_local, limits, "selftest", "work", 2,
+        batch=settings, deadline=time.monotonic() + min(60, limits["timeout_seconds"])))
+    projected = store.saved[check["table"]][1]
+    if (len(projected) != len(rows) or not all(
+            row["state"] == "ok" and row["result"]["data.affected_items[].id"] == [row["source"]["id"]]
+            and row["item_counts"]["matched"] == 1 for row in projected)):
+        raise RuntimeError("Nested projection or filter failed")
+    print("OK — проверка вложенных массивов и фильтра, из кэша", check["cache_hits"],
+          "дополнительных запросов", check["attempts"])
     print("OK — ответы MCP сопоставлены с исходными ID. Проверена только контрольная выборка.")
 
 

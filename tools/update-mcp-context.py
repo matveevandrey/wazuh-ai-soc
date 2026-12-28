@@ -56,7 +56,30 @@ def payload(app, conf, config):
     return paths
 
 
-def apply():
+def batch_payload(app, conf, config):
+    prompt = conf / "prompts/telegram-dialog.txt"
+    version = app / "VERSION"
+    for path in (prompt, version, conf / "config.json"):
+        if not path.is_file() or path.resolve() != path:
+            raise ValueError(f"Unexpected installation path: {path}")
+    if version.read_text().strip() not in ("1.23.0-dev", (ROOT / "VERSION").read_text().strip()):
+        raise RuntimeError("Verify the installed SOC release before updating only the gateway")
+    original = prompt.read_bytes()
+    marker = "\n\nМассовое чтение вложенных данных\n"
+    guidance = (TEMPLATES / "prompts/telegram-dialog.txt").read_text(encoding="utf-8").split(marker)[1]
+    text = original.decode().replace("\r\n", "\n")
+    if not text.strip() or not guidance.strip():
+        raise ValueError("Missing dialog instructions")
+    merged = original if marker in text else original.rstrip() + (marker + guidance).encode()
+    options = gateway["gw"]["batch_settings"](config["batch_mcp"])
+    if gateway["gw"]["dialog_limits"](config["telegram_dialog"]) != config["telegram_dialog"]:
+        raise ValueError("Incomplete dialog limits")
+    updated = {**config, "batch_mcp": options}
+    return {prompt:merged, version:(ROOT / "VERSION").read_bytes(),
+            conf / "config.json":(json.dumps(updated, ensure_ascii=False, indent=2)+"\n").encode()}
+
+
+def apply(*, batch_only=False):
     import fcntl
     if os.geteuid() != 0:
         raise SystemExit("Run in the existing administrator shell")
@@ -75,6 +98,11 @@ def apply():
             raise RuntimeError("Configuration changed while waiting for lock")
         gateway["ready"]("5.3.0")
         gateway["check_services"]()
+        if batch_only:
+            files = batch_payload(APP, CONF, original)
+            gateway["apply"]({}, staged=files)
+            print("Готово. Версия SOC", (APP / "VERSION").read_text().strip())
+            return
         files = payload(APP, CONF, original)
         settings = runpy.run_path(str(ROOT / "rootfs/opt/wazuh-ai/mcp_context.py"))["settings"]
         opts = settings(json.loads(files[CONFIG]))
@@ -98,4 +126,7 @@ def apply():
 
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT / "rootfs/opt/wazuh-ai"))
-    apply()
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--batch-only", action="store_true", help="Update the dialog without changing MCP or patrol")
+    apply(batch_only=parser.parse_args().batch_only)

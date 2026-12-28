@@ -22,6 +22,10 @@ def retry_seconds(value, fallback):
         return fallback
 
 
+def read_rate(cfg):
+    return min(cfg["requests_per_minute"], cfg["upstream_requests_per_minute"])
+
+
 class Gate:
     """One event loop. Recheck after each sleep in case another worker received 429."""
     def __init__(self):
@@ -67,7 +71,7 @@ def client_factory(cfg, dialog_id):
                     # Only the SDK's initial handshake notification can be replayed.
                     if body.get("method") == "notifications/initialized" and cfg["max_retries"]:
                         await response.aclose()
-                        await GATE.acquire(cfg["requests_per_minute"], float("inf"))
+                        await GATE.acquire(read_rate(cfg), float("inf"))
                         return await super().send(request, **kwargs)
                     return response
                 await response.aclose()
@@ -90,7 +94,7 @@ class LimitedSession:
 
     async def request(self, operation, timeout, deadline):
         for attempt in range(self.cfg["max_retries"] + 1):
-            if not await self.gate.acquire(self.cfg["requests_per_minute"], deadline):
+            if not await self.gate.acquire(read_rate(self.cfg), deadline):
                 raise Throttled()
             try:
                 self.attempts += 1

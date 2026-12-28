@@ -1,10 +1,13 @@
 """One bounded read-only fan-out on a local table in a Telegram dialog."""
 import asyncio
+import hashlib
+import json
+import re
 from collections import Counter
 import time
 
-from telegram_transport import LimitedSession, Throttled
-from telegram_local import FIELDS, QueryError, TOOL as QUERY, dump, get, tables
+from telegram_transport import LimitedSession, Throttled, read_rate
+from telegram_local import FIELDS, QueryError, TOOL as QUERY, compare, dump, fields, get, tables, validate
 
 NAME = "batch_mcp_call"
 TOOL = {
@@ -15,6 +18,9 @@ TOOL = {
         "bind maps MCP argument names to source field paths. arguments holds constant parameters. "
         "keep lists source fields to retain. select lists paths in each cleaned MCP response from its root "
         "(omit to keep full response). Returns local table with source_ref, source, state and result. "
+        "select supports parent.items[].field. array_path + item_filters filter objects within each "
+        "response array before select, with paths relative to one element. Correct missing_fields using "
+        "available_paths. Repeat identical parameters with resume_table to retry only unfinished rows. "
         "Continue with next_offset. Inspect result via query_mcp_result. State ok means a readable reply, "
         "not proof of a match or absence."
     ),
@@ -25,6 +31,8 @@ TOOL = {
             "bind": {"type": "object", "additionalProperties": {"type": "string"}},
             "arguments": {"type": "object", "additionalProperties": True},
             "keep": FIELDS, "select": FIELDS,
+            "resume_table": {"type": "string"}, "array_path": {"type": "string"},
+            "item_filters": QUERY["parameters"]["properties"]["filters"],
             **{k: QUERY["parameters"]["properties"][k] for k in ("table","filters","refs","offset")},
             "limit": {"type": "integer", "minimum": 1},
         },
@@ -182,6 +190,30 @@ def compatible(value, spec):
     return True
 
 
+def fingerprint(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, allow_nan=False).encode()).digest()
+
+
+def page_id(q):
+    return fingerprint({k: v for k, v in q.items() if k != "resume_table"})
+
+
+def extend_deadlines(arguments, store, cfg, phase, phase_end, review_end, deadline, now):
+    """Redistribute unused phase budgets without changing the question deadline."""
+    try:
+        q = json.loads(arguments)
+        src = {k:q[k] for k in ("table","filters","refs","offset") if k in q}
+        _, matches, _ = store.matching(src)
+        n = min(len(matches)-q.get("offset",0), q.get("limit",cfg["max_requests_per_batch"]),
+                cfg["max_requests_per_batch"])
+        seconds = n * 60 / read_rate(cfg) + cfg["request_timeout_seconds"]
+    except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+        return phase_end, review_end
+    verify = min(cfg["review_reserve_seconds"], max(0, review_end-phase_end)) if phase == "work" else 0
+    target = min(now + seconds, deadline-cfg["final_reserve_seconds"]-verify)
+    return max(phase_end, target), max(review_end, target + verify)
+
+
 def plan(q, permitted, store, cfg):
     if (not cfg["enabled"] or not isinstance(q, dict)
             or q.keys() - TOOL["parameters"]["properties"].keys()
@@ -202,6 +234,20 @@ def plan(q, permitted, store, cfg):
             isinstance(k, str) and 0 < len(k) <= 480 for k in v)
             for v in (keep, select, list(bind.values()))):
         raise QueryError("Проверь пути полей bind, keep и select.")
+    if "item_filters" in q or "array_path" in q:
+        path, conditions = q.get("array_path"), q.get("item_filters")
+        if (not isinstance(path, str) or not path or len(path) > 480 or not conditions
+                or not isinstance(conditions, list)):
+            raise QueryError("Укажи array_path и непустые item_filters.")
+        names = {c["field"] for c in conditions if isinstance(c, dict)
+                 and isinstance(c.get("field"), str) and 0 < len(c["field"]) <= 480}
+        validate({"filters":conditions}, names)
+    previous = {}
+    if "resume_table" in q:
+        handle = q["resume_table"]
+        if not isinstance(handle, str) or store.batch_pages.get(handle) != page_id(q):
+            raise QueryError("Для resume_table повтори параметры исходной страницы без изменений.")
+        previous = {r["source_ref"]: r for r in store.saved[handle][1] if r["state"] not in RETRY}
     query = {k: q[k] for k in ("table","filters","refs","offset") if k in q}
     meta, matched, missing = store.matching(query)
     if (set(bind.values()) | set(keep)) - store.saved[meta["table"]][2]:
@@ -217,7 +263,9 @@ def plan(q, permitted, store, cfg):
     for ref, row in matched[offset:offset+limit]:
         args = {**fixed, **{k: get(row, path) for k, path in bind.items()}}
         entry = {"source_ref": ref, "source": {k: get(row, k) for k in keep}, "state": "not_started"}
-        if any(type(args[k]) not in (str, int, float, bool) or args[k] == ""
+        if ref in previous:
+            entry = dict(previous[ref])
+        elif any(type(args[k]) not in (str, int, float, bool) or args[k] == ""
                or args[k] == "[REDACTED]" for k in bind):
             entry["state"] = "missing_input"
         elif any(not compatible(args[k], props[k]) for k in bind):
@@ -228,12 +276,44 @@ def plan(q, permitted, store, cfg):
         rows.append(entry)
         if entry["state"] == "not_started":
             # Never coerce identifiers. Each source row keeps its own reference even on cache hits.
-            key = dump({k: args[k] for k in bind})
+            key = fingerprint([q["tool"], args])
             jobs.setdefault(key, (args, []))[1].append(entry)
     return meta, len(matched), missing, rows, jobs, store.max_chars - store.chars - size
 
 
-def project(data, select):
+RETRY = {"not_started", "deadline", "timeout", "transport_error", "rate_limited", "request_error"}
+
+
+def filter_array(data, path, conditions):
+    """Copy only containers on the path. All predicates must match the SAME element."""
+    counts = Counter()
+    def visit(obj, rest):
+        if not rest:
+            if not isinstance(obj, list):
+                counts["absent"] += 1
+                return obj
+            kept = []
+            for item in obj:
+                counts["received"] += 1
+                values = [(get(item, c["field"]), c) for c in conditions]
+                if any(v is None and c["op"] != "exists" for v, c in values):
+                    counts["unknown"] += 1
+                if all(compare(v, c["op"], c["value"]) for v, c in values):
+                    kept.append(item)
+                    counts["matched"] += 1
+            return kept
+        if isinstance(obj, list):
+            return [visit(item, rest) for item in obj]
+        key, _, tail = rest.partition(".")
+        if isinstance(obj, dict) and key in obj:
+            return {**obj, key:visit(obj[key], tail)}
+        counts["absent"] += 1
+        return obj
+    clean = visit(data, path.removeprefix("$.").replace("[]", "").strip(".").removeprefix("$"))
+    return clean, {k:counts[k] for k in ("received","matched","unknown","absent")}
+
+
+def project(data, select, array_path=None, item_filters=None, stats=None):
     if not isinstance(data, (dict, list)):
         return "unreadable", None
     if isinstance(data, dict) and (data.get("error") or data.get("isError")):
@@ -249,10 +329,23 @@ def project(data, select):
             partial = True
         if obj.get("total_matches") and any(obj.get(k) == [] for k in ("items","events","alerts","results")):
             partial = True
-    if select:
-        data = {field: get(data,field) for field in select}
-        if all(v is None for v in data.values()):
+    if array_path:
+        filtered, counts = filter_array(data, array_path, item_filters)
+        if stats is not None:
+            stats.update(counts)
+        if ((counts["absent"] and not counts["received"])
+                or (counts["unknown"] and counts["unknown"] == counts["received"])):
             return "missing_fields", None
+        partial |= bool(counts["unknown"] or counts["absent"])
+        data = filtered
+    if select:
+        def gaps(value):
+            return value is None or (isinstance(value, list) and any(gaps(v) for v in value))
+
+        data = {field: get(data, field) for field in select}
+        partial |= any(gaps(value) for value in data.values())
+        if any(v is None for v in data.values()):
+            return "missing_fields", data if any(v is not None for v in data.values()) else None
     return ("partial" if partial else "ok"), data
 
 
@@ -264,7 +357,20 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
     meta, matched, missing, rows, jobs, free = plan(q, permitted, store, cfg)
     name = q["tool"]
     offset = q.get("offset", 0)
-    iterator = iter(jobs.values())
+    iterator = iter(jobs.items())
+    view = fingerprint([q.get(k) for k in ("select", "array_path", "item_filters")])
+    paths = set()
+    hits = 0
+    stopped = False
+
+    def safe(path):
+        return path if re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.\[\]-]{0,99}", path) and not re.search(
+            r"secret|token|key|auth|passwd|password|[a-zA-Z0-9_-]{32,}", path, re.I) else "[redacted]"
+
+    log.info("Telegram batch plan dialog=%s tool=%s select=%s array_path=%s predicates=%s rpm=%d",
+             dialog_id, name, dump([safe(k) for k in q.get("select", [])]),
+             safe(q["array_path"]) if "array_path" in q else "-",
+             dump([(safe(c["field"]), c["op"]) for c in q.get("item_filters", [])]), read_rate(cfg))
     attempts = started_jobs = 0
     before = session.attempts if isinstance(session, LimitedSession) else None
 
@@ -298,35 +404,82 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
                     try:
                         data = await recover(session, name, args, permitted[name].inputSchema, cfg,
                                              cfg["request_timeout_seconds"], deadline, decode, store, log, dialog_id)
-                    except (Throttled, TimeoutError, OSError):
-                        return "partial", None
+                    except Throttled:
+                        return "rate_limited", None
+                    except TimeoutError:
+                        return "timeout", None
+                    except OSError:
+                        return "transport_error", None
                     if data is None:
                         return "truncated", None
-                return project(data, q.get("select"))
+                return "decoded", data
             except (ValueError, KeyError, TypeError, RecursionError, ImportError, AttributeError):
                 return "unreadable", None
 
-    async def worker():
-        nonlocal free, started_jobs
-        for args, entries in iterator:
-            if time.monotonic() >= deadline:
-                return
+    async def run_one(key, args, entries):
+        nonlocal free, started_jobs, hits
+        cached = store.cache.get(key)
+        reuse = cached and cached[0] != view
+        if reuse:
+            hits += 1
+            store.cache.move_to_end(key)
+            state, data = "decoded", cached[1]
+        else:
             started_jobs += 1
             for entry in entries:
                 entry["state"] = "deadline"
             state, data = await request(args)
+        counts = {}
+        if state == "decoded":
+            raw = data
+            try:
+                state, data = project(raw, q.get("select"), q.get("array_path"), q.get("item_filters"), counts)
+                dump(data)
+            except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+                state, data = "unreadable", None
+            if state in ("ok", "missing_fields", "partial") and not reuse:
+                try:
+                    store.remember(key, view, raw, cfg["cache_chars"])
+                except (ValueError, RecursionError, TypeError):
+                    state, data = "unreadable", None
+            if state == "missing_fields":
+                for path in fields(raw):
+                    if len(paths) >= 40:
+                        break
+                    paths.add(path)
+        if data is not None or counts:
+            cost = (len(dump(data)) + len(dump(counts)) + 36) * len(entries)
+            if cost > free:
+                state, data, counts = "storage_limit", None, {}
+            else:
+                free -= cost
+        for entry in entries:
+            entry["state"] = state
             if data is not None:
-                cost = (len(dump(data)) + 16) * len(entries)
-                if cost > free:
-                    state, data = "storage_limit", None
-                else:
-                    free -= cost
-            for entry in entries:
-                entry["state"] = state
-                if data is not None:
-                    entry["result"] = data
+                entry["result"] = data
+            if counts:
+                entry["item_counts"] = counts
+        return state
 
-    if jobs:
+    async def worker():
+        for key, (args, entries) in iterator:
+            if time.monotonic() >= deadline:
+                return
+            await run_one(key, args, entries)
+
+    async def dispatch():
+        nonlocal stopped
+        if q.get("select") or q.get("array_path"):
+            # Consume the very same iterator, never submit probe rows twice.
+            probe = Counter()
+            for _ in range(min(len(jobs), cfg["preflight_rows"])):
+                key, (args, entries) = next(iterator)
+                probe[await run_one(key, args, entries)] += 1
+            stopped = bool(probe["missing_fields"] and not (probe["ok"] or probe["partial"]))
+            log.info("Telegram batch preflight dialog=%s tool=%s states=%s stopped=%s",
+                     dialog_id, name, dump(probe), stopped)
+            if stopped:
+                return
         workers = [asyncio.create_task(worker()) for _ in range(min(len(jobs), cfg["max_concurrent_requests"]))]
         try:
             done, _ = await asyncio.wait(workers, timeout=max(0, deadline - time.monotonic()))
@@ -337,20 +490,30 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
                 task.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
 
+    if jobs:
+        try:
+            await asyncio.wait_for(dispatch(), max(0, deadline - time.monotonic()))
+        except asyncio.TimeoutError:
+            pass
     if before is not None:
         attempts = session.attempts - before
     states = Counter(row["state"] for row in rows)
     partial = bool(missing or offset or len(rows) < matched or states["ok"] < len(rows))
     complete = False if partial else meta["complete"]
     next_offset = offset + len(rows) if offset + len(rows) < matched else None
+    unfinished = sum(states[k] for k in RETRY)
+    processed = len(rows) - unfinished
     summary = dict(tool=name, source_table=meta["table"], source_complete=meta["complete"],
-                   matched=matched, missing_filter_fields=missing, offset=offset, processed=len(rows),
+                   matched=matched, missing_filter_fields=missing, offset=offset, processed=processed, pending=unfinished, cache_hits=hits,
                    unique_requests=len(jobs), started=started_jobs, attempts=attempts, states=dict(states),
                    next_offset=next_offset, complete=complete)
+    if states["missing_fields"]:
+        summary.update(available_paths=sorted(paths), preflight_stopped=stopped,
+                       hint="Correct select or array_path/item_filters and retry this page without resume_table.")
     log.info("Telegram batch dialog=%s phase=%s round=%s tool=%s table=%s matched=%d processed=%d "
-             "unique=%d started=%d attempts=%d states=%s complete=%s next_offset=%s duration=%.2fs",
-             dialog_id, phase, number, name, meta["table"], matched, len(rows), len(jobs),
-             started_jobs, attempts, dump(states), complete, next_offset, time.monotonic()-started)
+             "unique=%d started=%d attempts=%d states=%s complete=%s next_offset=%s duration=%.2fs pending=%d cache_hits=%d",
+             dialog_id, phase, number, name, meta["table"], matched, processed, len(jobs),
+             started_jobs, attempts, dump(states), complete, next_offset, time.monotonic()-started, unfinished, hits)
     if not rows:
         return dump(summary)
     payload = {"items": rows, "total": matched if complete is not None else None, "partial": complete is False}
@@ -358,11 +521,19 @@ async def execute(session, permitted, q, store, cfg, budget, decode, deadline, l
     if not index:
         raise QueryError("Результат не помещается в хранилище диалога. Сократи select или limit.")
     summary["table"] = index[0]["table"]
+    if unfinished and not stopped:
+        summary["resume_table"] = summary["table"]
+        store.batch_pages[summary["table"]] = page_id(q)
     summary["fields"] = index[0]["fields"]
     if len(dump(summary)) > budget:
         summary.pop("fields")
     if len(dump(summary)) > budget:
-        return dump({k: summary[k] for k in ("table","processed","states","complete","next_offset")})
+        summary.pop("hint", None)
+        while summary.get("available_paths") and len(dump(summary)) > budget:
+            summary["available_paths"].pop()
+        if len(dump(summary)) > budget:
+            return dump({k: summary[k] for k in ("table","processed","states","complete","next_offset",
+                                                 "pending","resume_table","preflight_stopped") if k in summary})
     # Send only whole rows. Bigger results remain available through query_mcp_result.
     if len(dump(summary)) + len(dump(rows)) + 10 <= budget:
         summary["rows"] = rows

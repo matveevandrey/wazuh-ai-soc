@@ -1,5 +1,6 @@
 """Bounded read-only queries on sanitized MCP record arrays, scoped to one answer."""
 import json
+from collections import OrderedDict
 import math
 import re
 
@@ -76,26 +77,43 @@ def tables(obj, path="$", depth=0, incomplete=False):
 
 
 def fields(row, prefix="", depth=0):
-    for key, value in row.items():
-        if not re.fullmatch(r"[\w.-]{1,80}", key):
-            continue
-        name = prefix + key
-        if isinstance(value, dict) and depth < 5:
-            yield from fields(value, name + ".", depth + 1)
-        elif not isinstance(value, dict):
-            yield name
+    """Report selectable paths, including arrays nested inside objects or arrays."""
+    if depth >= 32:
+        return
+    if isinstance(row, list):
+        for item in row:
+            yield from fields(item, prefix, depth + 1)
+    elif isinstance(row, dict):
+        for key, value in row.items():
+            name = prefix + key
+            if len(name) > 480 or not re.fullmatch(r"[\w.-]+(?:\[\][\w.-]*)*", key):
+                continue
+            if not isinstance(value, dict):
+                yield name
+            if isinstance(value, (dict, list)):
+                yield from fields(value, name + ".", depth + 1)
 
 
 def get(row, path):
-    while True:
-        if not isinstance(row, dict):
-            return None
+    """Prefer literal dotted keys. Preserve array nesting and positional nulls."""
+    if isinstance(row, dict):
         if path in row:
             return row[path]
-        part, dot, path = path.partition(".")
-        if not dot:
-            return None
-        row = row.get(part)
+        if path.replace("[]", "") in row:
+            return row[path.replace("[]", "")]
+    path = path.removeprefix("$.").removeprefix("[].")
+    if path in ("", "$", "[]"):
+        return row
+    if isinstance(row, list):
+        values = [get(item, path) for item in row]
+        return values if not values or any(v is not None for v in values) else None
+    if not isinstance(row, dict):
+        return None
+    if path in row:
+        return row[path]
+    part, dot, rest = path.partition(".")
+    value = row.get(part.replace("[]", ""))
+    return get(value, rest) if dot else value
 
 
 def compare(value, op, expected):
@@ -127,7 +145,14 @@ def sort_key(value):
         return 1, str(value).casefold()
 
 
+class Paths(set):
+    def __contains__(self, path):
+        return (super().__contains__(path) or (isinstance(path, str)
+                and super().__contains__(path.replace("[]", ""))))
+
+
 def validate(q, available, max_rows=MAX_ROWS):
+    available = Paths(available)
     if not isinstance(q, dict) or q.keys() - TOOL["parameters"]["properties"].keys():
         raise QueryError("Недопустимые параметры")
     for key in ("offset", "limit"):
@@ -141,7 +166,7 @@ def validate(q, available, max_rows=MAX_ROWS):
         names = q.get(key, [])
         if not isinstance(names, list) or len(names) > 16 or not all(isinstance(s, str) for s in names):
             raise QueryError("Ожидается список до 16 полей или ссылок")
-        if key != "refs" and set(names) - available:
+        if key != "refs" and any(n not in available for n in names):
             raise QueryError("Неизвестное поле. Проверь fields")
     if sum(bool(q.get(k)) for k in ("select", "distinct", "group_by")) > 1:
         raise QueryError("Выбери одно из select, distinct или group_by")
@@ -169,7 +194,32 @@ class LocalResults:
     def __init__(self, *, max_chars=MAX_CHARS, max_rows=MAX_ROWS, max_tables=MAX_TABLES):
         self.max_chars, self.max_rows, self.max_tables = max_chars, max_rows, max_tables
         self.saved = {}
+        self.batch_pages = {}
+        self.cache = OrderedDict()
+        self.cache_size = self.cache_rows = 0
         self.chars = self.rows = 0
+
+    def trim_cache(self, chars, rows):
+        while self.cache and (self.cache_size > chars or self.cache_rows > rows):
+            _, (_, _, n, count) = self.cache.popitem(last=False)
+            self.cache_size -= n
+            self.cache_rows -= count
+
+    def remember(self, key, view, data, cap):
+        if not cap:
+            return
+        size = len(dump(data))
+        count = max(1, sum(len(records) for _, records, _, _ in tables(data)))
+        room = min(cap, self.max_chars - self.chars)
+        if key in self.cache:
+            _, _, old, n = self.cache.pop(key)
+            self.cache_size -= old
+            self.cache_rows -= n
+        if size <= room and count <= self.max_rows - self.rows:
+            self.trim_cache(room - size, self.max_rows - self.rows - count)
+            self.cache[key] = (view, data, size, count)
+            self.cache_size += size
+            self.cache_rows += count
 
     def summary(self):
         # Only gateway-generated handles, allowed tool names and counters in instructions.
@@ -197,6 +247,7 @@ class LocalResults:
         if pending:
             self.chars += size
             self.rows = count
+            self.trim_cache(self.max_chars - self.chars, self.max_rows - self.rows)
         index = []
         for meta, rows, names in pending:
             self.saved[meta["table"]] = (meta, rows, names)
