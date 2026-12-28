@@ -158,6 +158,9 @@ class Installer(unittest.TestCase):
             app.mkdir(parents=True)
             prompts = conf / "prompts"
             prompts.mkdir(parents=True)
+            main = conf / "config.json"
+            original = {"preparation_model":"fixture","local_setting":123}
+            main.write_text(json.dumps(original))
             config = conf / "active-response.json"
             targets = tuple(dest / p.relative_to("/") for p in installer["FILES"])
             old = json.loads((CONF / config.name).read_bytes())
@@ -188,12 +191,16 @@ class Installer(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     installer["install"](files)
             self.assertEqual(json.loads(config.read_bytes()), old)
+            self.assertEqual(json.loads(main.read_bytes()), original)
             self.assertFalse(targets[-1].exists())
             self.assertTrue(all(p.read_bytes() == b"old" for p in targets[:-1]))
-            with patch.dict(globals_, runpy=SimpleNamespace(run_path=lambda _: dict(vars(ar), STATE=dest/"state"))):
+            with patch.dict(globals_, runpy=SimpleNamespace(run_path=lambda _: dict(vars(ar), STATE=dest/"state", validate=lambda cfg:None))):
                 installer["install"](files)
                 installer["install"](files)
             self.assertEqual(json.loads(config.read_bytes()), patched)
+            merged = json.loads(main.read_bytes())
+            self.assertEqual(merged.pop("notification_editor")["profiles"]["active_response"]["reason"],120)
+            self.assertEqual(merged,original)
             self.assertEqual((dirs[-1]/config.name).read_text(), json.dumps(old))
 
 

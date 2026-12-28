@@ -16,7 +16,8 @@ CONF = Path("/etc/wazuh-ai")
 APP = Path("/opt/wazuh-ai")
 CONFIG = CONF / "active-response.json"
 PROMPTS = CONF / "prompts"
-FILES = (APP / "active_response.py", APP / "fast_response.py", APP / "respond_event.py", APP / "VERSION",
+FILES = (APP / "active_response.py", APP / "fast_response.py", APP / "notification_editor.py",
+         APP / "rich_reporting.py", APP / "soc.py", APP / "VERSION",
          PROMPTS / "fast-response.txt", PROMPTS / "patrol-active-response.txt",
          PROMPTS / "block-history.txt")
 SETTINGS = ("source_ip_fields", "evidence_history_minutes", "evidence_max_events", "evidence_excerpt_chars")
@@ -35,6 +36,17 @@ def payload(root=Path("/")):
     cfg = json.loads(original)
     updated = {**{k: template[k] for k in SETTINGS}, **cfg}
     files[CONFIG] = original if updated == cfg else (json.dumps(updated, ensure_ascii=False, indent=2) + "\n").encode()
+    main = CONF / "config.json"
+    existing = main.read_bytes()
+    settings = json.loads(existing)
+    template = json.loads((TREE / main.relative_to(root)).read_bytes())
+    if "notification_editor" not in settings:
+        settings["notification_editor"] = template["notification_editor"]
+        files[main] = (json.dumps(settings, ensure_ascii=False, indent=2) + "\n").encode()
+    else:
+        files[main] = existing
+    runpy.run_path(str(TREE / APP.relative_to(root) / "notification_editor.py"))["validate"](
+        settings["notification_editor"])
     return files
 
 
@@ -42,10 +54,16 @@ def verify(files):
     for path, data in files.items():
         if path.read_bytes() != data:
             raise ValueError(f"Installed file differs: {path}")
+    settings = json.loads((CONF/"config.json").read_bytes())
+    editor = runpy.run_path(str(APP / "notification_editor.py"))
+    editor["validate"](settings["notification_editor"])
+    print("Редактор уведомлений", settings["notification_editor"]["enabled"],
+          "| модель", settings.get("preparation_model"))
     ar = runpy.run_path(str(APP / "active_response.py"))
     cfg, ttls, _ = ar["load_config"](CONFIG)
     for prompt in ("fast-response.txt", "patrol-active-response.txt"):
-        if "block_history" not in ar["decision_prompt"](CONF, prompt):
+        instructions = ar["decision_prompt"](CONF, prompt)
+        if "block_history" not in instructions or "timeout_reason" not in instructions:
             raise ValueError(f"Missing history instructions: {prompt}")
     rows = ar["load_state"](ar["STATE"])
     now = datetime.now(timezone.utc)
@@ -89,7 +107,7 @@ def install(files):
                 (backup / path.name).write_bytes(old)
                 rollback.callback(replace, path, old, info)
             else:
-                info = (PROMPTS / "fast-response.txt").stat()
+                info = (APP / "fast_response.py" if path.suffix == ".py" else PROMPTS / "fast-response.txt").stat()
                 rollback.callback(path.unlink, missing_ok=True)
             replace(path, data, info)
         verify(files)
@@ -103,9 +121,9 @@ def main():
     parser.add_argument("--check", action="store_true", help="Compare installed files and read history only")
     args = parser.parse_args()
     os.umask(0o077)
-    for path in (*FILES, CONFIG):
+    for path in (*FILES, CONFIG, CONF / "config.json"):
         if path.resolve() != path or (not path.is_file() and
-                                     (path.exists() or path != PROMPTS / "block-history.txt")):
+                                     (path.exists() or path not in (PROMPTS / "block-history.txt", APP / "notification_editor.py"))):
             raise ValueError(f"Unexpected installation path: {path}")
     lock = Path(json.loads((CONF / "config.json").read_bytes())["data_directory"]) / "state/soc.lock"
     with lock.open("rb") as stream:

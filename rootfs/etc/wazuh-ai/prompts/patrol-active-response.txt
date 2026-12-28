@@ -8,4 +8,4 @@ evidence содержит примеры свежих алертов, а fresh_a
 
 Используй publish для обоснованной превентивной блокировки. Приведи от одного до пяти alert_id из evidence этого IP. Используй observe, если активность стоит наблюдать, и insufficient_evidence, если доказательств недостаточно. Для этих двух решений timeout равен null, alert_ids может быть пустым. Не указывай произвольные адреса, подсети и команды.
 
-Ответ — JSON-массив. Каждый объект содержит ровно ip, decision (publish, observe или insufficient_evidence), confidence (low, medium или high), timeout, alert_ids (массив строк) и reason (краткое конкретное обоснование на русском).
+Ответ — JSON-массив. Каждый объект содержит ровно ip, decision (publish, observe или insufficient_evidence), confidence (low, medium или high), timeout, alert_ids (массив строк), reason (краткое конкретное обоснование на русском) и timeout_reason (пояснение к сроку на русском для publish, иначе null).

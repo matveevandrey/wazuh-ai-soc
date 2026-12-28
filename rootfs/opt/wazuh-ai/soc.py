@@ -589,11 +589,13 @@ def telegram_request(method, payload=None):
 
 def notify(mode, analysis, path):
     publications = analysis.get("patrol_publications") if mode == "patrol" else None
+    prepared = None
     def short_notice(cause):
         if publications and CFG.get("telegram_enabled") and CFG.get("telegram_active_response", True):
             from fast_response import send_publications
             LOG.info("Patrol publication notice reason=%s count=%d", cause, len(publications))
-            send_publications(sys.modules[__name__], publications, "patrol")
+            send_publications(sys.modules[__name__], prepared or publications, "patrol",
+                              prepared=prepared is not None)
 
     if not CFG["telegram_enabled"] or not CFG.get("telegram_" + mode, False):
         LOG.info("Telegram disabled mode=%s", mode)
@@ -616,6 +618,10 @@ def notify(mode, analysis, path):
         safe = dict(analysis)
         for field in ("summary", "technical_report", "priority_reason", "confidence_reason"):
             safe[field] = clean_report(str(safe.get(field, "")))
+        if publications and CFG.get("telegram_active_response", True) and safe.get("structured"):
+            from fast_response import edited_publications, patrol_details
+            prepared = edited_publications(sys.modules[__name__], publications)
+            safe["publication_details"] = patrol_details(prepared)
         transport = deliver(mode, safe, CFG, CREDS["telegram_chat"], send, LOG)
         if publications:
             LOG.info("Patrol publications included in card count=%d report=%s", len(publications), path)

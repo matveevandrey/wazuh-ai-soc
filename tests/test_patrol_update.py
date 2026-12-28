@@ -239,7 +239,7 @@ class Delivery(unittest.TestCase):
         self.soc.CFG["telegram_active_response"]=True
         fast.announce(self.soc,[dict(self.pub,reason="слово "*32)])
         self.send.assert_called_once()
-        self.assertIn("слово…",self.send.call_args.args[1]["text"])
+        self.assertIn(("слово "*32).strip(),self.send.call_args.args[1]["text"])
 
 
 class Installer(unittest.TestCase):

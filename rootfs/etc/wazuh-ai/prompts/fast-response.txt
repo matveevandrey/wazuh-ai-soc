@@ -10,6 +10,6 @@
 Если данных недостаточно, активность штатная или источник неясен, верни [].
 
 Выбирай timeout только из allowed_timeouts с учётом block_history.
-Ответ — JSON-массив. Каждый объект содержит ровно ip, timeout, alert_ids
-и reason. alert_ids — список строк из evidence для этого же IP.
-reason — короткая конкретная причина на русском языке.
+Ответ — JSON-массив. Каждый объект содержит ровно ip, timeout, alert_ids,
+reason и timeout_reason. alert_ids — список строк из evidence для этого же IP.
+reason — краткая причина на русском языке. timeout_reason — обоснование срока на русском языке.

@@ -14,7 +14,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 APP = Path("/opt/wazuh-ai")
 CONF = Path("/etc/wazuh-ai")
-MODULES = ("mcp_results", "mcp_context", "active_response", "analyst", "daily_audit", "fast_response", "known_activity",
+MODULES = ("notification_editor", "mcp_results", "mcp_context", "active_response", "analyst", "daily_audit", "fast_response", "known_activity",
            "patrol_notifications", "reporting", "rich_preview", "rich_reporting", "soc",
            "patrol_evidence", "respond_event", "vulnerability_events")
 
@@ -35,7 +35,7 @@ def payload(app, conf):
     for path in files:
         if path.is_symlink() or path.parent.resolve() != path.parent:
             raise ValueError(f"Unexpected link: {path}")
-        if not path.is_file() and (path.exists() or path not in (app / "mcp_context.py", app / "mcp_results.py", app / "daily_audit.py", app / "vulnerability_events.py", app / "VERSION")):
+        if not path.is_file() and (path.exists() or path not in (app / "notification_editor.py", app / "mcp_context.py", app / "mcp_results.py", app / "daily_audit.py", app / "vulnerability_events.py", app / "VERSION")):
             raise ValueError(f"Unexpected installation path: {path}")
     return files
 

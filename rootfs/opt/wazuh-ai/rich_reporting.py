@@ -500,6 +500,7 @@ def render_markdown(mode, analysis, cfg=None, now=None):
         if analysis.get("compromise_status") != "not_applicable":
             head += f'**Компрометация:** {compromise[0]} {compromise[1]}\n\n'
         head += patrol_observation_text(analysis)
+        technical = "\n\n".join(filter(None, (clean_markdown(analysis.get("publication_details")), technical)))
         summary = summary or 'Краткое заключение отсутствует.'
         max_visible = min(max_visible, 1200)
     elif mode == 'vulnerability':
@@ -620,9 +621,12 @@ def deliver(mode, analysis, cfg, chat_id, request, log, now=None):
         safe["summary"], safe["technical_report"] = _vulnerability_summary(safe["summary"], safe["technical_report"])
     limit = max(500, min(1800, int(cfg.get('telegram_max_chars', 1800))))
     text = telegram_summary_text(safe, min(950, int(cfg.get('telegram_summary_chars', 950))))
+    details = remove_links(analysis.get("publication_details")) if mode == "patrol" else ""
+    if details:
+        text += "\n\n" + details
     parts = _safe_fallback_messages(text, LABELS[mode], limit)
     first = parts[0]
-    if len(parts) > 1:
+    if len(parts) > 1 and not details:
         priority = '<b>' + ' '.join(PRIORITIES.get(safe.get('priority'), PRIORITIES['undetermined'])) + '</b>'
         confidence = '<b>' + ' '.join(CONFIDENCE.get(safe.get('confidence'), CONFIDENCE['undetermined'])) + '</b>'
         compromise = '<b>' + ' '.join(COMPROMISE.get(safe.get('compromise_status'), COMPROMISE['undetermined'])) + '</b>'
@@ -644,6 +648,11 @@ def deliver(mode, analysis, cfg, chat_id, request, log, now=None):
     sent = request('sendMessage', {'chat_id': chat_id, 'text': first, 'parse_mode': 'HTML', 'disable_web_page_preview': True})
     message_id = sent.get('message_id')
     log.info('Telegram HTML summary delivered mode=%s message_id=%s', mode, message_id)
+    if details and isinstance(message_id, int):
+        for part in parts[1:]:
+            request('sendMessage', {'chat_id': chat_id, 'text': part, 'parse_mode': 'HTML',
+                                    'disable_web_page_preview': True,
+                                    'reply_parameters': {'message_id': message_id, 'allow_sending_without_reply': False}})
     if (isinstance(message_id, int) and safe.get('priority') in cfg.get('telegram_full_report_priorities', ['critical', 'high']) and safe.get('technical_report')):
         technical = safe["technical_report"] if mode == "patrol" else telegram_technical_preamble(safe)
         detail_limit = max(500, min(3800, int(cfg.get('telegram_full_report_max_chars', 3800))))

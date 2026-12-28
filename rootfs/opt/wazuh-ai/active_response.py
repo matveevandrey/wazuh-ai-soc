@@ -513,6 +513,11 @@ def collect_history(soc, context, cfg, groups):
     return history
 
 
+def timeout_explanation(item, clean):
+    value = item.get("timeout_reason")
+    return " ".join(clean(value).split()) if isinstance(value, str) else ""
+
+
 def apply_proposals(proposals, groups, timeouts, entries, now, clean, *,
                     retention=timedelta(days=DEFAULT_HISTORY_RETENTION_DAYS)):
     if not isinstance(proposals, list):
@@ -529,7 +534,7 @@ def apply_proposals(proposals, groups, timeouts, entries, now, clean, *,
     results = []
     added = 0
     for proposal in proposals:
-        if not isinstance(proposal, dict) or set(proposal) != {"ip", "timeout", "alert_ids", "reason"}:
+        if not isinstance(proposal, dict) or set(proposal) - {"timeout_reason"} != {"ip", "timeout", "alert_ids", "reason"}:
             continue
         ip = public_ipv4(proposal["ip"])
         timeout = proposal["timeout"]
@@ -545,7 +550,7 @@ def apply_proposals(proposals, groups, timeouts, entries, now, clean, *,
         if not all(i in rows for i in ids):
             continue
         row = rows[ids[-1]]
-        safe_reason = " ".join(clean(reason).split())[:240]
+        safe_reason = " ".join(clean(reason).split())
         if not safe_reason:
             continue
         result = dict(ip=ip, timeout=timeout, agent_id=row["agent_id"],
@@ -561,6 +566,9 @@ def apply_proposals(proposals, groups, timeouts, entries, now, clean, *,
             continue
         if set(ids) & seen:
             continue
+        explanation = timeout_explanation(proposal, clean)
+        if explanation:
+            result["timeout_reason"] = explanation
         record = dict(
             {key: value for key, value in result.items() if key != "timeout"},
             created_at=now.isoformat(), duration_seconds=timeouts[timeout], alert_ids=ids
@@ -730,7 +738,7 @@ PATROL_RESULT_FIELDS = {"ip", "decision", "confidence", "timeout", "alert_ids", 
 
 
 def validate_patrol_decision(item, fresh, timeouts, clean):
-    if not isinstance(item, dict) or set(item) != PATROL_RESULT_FIELDS:
+    if not isinstance(item, dict) or set(item) - {"timeout_reason"} != PATROL_RESULT_FIELDS:
         return None
     decision, confidence = item["decision"], item["confidence"]
     if (not isinstance(decision, str) or decision not in PATROL_DECISIONS
@@ -747,8 +755,12 @@ def validate_patrol_decision(item, fresh, timeouts, clean):
             return None
     elif timeout is not None:
         return None
-    reason = " ".join(clean(reason).split())[:240]
-    return dict(item, reason=reason) if reason else None
+    reason = " ".join(clean(reason).split())
+    validated = {key: item[key] for key in PATROL_RESULT_FIELDS}
+    validated["reason"] = reason
+    if decision == "publish" and (explanation := timeout_explanation(item, clean)):
+        validated["timeout_reason"] = explanation
+    return validated if reason else None
 
 
 async def request_patrol_decisions(soc, prompt, groups, timeouts, history, blocks, related=None):
@@ -785,7 +797,10 @@ async def request_patrol_decisions(soc, prompt, groups, timeouts, history, block
             }
             assessments.append(assessment)
             if row and row["decision"] == "publish":
-                proposals.append({key: row[key] for key in ("ip", "timeout", "alert_ids", "reason")})
+                proposal = {key: row[key] for key in ("ip", "timeout", "alert_ids", "reason")}
+                if "timeout_reason" in row:
+                    proposal["timeout_reason"] = assessment["timeout_reason"] = row["timeout_reason"]
+                proposals.append(proposal)
     return proposals, exposed, assessments
 
 
@@ -813,7 +828,8 @@ def patrol_assessment_details(assessments):
         if confidence:
             detail += f" · уверенность по IP: {confidence}"
         references = f" Алерты: {', '.join(row['alert_ids'])}." if row.get("alert_ids") else ""
-        lines.append(f"- {row['ip']} · {detail}. {row['reason']}{references}")
+        explanation = " " + row["timeout_reason"] if row.get("timeout_reason") and row["status"] == "published" else ""
+        lines.append(f"- {row['ip']} · {detail}. {row['reason']}{explanation}{references}")
     return "\n".join(lines)
 
 
