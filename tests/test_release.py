@@ -286,7 +286,8 @@ class ReleaseTests(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, Mock
         store = POLICIES["StructuredEvidence"]()
-        cfg = {"max_total_tool_chars":48000,"max_output_tokens":4000,"preparation_model":"gpt-6-luna"}
+        cfg = {"max_total_tool_chars":48000,"max_output_tokens":4000,
+               "model":"test-analyst","preparation_model":"test-preparation"}
         usage = {"tool_errors":0}
         prep = AsyncMock(return_value=SimpleNamespace(status="completed",output_text='["events:2"]',usage=None))
         client = SimpleNamespace(responses=SimpleNamespace(create=prep))
@@ -304,6 +305,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(out["events"],events)
         prep.assert_not_called()
         out,counts = pack("get_wazuh_alerts",doc,270)
+        self.assertEqual(prep.await_args.kwargs["model"], "test-preparation")
         self.assertEqual(out["total_matches"],60)
         self.assertEqual(counts["received"]["events"],3)
         self.assertEqual(out["events"][0]["rule.id"],"2")
@@ -321,6 +323,11 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(out["top_rules"],[])
         self.assertEqual(out["top_agents"],agg["top_agents"])
         self.assertEqual(usage["preparation"]["fallbacks"],1)
+        cfg["preparation_model"] = None
+        prep.reset_mock()
+        pack("get_wazuh_alerts",doc,270)
+        prep.assert_not_called()
+        self.assertEqual(cfg["model"], "test-analyst")
         out,counts = pack("get_wazuh_alerts",{},1000)
         self.assertEqual(counts["status"],"mcp_invalid_rows")
 

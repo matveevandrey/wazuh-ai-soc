@@ -50,6 +50,7 @@ wazuh-ai-soc preview-format all
 
 ### Что где настраивается
 - /etc/wazuh-ai/config.json содержит параметры моделей, лимиты запросов и ответов, адреса MCP и Indexer, настройки Telegram, интервалы и каталог данных.
+- Поле model задаёт основную модель. Поле preparation_model независимо задаёт модель для ранжирования карточек и сводок MCP при превышении лимита. По умолчанию обе используют gpt-6.2-sol. Значение null в preparation_model отключает ранжирование.
 - credentials_file в общем конфиге указывает на файл учётных данных OpenAI, MCP, Indexer и Telegram.
 - /etc/wazuh-ai/prompts содержит инструкции режимов, ориентировки и промпт диалога Telegram при его установке.
 - /etc/wazuh-ai/known-activity содержит JSON-профили. active-response.json задаёт параметры реакции. vulnerability-feeds.json задаёт загрузку бюллетеней.
