@@ -85,7 +85,38 @@ async def check():
             Path(gateway.__file__).parent / "mcp_results.py").read_bytes():
         raise SystemExit("Версия декодера MCP отличается")
     limits = gateway.dialog_limits(CFG["telegram_dialog"])
-    deployed = json.loads(gateway.SECRET.read_bytes())["dialog"]
+    runtime = json.loads(gateway.SECRET.read_bytes())
+    deployed = runtime["dialog"]
+    expected = gateway.access_settings(CFG["telegram_access"])
+    if runtime["chat_id"] != int(CFG["telegram_chat"]) or deployed.get("telegram_access") != expected:
+        raise SystemExit("Группа или правила доступа шлюза отличаются от config.json")
+    print(gateway.access_label(expected))
+    if "--access-only" in sys.argv:
+        if expected["mode"] == "all_members":
+            from unittest.mock import AsyncMock
+            chat = runtime["chat_id"]
+            send = AsyncMock(return_value={"message_id": 8})
+            model = AsyncMock(return_value="OK")
+            event = {"message_id": 7, "from": {"id": 123}, "chat": {"type": "group", "id": chat},
+                     "text": "@bot hello"}
+            async def simulate(msg):
+                await gateway.handle({"message":msg}, send, chat, "bot", None, model, expected)
+            await simulate(event)
+            model.assert_awaited_once_with("hello", "")
+            model.reset_mock()
+            send.reset_mock()
+            await simulate(dict(event, text="/whoami@bot"))
+            send.assert_awaited_once()
+            if "all_members" not in send.await_args.args[1]["text"]:
+                raise RuntimeError("Unexpected /whoami result")
+            send.reset_mock()
+            await simulate(dict(event, chat={"id":chat-1}))
+            await simulate(dict(event, **{"from":{"id":123,"is_bot":True}}))
+            await simulate(dict(event, sender_chat={"id":chat}))
+            model.assert_not_awaited()
+            send.assert_not_awaited()
+            print("OK. Имитация обращения участника и /whoami. Чужой чат, бот и sender_chat исключены.")
+        return
     if deployed["model"] != CFG["model"]:
         raise SystemExit("Модель шлюза отличается от модели SOC")
     print("Модель Telegram", deployed["model"])

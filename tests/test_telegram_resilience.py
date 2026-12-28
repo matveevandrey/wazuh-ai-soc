@@ -179,7 +179,12 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue((root/"telegram_transport.py").is_file())
                 commands.append(cmd)
 
+            from unittest.mock import Mock
+            version = root/"VERSION"
+            version.write_text("test-before")
             def path(value):
+                if str(value) == "/opt/wazuh-ai/VERSION":
+                    return version
                 return conf if str(value) == "/etc/wazuh-ai/config.json" else Path(value)
 
             def atomic(dest, data, *args):
@@ -191,10 +196,22 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                             DIALOG_PROMPT=root/"telegram-dialog.txt", previous_listener=lambda:None,
                             atomic=atomic, run=run, ready=lambda:commands.append(("ready",))), \
                  patch.object(tempfile,"mkdtemp",return_value=str(backup)), \
-                 patch.dict("os.environ",{"SOC_TELEGRAM_ALLOWED_USER_IDS":""}):
-                gw["deploy"](gateway_stopped=True)
+                 patch.dict("os.environ",{"SOC_TELEGRAM_ALLOWED_USER_IDS":"999"}):
+                before = conf.read_bytes()
+                with patch.dict(gw["deploy"].__globals__, ready=Mock(side_effect=RuntimeError("test"))):
+                    with self.assertRaises(RuntimeError):
+                        gw["deploy"](gateway_stopped=True, access_mode="all_members", record_version=True)
+                self.assertEqual(conf.read_bytes(), before)
+                self.assertEqual(version.read_text(), "test-before")
+                self.assertFalse((root/"secret.json").exists())
+                commands.clear()
+                gw["deploy"](gateway_stopped=True, access_mode="all_members", record_version=True)
+                self.assertEqual(version.read_bytes(), (TOOLS.parent/"VERSION").read_bytes())
             saved = json.loads((root/"secret.json").read_bytes())
             self.assertNotIn("not-for-gateway",str(saved))
+            policy = json.loads(conf.read_bytes())["telegram_access"]
+            self.assertEqual(policy, gw["access_settings"]({"mode":"all_members"}))
+            self.assertEqual(saved["dialog"]["telegram_access"], policy)
             external = saved["dialog"]["external_context"]
             self.assertEqual(external["config"],cfg)
             self.assertEqual(external["token"],"test-external")

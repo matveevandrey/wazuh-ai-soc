@@ -968,9 +968,11 @@ class ReleaseTests(unittest.TestCase):
 
         dialog = AsyncMock(side_effect=answer)
         status = AsyncMock()
-        for users in ((7,), (5,), ()):
+        for users in ([7], [5], []):
+            access = module["access_settings"]({"mode":"allowlist" if users else "admins",
+                                                "allowed_users":users, "notify_denied":False})
             asyncio.run(module["handle"]({"message": message}, call, chat, username,
-                                         status, dialog, users))
+                                         status, dialog, access))
         self.assertEqual(dialog.await_count, 2)
         dialog.assert_awaited_with(question, "")
         status.assert_not_awaited()

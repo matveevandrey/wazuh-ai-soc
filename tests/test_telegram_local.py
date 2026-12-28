@@ -266,7 +266,7 @@ class Typing(unittest.IsolatedAsyncioTestCase):
                    "text": "@bot вопрос", "is_topic_message": True, "message_thread_id": 41}
         with patch.object(asyncio, "sleep", AsyncMock()) as delay:
             await asyncio.wait_for(gateway["handle"]({"message": message}, call, -10, "bot",
-                                                     None, dialog, (5,)), 2)
+                                                     None, dialog, gateway["access_settings"]({"mode":"all_members"})), 2)
         self.assertTrue(3 < delay.await_args.args[0] <= 4)
         self.assertEqual(actions, ["sendChatAction", "sendChatAction", "sendRichMessage"])
         self.assertTrue(tasks[0].done())
@@ -279,7 +279,7 @@ class Typing(unittest.IsolatedAsyncioTestCase):
         call = AsyncMock(side_effect=[gateway["TelegramError"](429), {}])
         message = {"chat": {"id": -10}, "from": {"id": 5}, "message_id": 77, "text": "@bot вопрос"}
         with self.assertLogs(gateway["LOG"], "WARNING"):
-            await gateway["handle"]({"message": message}, call, -10, "bot", None, dialog, (5,))
+            await gateway["handle"]({"message": message}, call, -10, "bot", None, dialog, gateway["access_settings"]({"mode":"all_members"}))
         self.assertEqual([a.args[0] for a in call.await_args_list], ["sendChatAction", "sendRichMessage"])
         self.assertNotIn("message_thread_id", call.await_args_list[0].args[1])
 
@@ -296,7 +296,7 @@ class Typing(unittest.IsolatedAsyncioTestCase):
             return {}
         message = {"chat": {"id": -10}, "from": {"id": 5}, "message_id": 77, "text": "@bot вопрос"}
         with self.assertLogs(gateway["LOG"], "WARNING"):
-            await gateway["handle"]({"message": message}, call, -10, "bot", None, dialog, (5,))
+            await gateway["handle"]({"message": message}, call, -10, "bot", None, dialog, gateway["access_settings"]({"mode":"all_members"}))
         self.assertTrue(tasks[0].done())
 
 

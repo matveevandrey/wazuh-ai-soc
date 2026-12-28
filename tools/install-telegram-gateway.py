@@ -136,11 +136,89 @@ HOOK = (
 )
 
 
-def sender_id(message, chat_id):
-    if message.get("chat", {}).get("id") != chat_id:
+ACCESS_MODES = {
+    "admins": "администраторы",
+    "allowlist": "пользователи из списка",
+    "admins_and_allowlist": "администраторы и пользователи из списка",
+    "all_members": "все участники группы",
+}
+
+
+def access_settings(raw):
+    if not isinstance(raw, dict) or set(raw) - {"mode", "allowed_users", "notify_denied", "log_denied"}:
+        raise ValueError("Invalid telegram_access object or unknown key")
+    mode = raw.get("mode")
+    users = raw.get("allowed_users", [])
+    if not isinstance(mode, str) or mode not in ACCESS_MODES:
+        raise ValueError("Invalid telegram_access.mode")
+    if not isinstance(users, list) or any(type(i) is not int or i <= 0 for i in users):
+        raise ValueError("Expected positive integers in telegram_access.allowed_users")
+    result = {"mode": mode, "allowed_users": sorted(set(users))}
+    for key in ("notify_denied", "log_denied"):
+        if type(raw.get(key, True)) is not bool:
+            raise ValueError("Invalid telegram_access." + key)
+        result[key] = raw.get(key, True)
+    return result
+
+
+def configured_access(config, previous, mode=None):
+    if "telegram_access" in config:
+        access = access_settings(config["telegram_access"])
+    elif "telegram_access" in previous:
+        access = access_settings(previous["telegram_access"])
+    else:
+        users = previous.get("allowed_users", [])
+        access = access_settings({"mode": "allowlist" if users else "admins", "allowed_users": users})
+    if mode is not None:
+        access = access_settings(dict(access, mode=mode))
+    return access
+
+
+def access_label(access):
+    mode = access["mode"]
+    return f"Диалог SOC AI: {ACCESS_MODES[mode]} ({mode})"
+
+
+async def dialog_allowed(call, chat_id, sender, access):
+    # Only called for personal messages in the configured group, after sender_id().
+    mode = access["mode"]
+    if mode == "all_members":
+        return True
+    listed = sender in access["allowed_users"]
+    if mode == "allowlist" or (mode == "admins_and_allowlist" and listed):
+        return listed
+    if mode not in ("admins", "admins_and_allowlist"):
+        return False
+    try:
+        admins = await call("getChatAdministrators", {"chat_id": chat_id})
+        if not isinstance(admins, list):
+            return None
+        return any(isinstance(row, dict) and isinstance(row.get("user"), dict)
+                   and row["user"].get("id") == sender for row in admins)
+    except TelegramError:
         return None
-    sender = message.get("from", {})
-    if message.get("sender_chat") or sender.get("is_bot") or not sender.get("id"):
+
+
+def log_denied(message, access, reason):
+    if not access["log_denied"]:
+        return
+    sender = message["from"]
+    name = " ".join(str(sender.get(k) or "") for k in ("first_name", "last_name")).strip()
+    def safe(value):
+        return "".join(c for c in str(value) if c.isprintable())[:128]
+    identity = {"name": safe(name), "username": safe(sender.get("username") or "")}
+    LOG.info("Telegram dialog denied mode=%s user_id=%d reason=%s sender=%s",
+             access["mode"], sender["id"], reason, json.dumps(identity, ensure_ascii=False))
+
+
+def sender_id(message, chat_id):
+    chat = message.get("chat") or {}
+    if (type(chat_id) is not int or chat_id >= 0 or chat.get("id") != chat_id
+            or chat.get("type", "group") not in ("group", "supergroup")):
+        return None
+    sender = message.get("from") or {}
+    if (message.get("sender_chat") or sender.get("is_bot") or
+            type(sender.get("id")) is not int or sender["id"] <= 0):
         return None
     return sender["id"]
 
@@ -148,7 +226,9 @@ def sender_id(message, chat_id):
 def command(message, chat_id, username):
     if sender_id(message, chat_id) is None:
         return None
-    match = re.fullmatch(r"/(ping|help|status)@([A-Za-z0-9_]+)\s*", message.get("text", ""))
+    if message.get("text", "").strip() == "/whoami":
+        return "whoami"
+    match = re.fullmatch(r"/(ping|help|status|whoami)@([A-Za-z0-9_]+)\s*", message.get("text", ""))
     if match and match[2].casefold() == username.casefold():
         return match[1]
     return None
@@ -790,13 +870,13 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
             return DIALOG_ERRORS.get(reason, "Модель не сформировала завершённый ответ. Повторите запрос.")
 
 
-def status_messages(mode, names, dialog_names):
-    title = (f"SOC AI · Wazuh MCP доступен\nРежим доступа: {mode}\n"
+def status_messages(mode, names, dialog_names, label):
+    title = (f"SOC AI · Wazuh MCP доступен\nРежим доступа: {mode}\n{label}\n"
              f"Доступно шлюзу: {len(names)}\nДоступно модели для чтения: {len(dialog_names)}")
     messages = [title]
-    for label, tools in (("Функции диалога", dialog_names),
+    for section, tools in (("Функции диалога", dialog_names),
                          ("Только в каталоге шлюза", sorted(set(names) - set(dialog_names)))):
-        for line in ["\n\n" + label] + ["\n• " + name for name in tools]:
+        for line in ["\n\n" + section] + ["\n• " + name for name in tools]:
             if len(messages[-1]) + len(line) > 3500:
                 messages.append("Wazuh MCP · продолжение списка")
             messages[-1] += line
@@ -975,11 +1055,16 @@ def exception_types(error):
     return ",".join(types)
 
 
-async def handle(update, call, chat_id, username, mcp_status, dialog=None, allowed_users=(), rich_enabled=True,
+async def handle(update, call, chat_id, username, mcp_status, dialog=None, access=None, rich_enabled=True,
                  limits=None, external_names=()):
     message = update.get("message", {})
     if "message_id" not in message:
         return
+    sender = sender_id(message, chat_id)
+    if sender is None:
+        return
+    access = access if access is not None else access_settings({"mode": "admins"})
+    label = access_label(access) if dialog else "Диалог SOC AI: выключен"
     cmd = command(message, chat_id, username)
     payload = {"chat_id": chat_id, "reply_parameters": {"message_id": message["message_id"],
                                                       "allow_sending_without_reply": True}}
@@ -988,14 +1073,13 @@ async def handle(update, call, chat_id, username, mcp_status, dialog=None, allow
         question = addressed_question(message, chat_id, username, limits["max_quote_chars"]) if dialog else None
         if question is None:
             return
-        sender = sender_id(message, chat_id)
-        if allowed_users:
-            allowed = sender in allowed_users
-        else:
-            administrators = await call("getChatAdministrators", {"chat_id": chat_id})
-            allowed = any(row.get("user", {}).get("id") == sender for row in administrators)
-        if not allowed:
-            LOG.info("Telegram dialog ignored: sender not authorized")
+        allowed = await dialog_allowed(call, chat_id, sender, access)
+        if allowed is not True:
+            log_denied(message, access, "check_failed" if allowed is None else "not_authorized")
+            if access["notify_denied"]:
+                text = ("Не удалось проверить права в Telegram. Повторите запрос позже." if allowed is None
+                        else f"У вас нет доступа к диалогу SOC AI. Проверить свой ID — /whoami@{username}")
+                await call("sendMessage", dict(payload, text=text))
             return
         if len(question[0]) > limits["max_question_chars"]:
             replies = [f"Сократите запрос до {limits['max_question_chars']} символов."]
@@ -1029,22 +1113,26 @@ async def handle(update, call, chat_id, username, mcp_status, dialog=None, allow
             else:
                 await send_dialog_reply(call, payload, reply, rich_enabled)
                 return
+    elif cmd == "whoami":
+        allowed = await dialog_allowed(call, chat_id, sender, access) if dialog else False
+        state = {True: "разрешён", False: "закрыт", None: "не удалось проверить права"}[allowed]
+        replies = [f"Ваш Telegram ID: {sender}\n{label}\nДоступ к аналитику: {state}"]
     elif cmd == "ping":
         replies = ["SOC AI на связи."]
     elif cmd == "help":
-        replies = [f"/ping@{username} — связь с ботом\n/status@{username} — права и функции Wazuh MCP"]
+        replies = [f"/whoami@{username} — ваш ID и доступ к аналитику\n/ping@{username} — связь с ботом\n/status@{username} — права и функции Wazuh MCP"]
         if dialog:
-            replies.append(f"Для вопроса напишите @{username} и текст или ответьте на сообщение бота.")
+            replies[0] += f"\nДля вопроса напишите @{username} и текст или ответьте на сообщение бота."
     else:
         try:
             mode, names, dialog_names = await asyncio.wait_for(mcp_status(), timeout=12)
-            replies = status_messages(mode, names, dialog_names if dialog else [])
+            replies = status_messages(mode, names, dialog_names if dialog else [], label)
             if dialog and external_names:
                 replies.append("External Context · чтение по запросу\n" +
                                "\n".join("• " + name for name in sorted(external_names)))
         except Exception as error:
             LOG.warning("MCP status check failed (%s)", type(error).__name__)
-            replies = ["SOC AI на связи. Проверка Wazuh MCP не завершилась."]
+            replies = ["SOC AI на связи. Проверка Wazuh MCP не завершилась.\n" + label]
     for reply in replies:
         await call("sendMessage", {**payload, "text": reply})
 
@@ -1071,7 +1159,7 @@ async def receive(upstream, token_provider):
                 external_names = tuple(source.cfg["endpoints"])
                 LOG.info("External context ready tools=%d",len(external_names))
         dialog = partial(answer_dialog, upstream, token_provider, settings) if settings else None
-        allowed_users = frozenset(settings.get("allowed_users", [])) if settings else frozenset()
+        access = access_settings(settings["telegram_access"]) if settings else None
         rich_enabled = settings.get("rich_enabled", True) if settings else True
     except (OSError, KeyError, TypeError, ValueError) as error:
         LOG.error("Telegram commands configuration unavailable (%s)", type(error).__name__)
@@ -1099,7 +1187,7 @@ async def receive(upstream, token_provider):
                     "offset": offset, "timeout": 25 if ready else 0, "allowed_updates": ["message"],
                 }, timeout=35)
                 if not ready:
-                    LOG.info("Telegram commands ready: @%s", username)
+                    LOG.info("Telegram commands ready: @%s access=%s", username, access["mode"] if access else "off")
                     ready = True
             except TelegramError as error:
                 if error.code == 401:
@@ -1112,7 +1200,7 @@ async def receive(upstream, token_provider):
                 offset = max(offset, update["update_id"] + 1)
                 try:
                     await handle(update, call, chat_id, username,
-                                 partial(list_mcp, upstream, token_provider), dialog, allowed_users,
+                                 partial(list_mcp, upstream, token_provider), dialog, access,
                                  rich_enabled, limits, external_names)
                 except TelegramError as error:
                     LOG.warning("Telegram command reply failed (%s)", error.code)
@@ -1219,7 +1307,7 @@ def ready():
     raise ValueError("Telegram polling did not start. Stop any other poller and retry.")
 
 
-def deploy(*, gateway_stopped=False):
+def deploy(*, gateway_stopped=False, access_mode=None, record_version=False):
     """The combined updater can stage files with the gateway explicitly stopped."""
     import signal
 
@@ -1240,19 +1328,15 @@ def deploy(*, gateway_stopped=False):
                                      (not SECRET.is_file() or SECRET.stat().st_uid != 0)):
         raise ValueError(f"Unexpected installation path: {SECRET}")
     existing = json.loads(SECRET.read_bytes()).get("dialog", {}) if SECRET.is_file() else {}
-    allowed_users = existing.get("allowed_users", [])
-    if "SOC_TELEGRAM_ALLOWED_USER_IDS" in os.environ:
-        raw_users = os.environ["SOC_TELEGRAM_ALLOWED_USER_IDS"].strip()
-        if raw_users and not re.fullmatch(r"[1-9][0-9]*(?:\s*,\s*[1-9][0-9]*)*", raw_users):
-            raise ValueError("SOC_TELEGRAM_ALLOWED_USER_IDS must contain comma-separated Telegram user IDs")
-        allowed_users = sorted({int(value) for value in raw_users.split(",")}) if raw_users else []
+    access = configured_access(config, existing, access_mode)
+    print(access_label(access))
     model = config.get("model")
     openai_key = creds.get("openai_api_key")
     if not isinstance(model, str) or not model.strip() or not isinstance(openai_key, str) or not openai_key.strip():
         raise ValueError("Configure the SOC OpenAI model and credentials first")
     dialog_settings = {"openai_api_key": openai_key, "model": model, "limits": limits, "batch_mcp": batch,
                        "reasoning_effort": config.get("reasoning_effort"),
-                       "allowed_users": allowed_users, "rich_enabled": config.get("telegram_rich_enabled", True)}
+                       "telegram_access": access, "rich_enabled": config.get("telegram_rich_enabled", True)}
     source = GATEWAY.read_text(encoding="utf-8")
     if not all(anchor in source for anchor in ("app = Starlette(", "lifespan=lifespan", "async def internal_token()")):
         raise ValueError("Unrecognized Wazuh MCP gateway")
@@ -1296,7 +1380,13 @@ def deploy(*, gateway_stopped=False):
     }
     if prompt is not None:
         files[DIALOG_PROMPT] = (prompt, 0o600)
-    if config.get("telegram_dialog") != limits or config.get("batch_mcp") != batch:
+    if record_version:
+        version = Path("/opt/wazuh-ai/VERSION")
+        files[version] = ((Path(__file__).resolve().parents[1] / "VERSION").read_bytes(),
+                          stat.S_IMODE(version.stat().st_mode))
+    if (config.get("telegram_dialog") != limits or config.get("batch_mcp") != batch
+            or config.get("telegram_access") != access):
+        config["telegram_access"] = access
         config["telegram_dialog"] = limits
         config["batch_mcp"] = batch
         files[conf] = ((json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode(),
@@ -1374,14 +1464,19 @@ def deploy(*, gateway_stopped=False):
 
 
 if __name__ == "__main__":
+    import argparse
     import fcntl
 
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--access-mode", choices=ACCESS_MODES, help="Set telegram_access.mode in config.json")
+    parser.add_argument("--record-version", action="store_true", help="Record a gateway-only release in SOC VERSION")
+    args = parser.parse_args()
     os.umask(0o077)
     try:
         if os.geteuid() != 0:
             raise ValueError("Run as root")
         with Path("/run/wazuh-ai-blocklist-install.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            deploy()
+            deploy(access_mode=args.access_mode, record_version=args.record_version)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         sys.exit(f"ERROR: {error}")
