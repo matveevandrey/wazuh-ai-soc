@@ -69,7 +69,7 @@ async def recover(session, name, args, schema, cfg, timeout, deadline, decode, s
     if not remaining or capacity < 1:
         return None
 
-    async def page(params):
+    async def page(params, *, initial=False):
         nonlocal remaining
         while remaining and time.monotonic() < deadline:
             remaining -= 1
@@ -83,6 +83,12 @@ async def recover(session, name, args, schema, cfg, timeout, deadline, decode, s
                     return None
                 params = dict(params, limit=max(minimum, params["limit"] // 2))
                 continue
+            # A smaller, intact inventory page retains scope, pagination and failures.
+            # Rebuilding only the row array would silently lose those guarantees.
+            data = obj.get("data") if isinstance(obj, dict) else None
+            if initial and isinstance(data, dict) and (
+                    "coverage" in data or "page" in obj or "affected_agents" in data):
+                return obj
             found = list(tables(obj))
             if len(found) != 1 or found[0][3]:
                 return None
@@ -92,9 +98,9 @@ async def recover(session, name, args, schema, cfg, timeout, deadline, decode, s
             return path, rows, total
         return None
 
-    probe = await page(dict(args, limit=max(minimum, min(capacity, size // 2))))
-    if not probe:
-        return None
+    probe = await page(dict(args, limit=max(minimum, min(capacity, size // 2))), initial=True)
+    if not probe or isinstance(probe, dict):
+        return probe
     path, rows, total = probe
     parts = path.split(".")[1:]
     if not parts or not all(k.isidentifier() for k in parts):

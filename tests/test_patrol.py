@@ -39,7 +39,8 @@ class PatrolTests(unittest.TestCase):
         stub = SimpleNamespace(AsyncOpenAI=None,ClientSession=None,streamablehttp_client=None)
         with patch.dict(sys.modules, {"openai":stub,"httpx":stub,"mcp":stub,
                                       "mcp.client.streamable_http":stub}):
-            analyst = runpy.run_path(str(RUNTIME/"analyst.py"))
+            with patch.object(sys, "path", [str(RUNTIME), *sys.path]):
+                analyst = runpy.run_path(str(RUNTIME/"analyst.py"))
         analyze = analyst["analyze"]
         session, transport, api = MagicMock(), MagicMock(), MagicMock()
         transport.__aenter__.return_value = (None,None)

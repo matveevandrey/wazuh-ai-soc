@@ -212,7 +212,8 @@ class External(unittest.IsolatedAsyncioTestCase):
                  "mcp.client.streamable_http":NS(streamablehttp_client=streams),
                  "httpx":NS(), "telegram_local":local, "telegram_batch":telegram_batch}
         with patch.dict(sys.modules,mocks), patch.object(ext.Context,"read",side_effect=fixture):
-            module = runpy.run_path(str(APP/"analyst.py"))
+            with patch.object(sys, "path", [str(APP), *sys.path]):
+                module = runpy.run_path(str(APP/"analyst.py"))
             analyze = module["analyze"]
             session.__aenter__.return_value = session
             create.side_effect = [ask,done]

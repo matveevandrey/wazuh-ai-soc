@@ -392,14 +392,22 @@ if Path(__file__).name == "install-telegram-gateway.py":
     import runpy
     storage_limit = runpy.run_path(str(Path(__file__).with_name("telegram_local.py")))["storage_limit"]
     _decoder = runpy.run_path(str(Path(__file__).resolve().parents[1] / "rootfs/opt/wazuh-ai/mcp_results.py"))
+    INVENTORY = _decoder["INVENTORY"]
+    inventory_guidance = _decoder["inventory_guidance"]
+    inventory_summary = _decoder["inventory_summary"]
+    redact_inventory = _decoder["redact_inventory"]
     Truncated, decode_evidence, decode_reply = (_decoder[k] for k in ("Truncated", "unpack", "decode_reply"))
 else:
     from telegram_local import storage_limit
     from mcp_results import Truncated, unpack as decode_evidence, decode_reply
+    from mcp_results import INVENTORY, inventory_guidance, inventory_summary, redact_inventory
+
+READ_TOOLS.update(INVENTORY)
 
 
-def batch_evidence(reply):
-    return clean_evidence(decode_reply(reply))
+def batch_evidence(reply, tool=None):
+    value = clean_evidence(decode_reply(reply))
+    return redact_inventory(value) if tool in INVENTORY else value
 
 
 async def read_result(session, permitted, item, remaining, local=None, *,
@@ -440,12 +448,16 @@ async def read_result(session, permitted, item, remaining, local=None, *,
         if issues:
             LOG.warning("Telegram MCP partial tool=%s dialog=%s", item.name, dialog_id)
         cleaned = clean_evidence(evidence)
+        if item.name in INVENTORY:
+            cleaned = redact_inventory(cleaned)
         output = json.dumps(cleaned, ensure_ascii=False)
         if local is not None:
             index = local.add(item.name, cleaned)
             local.log_storage(LOG, dialog_id, batch or DEFAULT_BATCH)
             if index:
                 summary = {"local_tables": index}
+                if item.name in INVENTORY:
+                    summary["inventory"] = inventory_summary(cleaned)
                 if issues:
                     summary.update(partial=True, mcp_issues=issues)
                 cfg = batch or DEFAULT_BATCH
@@ -636,7 +648,8 @@ async def dialog_tool(session, permitted, item, budget, local, local_api, limits
                 return "Серии запросов отключены."
             q = json.loads(item.arguments)
             return await telegram_batch.execute(
-                session, dialog_tools(permitted), q, local, batch, budget, batch_evidence,
+                session, dialog_tools(permitted), q, local, batch, budget,
+                lambda reply: batch_evidence(reply, q["tool"]),
                 deadline, LOG, dialog_id, phase, number)
         except local_api.QueryError as error:
             LOG.info("Telegram batch rejected dialog=%s phase=%s round=%s reason=query_error detail=%s",
@@ -731,6 +744,9 @@ async def answer_dialog(upstream, token_provider, settings, question, context):
     async with open_mcp(upstream, token_provider, transport_timeout, batch, dialog_id, deadline) as (session, _):
         entries = await catalog(session)
         permitted = dialog_tools(entries)
+        guidance = inventory_guidance(permitted)
+        if guidance:
+            settings = {**settings, "instructions": settings["instructions"] + guidance}
         definitions = [
             {"type": "function", "name": name, "description": tool.description or "",
              "parameters": tool.inputSchema, "strict": False}

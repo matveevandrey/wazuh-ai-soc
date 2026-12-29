@@ -301,10 +301,10 @@ class Typing(unittest.IsolatedAsyncioTestCase):
 
 
 class Rounds(unittest.TestCase):
-    def run_dialog(self, question, responses, limits=None, evidence=None):
+    def run_dialog(self, question, responses, limits=None, evidence=None, catalog=None):
         session = AsyncMock()
         tool = NS(name="get_wazuh_alerts", description="Events", inputSchema={"type": "object"})
-        session.list_tools.return_value = NS(tools=[tool], nextCursor=None)
+        session.list_tools.return_value = NS(tools=catalog or [tool], nextCursor=None)
         session.call_tool.return_value = NS(isError=False, structuredContent=evidence or {"n": 1})
 
         @asynccontextmanager
@@ -338,6 +338,26 @@ class Rounds(unittest.TestCase):
     def tool():
         return NS(status="completed", output=[NS(type="function_call", name="get_wazuh_alerts",
                                                 arguments="{}", call_id="abc")])
+
+    def test_live_inventory_subset_in_dialog(self):
+        name = "search_service_inventory"
+        schema = {"type": "object", "properties": {"service_id": {"type": "string"}}}
+        permitted = NS(name=name, description="Service inventory", inputSchema=schema)
+        denied = NS(name="get_agent_os", annotations=NS(readOnlyHint=False))
+        call = self.tool()
+        call.output[0].name = name
+        call.output[0].arguments = '{"service_id":"example"}'
+        data = {"data": {"services": [{"agent_id":"123"}], "total_matches":1,
+                         "coverage":{"agents_with_inventory":1, "agents_in_scope":2, "agents_without_inventory":1}}}
+        self.run_dialog("inventory", [call, self.text("draft"), review(coverage="partial"), self.text("result")],
+                        catalog=[permitted, denied], evidence=data)
+        self.assertEqual([t["name"] for t in self.calls[0]["tools"]], [name])
+        self.assertEqual(self.calls[0]["tools"][0]["parameters"], schema)
+        self.assertIn("service_id", self.calls[0]["instructions"])
+        self.assertNotIn(denied.name, self.calls[0]["instructions"])
+        self.assertIn("agents_without_inventory", str(self.calls[1]["input"]))
+        self.assertIn("query_mcp_result", [t["name"] for t in self.calls[1]["tools"]])
+        self.session.call_tool.assert_awaited_once()
 
     def test_review_timeout_uses_evidence_without_draft(self):
         result = self.run_dialog("q",[self.tool(),self.text("private-draft"),asyncio.TimeoutError(),

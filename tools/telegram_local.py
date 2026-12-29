@@ -70,9 +70,16 @@ def tables(obj, path="$", depth=0, incomplete=False):
     if not isinstance(obj, dict) or depth >= 6:
         return
     incomplete = incomplete or any(obj.get(k) for k in ("truncated", "partial", "cves_truncated", "error", "total_failed_items", "failed_items"))
+    coverage = obj.get("coverage")
+    if obj.get("matches_without_version") or (isinstance(coverage, dict) and coverage.get("agents_without_inventory")):
+        incomplete = True
+    page = obj.get("page")
+    if isinstance(page, dict) and page.get("has_more"):
+        incomplete = True
     for key, value in obj.items():
         if (isinstance(value, list) and (value or key == "affected_items" or
-                (key == "groups" and "total_groups" in obj)) and all(isinstance(r, dict) for r in value)):
+                (key in ("services", "processes", "packages") and "total_matches" in obj) or
+                (key == "groups" and ("total_groups" in obj or "group_by" in obj))) and all(isinstance(r, dict) for r in value)):
             total = None
             if key == "affected_items":
                 total = obj.get("total_affected_items")
@@ -84,9 +91,10 @@ def tables(obj, path="$", depth=0, incomplete=False):
                 total = obj["total_events"]
             elif key == "entities" and "entities_found" in obj:
                 total = obj["entities_found"]
-            elif key in ("items", "results", "events", "alerts", "agents", "vulnerabilities", "packages", "data"):
+            elif key in ("items", "results", "events", "alerts", "agents", "vulnerabilities", "packages", "services", "processes", "data"):
                 total = obj.get("total_matches", obj.get("total"))
-            yield f"{path}.{key}", value, total, incomplete
+            more = key in ("services", "processes", "packages", "groups") and obj.get("has_more")
+            yield f"{path}.{key}", value, total, incomplete or bool(more)
         elif isinstance(value, dict):
             yield from tables(value, f"{path}.{key}", depth + 1, incomplete)
 

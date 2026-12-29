@@ -6,6 +6,7 @@ import logging
 
 import httpx
 
+from mcp_results import INVENTORY, fit_inventory, inventory_guidance, redact_inventory, unpack
 from openai import AsyncOpenAI
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
@@ -60,6 +61,9 @@ TOOLS = {
         "get_wazuh_vulnerability_summary"
     }
 }
+
+for mode_tools in TOOLS.values():
+    mode_tools.update(INVENTORY)
 
 SECRET_FIELDS = re.compile(
     r"password|passwd|secret|token|api.?key|"
@@ -170,7 +174,7 @@ def bounded_tool_text(text, per_call, remaining):
     return text[:cap-len(marker)] + marker, "+".join(limits)
 
 
-def prepare_tool_result(payload, per_call, remaining):
+def prepare_tool_result(payload, per_call, remaining, *, inventory=False):
     def serialize(value):
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
@@ -179,11 +183,20 @@ def prepare_tool_result(payload, per_call, remaining):
     raw, issues, cut = inspect_payload(payload)
     if cut is not None:
         payload = {"partial": True, "mcp_issues": issues, "retry_with_smaller_query": True}
+    elif inventory:
+        payload = unpack(raw, payload.get("structuredContent"))
+        if issues:
+            payload = dict(payload, partial=True, mcp_issues=issues)
     elif issues:
         payload = {"partial": True, "mcp_issues": issues, **payload,
                    "content": [{"type": "text", "text": raw}]}
-    cleaned = serialize(clean(payload, string_limit=None))
+    value = clean(payload, string_limit=None)
+    if inventory:
+        value = redact_inventory(value)
+    cleaned = serialize(value)
     result, limit = bounded_tool_text(cleaned, per_call, remaining)
+    if inventory and limit != "none":
+        result = fit_inventory(value, min(per_call, remaining))
     return result, raw_chars, len(cleaned), limit
 
 
@@ -265,6 +278,7 @@ async def check(creds):
                 )
 
             print("MCP tools:", len(tools))
+            print("MCP inventory available:", ", ".join(sorted(names.intersection(INVENTORY))) or "—")
 
     async with AsyncOpenAI(
         api_key=creds["openai_api_key"],
@@ -370,6 +384,7 @@ async def analyze(
                     "No allowed tools available"
                 )
 
+            instructions += inventory_guidance(allowed)
             if "get_agent_packages" in allowed:
                 instructions += (
                     "\nПри оценке применимости CVE к конкретному узлу проверь нужный пакет "
@@ -563,6 +578,14 @@ async def analyze(
                                 page_limit = cfg.get("max_mcp_page_size", 50)
                                 if type(page_limit) is not int or page_limit < 1:
                                     raise ValueError("Invalid max_mcp_page_size")
+                                if backend_name in INVENTORY and backend_name in allowed:
+                                    props = allowed[backend_name].inputSchema.get("properties", {})
+                                    if "limit" in props:
+                                        spec = props["limit"]
+                                        default = spec.get("default")
+                                        maximum = spec.get("maximum")
+                                        cap = min(v for v in (page_limit, default, maximum) if type(v) is int and v > 0)
+                                        arguments.setdefault("limit", cap)
                                 for key in ("limit", "size"):
 
                                     if isinstance(
@@ -610,7 +633,8 @@ async def analyze(
                                         )
                                     else:
                                         result, raw_chars, cleaned_chars, limit = prepare_tool_result(
-                                            payload, per_call, remaining
+                                            payload, per_call, remaining,
+                                            inventory=backend_name in INVENTORY and not tool_error,
                                         )
                             except Exception as exc:
                                 usage["tool_errors"] += 1
