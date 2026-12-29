@@ -59,7 +59,7 @@ class External(unittest.IsolatedAsyncioTestCase):
             self.assertIn(install["CONF"]/key,payload)
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name).resolve()
-            (folder/"VERSION").write_text("1.26.1-dev")
+            (folder/"VERSION").write_text("1.30.0-dev")
             (folder/"analyst.py").write_text("old")
             (folder/"config.json").write_text('{"credentials_file":"credentials.json"}')
             (folder/"credentials.json").write_text('{"existing":"preserved"}')
@@ -82,6 +82,64 @@ class External(unittest.IsolatedAsyncioTestCase):
                 args.base_url = "https://other.invalid/"
                 with self.assertRaises(RuntimeError):
                     build(args)
+
+    def test_init_scope_preserves_config_and_repeat(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name).resolve()
+            (folder/"VERSION").write_text("1.30.0-dev")
+            (folder/"config.json").write_text('{"credentials_file":"credentials.json"}')
+            (folder/"credentials.json").write_text(json.dumps({ext.TOKEN:TOKEN}))
+            original = settings()["config"]
+            original.pop("client_scope")
+            original["instructions"] = "custom"
+            (folder/ext.CONFIG).write_text(json.dumps(original))
+            mapping = settings()["mapping"]
+            mapping["network"].pop("client_id")
+            mapping["device"]["name"] = "custom_name"
+            (folder/ext.MAPPING).write_text(json.dumps(mapping))
+            args = NS(init_client_scope=True,token_file=None,base_url=None,hostname=None)
+            build = UPDATE["build"]
+            with patch.dict(build.__globals__,CONF=folder,APP=folder,regular=lambda path,*a:path.stat()):
+                files, _, snapshot, _ = build(args)
+                self.assertEqual(snapshot["mapping"],mapping)
+                self.assertEqual(snapshot["config"],dict(original,client_scope=settings()["config"]["client_scope"]))
+                self.assertEqual(files[folder/"credentials.json"],(folder/"credentials.json").read_bytes())
+                custom = snapshot["config"]
+                custom["client_scope"]["query_parameters"] = {HOST:"account"}
+                (folder/ext.CONFIG).write_text(json.dumps(custom))
+                self.assertEqual(build(args)[2]["config"],custom)
+
+    def test_gateway_refresh_and_rollback(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name).resolve()
+            adapter = folder/"external_context.py"
+            secret = folder/"telegram.json"
+            adapter.write_bytes(b"previous")
+            previous = dict(chat_id=42, dialog=dict(limits={"n":1}, model="m",external_context={"old":True}))
+            secret.write_bytes(json.dumps(previous).encode())
+            run = Mock()
+            gateway = dict(gw=dict(GATEWAY=folder/"gateway.py",SECRET=secret,UNIT="telegram"),
+                           run=run,check_services=Mock())
+            update = UPDATE["update_gateway"]
+            apply = UPDATE["soc"]["apply"]
+            def stage(paths,verify):
+                return apply(paths,verify,parent=folder)
+            def failure():
+                raise RuntimeError("simulated")
+            with patch.dict(update.__globals__,regular=lambda path,*a:path.stat(),gateway=gateway,
+                            soc={"apply":stage}), patch.dict(apply.__globals__,
+                            replace=lambda path,content,info:path.write_bytes(content)):
+                with self.assertRaisesRegex(RuntimeError,"simulated"):
+                    update(self.payload,failure)
+                self.assertEqual(adapter.read_bytes(),b"previous")
+                self.assertEqual(json.loads(secret.read_bytes()),previous)
+                self.assertEqual(run.call_count,2)
+                update(self.payload,lambda:None)
+                deployed = json.loads(secret.read_bytes())
+                self.assertEqual(deployed["dialog"].pop("external_context"),self.payload)
+                previous["dialog"].pop("external_context")
+                self.assertEqual(deployed,previous)
+                self.assertTrue(all(call.args==("systemctl","restart","telegram") for call in run.call_args_list))
 
     def test_optional(self):
         self.assertIsNone(ext.bundle({},CONF))
@@ -129,8 +187,119 @@ class External(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out,{"status":"ambiguous","total":2})
         self.assertFalse(self.c.clients)
         out = await self.c.fetch(IP,dict(ip="192.0.2.1",client_id="7"))
+        self.assertEqual(out, {"status":"client_mismatch"})
+        self.assertFalse(self.c.clients)
+        self.c.read.assert_called_with("GetDeviceInfoByIP/192.0.2.1?id=7")
+        self.c.read.return_value = ("ok",[DEVICE])
+        out = await self.c.fetch(IP,dict(ip="192.0.2.1",client_id="7"))
         self.assertEqual(out["items"][0]["uuid"],"id-1")
+        self.c.read.return_value = ("ok",[DEVICE,dict(DEVICE,ClientID="008",UUID="id-2")])
         self.assertEqual((await self.c.fetch(DEVICES,dict(client_id="7")))["status"],"client_mismatch")
+
+    async def test_scoped_queries_in_every_mode(self):
+        for mode in ext.MODES:
+            c = ext.Context(mode, **settings())
+            c.read = Mock(side_effect=fixture)
+            self.assertEqual((await c.fetch(HOST, dict(hostname="host.test", same_client=True)))["status"],
+                             "client_required")
+            c.read.assert_not_called()
+            self.assertEqual((await c.fetch(HOST, dict(hostname="host.test")))["status"],"ok")
+            c.read.assert_called_with("GetDeviceInfoByHostname/host.test")
+            await c.fetch(IP, dict(ip="192.0.2.2", same_client=True))
+            c.read.assert_called_with("GetDeviceInfoByIP/192.0.2.2?id=007")
+            await c.fetch(HOST, dict(hostname="host.test", client_id="007"))
+            c.read.assert_called_with("GetDeviceInfoByHostname/host.test?id=007")
+            await c.fetch(IP, dict(ip="192.0.2.2", client_id="007"))
+            self.assertEqual(c.read.call_count,3)
+            await c.fetch(IP, dict(ip="192.0.2.2"))
+            c.read.assert_called_with("GetDeviceInfoByIP/192.0.2.2")
+            await c.fetch(NETWORKS, dict(client_id="007"))
+            c.read.assert_called_with("GetClientNetworksByID/007")
+
+    async def test_ambiguity_and_cache_isolation(self):
+        other = dict(DEVICE,ClientID="008",UUID="id-2")
+        self.c.read = Mock(side_effect=[("ok",[DEVICE,other]), ("ok",[DEVICE]), ("ok",[]),
+                                      ("ok",[other]), ("ok",[other,dict(other,UUID="id-3")])])
+        query = {"hostname":"host.test"}
+        self.assertEqual(await self.c.fetch(HOST,query),{"status":"ambiguous","total":2})
+        self.assertFalse(self.c.clients)
+        self.assertEqual((await self.c.fetch(HOST,dict(query,client_id="007")))["items"][0]["uuid"],"id-1")
+        self.assertEqual((await self.c.fetch(HOST,dict(query,client_id="99")))["status"],"not_found")
+        self.assertEqual((await self.c.fetch(HOST,dict(query,client_id="008")))["items"][0]["uuid"],"id-2")
+        self.assertEqual((await self.c.fetch(HOST,dict(query,same_client=True)))["status"],"client_required")
+        self.assertEqual((await self.c.fetch(IP,dict(ip="192.0.2.1",client_id="008")))["status"],"ambiguous")
+        self.assertEqual(self.c.requests,5)
+
+    async def test_configurable_query_and_local_only(self):
+        opts = dict(query_parameters={HOST:"account"},reuse_confirmed_client=False)
+        c = ext.Context("telegram", **settings(client_scope=opts,numeric_client_ids=False))
+        c.read = Mock(return_value=("ok",[dict(DEVICE,ClientID="org_1")]))
+        await c.fetch(HOST,dict(hostname="host.test",client_id="org_1"))
+        c.read.assert_called_with("GetDeviceInfoByHostname/host.test?account=org_1")
+        c.read.return_value = ("ok",[DEVICE,dict(DEVICE,ClientID="org_1",UUID="id-2")])
+        data = await c.fetch(IP,dict(ip="192.0.2.2",client_id="org_1"))
+        self.assertEqual(data["items"][0]["uuid"],"id-2")
+        c.read.assert_called_with("GetDeviceInfoByIP/192.0.2.2")
+        self.assertNotIn("same_client",c.definitions[0]["parameters"]["properties"])
+        self.assertEqual((await c.fetch(IP,dict(ip="192.0.2.2",same_client=True)))["status"],
+                         "invalid_input_or_response")
+        self.assertEqual(c.requests,2)
+
+    async def test_reserved_identifiers_and_network_scope(self):
+        self.c.read = Mock(return_value=("ok",[dict(DEVICE, ClientID=0)]))
+        out = await self.c.fetch(HOST,dict(hostname="host.test"))
+        self.assertEqual(out["status"],"unassigned_client")
+        self.assertNotIn("client_id", out["items"][0])
+        self.assertFalse(self.c.clients)
+        for name in (NETWORKS, CLIENT, DEVICES, IP, HOST):
+            key = ext.TOOLS[name][0]
+            args = {"client_id":"000"}
+            if key != "client_id":
+                args[key] = "192.0.2.1" if name==IP else "host.test"
+            self.assertEqual((await self.c.fetch(name,args))["status"],"unassigned_client")
+        self.assertEqual(self.c.read.call_count,1)
+        c = ext.Context("telegram", **settings(client_scope={"unassigned_ids":[]}))
+        c.read = Mock(return_value=("ok",[dict(DEVICE,ClientID=0)]))
+        self.assertEqual((await c.fetch(HOST,dict(hostname="host.test")))["items"][0]["client_id"],"0")
+        c.read.return_value = ("ok",[{"ClientID":8,"IP":"192.0.2.0/24"}])
+        self.assertEqual(await c.fetch(NETWORKS,dict(client_id="7")),{"status":"client_mismatch"})
+
+    async def test_empty_aliases_optional_and_errors(self):
+        args = {"hostname":"host.test","client_id":"7"}
+        self.c.read = Mock(return_value=("ok","[]"))
+        self.assertEqual((await self.c.fetch(HOST,args))["status"],"invalid_input_or_response")
+        c = ext.Context("telegram", **settings(client_scope={"empty_array_aliases":["[]","{}",""]}))
+        c.read = Mock(side_effect=[("ok","[]"),("ok","{}"),("ok",""),("ok",{}),("http_400",None)])
+        with self.assertLogs("external-context","WARNING") as logs:
+            for _ in range(3):
+                self.assertEqual((await c.fetch(HOST,args))["status"],"not_found")
+        self.assertEqual(len(logs.output),3)
+        self.assertEqual((await c.fetch(HOST,args))["status"],"invalid_input_or_response")
+        self.assertEqual((await c.fetch(HOST,args))["status"],"http_400")
+
+    async def test_untrusted_scope_parameters(self):
+        for opts in ({"query_parameters":{HOST:"id&auth"}},{"query_parameters":{CLIENT:"id"}},
+                     {"unassigned_ids":[0]}, {"reuse_confirmed_client":"true"},
+                     {"empty_array_aliases":["unavailable"]},{"incorrect":True}):
+            with self.assertRaises(ValueError):
+                ext.Context("telegram", **settings(client_scope=opts))
+        for kw in (dict(client_id="7&id=8"),dict(same_client=True,client_id="7"),dict(same_client="true")):
+            out = await self.c.fetch(HOST, dict(hostname="host.test", **kw))
+            self.assertEqual(out["status"],"invalid_input_or_response")
+        self.c.read.assert_not_called()
+
+    async def test_extended_probe(self):
+        def read(path):
+            if path.endswith("?id=9"):
+                return "ok", []
+            if path.endswith("/other.test"):
+                return "ok", [dict(DEVICE,NetworkName="other.test",ClientID="0")]
+            return fixture(path)
+        with patch.object(ext.Context,"read",side_effect=read):
+            await UPDATE["probe"](self.payload,"host.test","192.0.2.1","9","other.test")
+        with patch.object(ext.Context,"read",side_effect=fixture):
+            with self.assertRaisesRegex(RuntimeError,"negative control"):
+                await UPDATE["probe"](self.payload,"host.test","192.0.2.1","9")
 
     async def test_mapping_and_cache(self):
         payload = settings(page_size=2)
@@ -203,6 +372,8 @@ class External(unittest.IsolatedAsyncioTestCase):
             yield session,"test"
         call = NS(type="function_call",name=HOST,arguments='{"hostname":"host.test"}',call_id="test")
         ask = NS(usage=None,status="completed",output=[call],output_text="")
+        linked = NS(usage=None,status="completed",output_text="",output=[NS(type="function_call",name=IP,
+                    arguments='{"ip":"192.0.2.1","same_client":true}',call_id="linked")])
         done = NS(usage=None,status="completed",output=[],output_text="done")
         client = AsyncMock()
         client.__aenter__.return_value = client
@@ -211,29 +382,32 @@ class External(unittest.IsolatedAsyncioTestCase):
                  "mcp":NS(ClientSession=lambda *a:session),
                  "mcp.client.streamable_http":NS(streamablehttp_client=streams),
                  "httpx":NS(), "telegram_local":local, "telegram_batch":telegram_batch}
-        with patch.dict(sys.modules,mocks), patch.object(ext.Context,"read",side_effect=fixture):
+        with patch.dict(sys.modules,mocks), patch.object(ext.Context,"read",side_effect=fixture) as read:
             with patch.object(sys, "path", [str(APP), *sys.path]):
                 module = runpy.run_path(str(APP/"analyst.py"))
             analyze = module["analyze"]
             session.__aenter__.return_value = session
-            create.side_effect = [ask,done]
+            create.side_effect = [ask,linked,done]
             cfg = json.loads((CONF/"config.json").read_bytes())
             credentials = {ext.TOKEN:TOKEN, "model":"fixture","mcp_url":"http://local","openai_api_key":"test"}
             with patch.dict(analyze.__globals__,get_token=AsyncMock(return_value="t")), \
                     patch.object(ext,"bundle",return_value=self.payload):
                 text, usage = await analyze("patrol",{},"test",cfg,credentials)
-            self.assertEqual((text,usage["external_calls"]),("done",1))
+            self.assertEqual((text,usage["external_calls"]),("done",2))
+            read.assert_called_with("GetDeviceInfoByIP/192.0.2.1?id=007")
             self.assertIn("host.test",str(create.call_args.kwargs["input"]))
             self.assertNotIn(TOKEN,str(create.await_args_list))
             create.reset_mock()
             checks = dict(scope="ok",coverage="ok",consistency="ok",summary="review")
             review = NS(usage=None,status="completed",output=[],output_text=json.dumps(checks))
-            create.side_effect = [ask,done,review,done]
+            create.side_effect = [ask,linked,done,review,done]
             answer = GW["answer_dialog"]
             with patch.dict(answer.__globals__,open_mcp=opened):
                 result = await answer("",None,dict(external_context=self.payload,model="example",
                                       openai_api_key="test",instructions="test"),"question",None)
             self.assertEqual(result,"done")
+            read.assert_called_with("GetDeviceInfoByIP/192.0.2.1?id=007")
+            self.assertEqual(read.call_count,4)
             self.assertIn("id-1",str(create.call_args.kwargs["input"]))
             self.assertNotIn(TOKEN,str(create.await_args_list))
             session.call_tool.assert_not_awaited()

@@ -12,6 +12,16 @@
   "preview_rows": 3,
   "max_field_chars": 256,
   "numeric_client_ids": true,
+  "client_scope": {
+    "query_parameters": {
+      "get_device_by_hostname": "id",
+      "get_device_by_ip": "id"
+    },
+    "unassigned_ids": ["0"],
+    "reuse_confirmed_client": true,
+    "empty_array_aliases": [],
+    "instructions": "Для поиска связанного устройства того же клиента укажи подтверждённый client_id либо same_client=true, если этот параметр доступен и в текущем анализе определён ровно один клиент. Для независимого поиска не переноси привязку. При ambiguous или client_required уточни клиента, не выбирай первую запись. При client_mismatch не используй ответ и не снимай фильтр. При unassigned_client сообщи «ID клиента не задан». Используй только сведения об устройстве. Не угадывай клиента и не делай вывод о возрасте устройства. Пустая выборка относится только к заданным условиям."
+  },
   "endpoints": {
     "get_device_by_hostname": "GetDeviceInfoByHostname/{hostname}",
     "get_device_by_ip": "GetDeviceInfoByIP/{ip}",

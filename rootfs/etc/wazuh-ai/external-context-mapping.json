@@ -29,6 +29,7 @@
     "parent": "ГоловнойКонтрагент"
   },
   "network": {
+    "client_id": "ClientID",
     "name": "Наименование",
     "cidr": "IP",
     "vlan": "VLAN"
